@@ -1,4 +1,4 @@
-use crate::brush::build_stroke_render_cache;
+use crate::brush::{build_stroke_render_cache, resample_dense_spine};
 use crate::geometry::{refresh_stroke_cache, stroke_bounds};
 use crate::model::{Document, StrokeRenderCache, ToolKind, ToolSlot};
 use crate::shapes::{
@@ -488,8 +488,15 @@ pub fn render_svg_string(doc: &Document) -> String {
                 ));
             } else if stroke.tool == ToolKind::Airbrush && pts.len() >= 2 {
                 // Soft feathered multi-pass SVG approximation matching Airbrush distribution
-                let mut d = String::new();
-                for (i, p) in pts.iter().enumerate() {
+                let resampled;
+                let curve_pts: &[crate::model::StrokePoint] = if pts.len() >= 3 {
+                    resampled = resample_dense_spine(pts, stroke.width);
+                    &resampled
+                } else {
+                    pts
+                };
+                let mut d = String::with_capacity(curve_pts.len() * 14);
+                for (i, p) in curve_pts.iter().enumerate() {
                     if i == 0 {
                         d.push_str(&format!("M {:.2} {:.2}", p.x, p.y));
                     } else {
@@ -511,7 +518,7 @@ pub fn render_svg_string(doc: &Document) -> String {
             ) {
                 // Export true closed variable-width vector outline when width varies dynamically
                 let mut temp_cache = StrokeRenderCache::default();
-                let cache = if stroke.render_cache.valid {
+                let cache = if stroke.render_cache.valid && stroke.render_cache.outline_valid {
                     &stroke.render_cache
                 } else {
                     build_stroke_render_cache(
@@ -542,8 +549,17 @@ pub fn render_svg_string(doc: &Document) -> String {
                         d, col, stroke.opacity
                     ));
                 } else if pts.len() >= 2 {
-                    let mut d = String::new();
-                    for (i, p) in pts.iter().enumerate() {
+                    // Use the exact Catmull-Rom resampled curve for multi-point curved paths
+                    // while keeping 2-point straight lines lean and exact.
+                    let resampled;
+                    let curve_pts: &[crate::model::StrokePoint] = if pts.len() >= 3 {
+                        resampled = resample_dense_spine(pts, stroke.width);
+                        &resampled
+                    } else {
+                        pts
+                    };
+                    let mut d = String::with_capacity(curve_pts.len() * 14);
+                    for (i, p) in curve_pts.iter().enumerate() {
                         if i == 0 {
                             d.push_str(&format!("M {:.2} {:.2}", p.x, p.y));
                         } else {
@@ -567,8 +583,15 @@ pub fn render_svg_string(doc: &Document) -> String {
                     ));
                 }
             } else if pts.len() >= 2 {
-                let mut d = String::new();
-                for (i, p) in pts.iter().enumerate() {
+                let resampled;
+                let curve_pts: &[crate::model::StrokePoint] = if pts.len() >= 3 {
+                    resampled = resample_dense_spine(pts, stroke.width);
+                    &resampled
+                } else {
+                    pts
+                };
+                let mut d = String::with_capacity(curve_pts.len() * 14);
+                for (i, p) in curve_pts.iter().enumerate() {
                     if i == 0 {
                         d.push_str(&format!("M {:.2} {:.2}", p.x, p.y));
                     } else {
@@ -957,5 +980,48 @@ mod tests {
             ),
             "expected uniform stroke path for WirePen"
         );
+    }
+
+    #[test]
+    fn svg_export_fast_constant_width_stroke_matches_smooth_catmull_rom_curve() {
+        let mut doc = Document::new_blank("svg-parity", "SVG Curve Parity");
+        doc.layers.clear();
+        let mut layer = Layer::new(1, "Fast Strokes");
+
+        // Fast 5-point mouse stroke (constant width, sparse samples ~80px apart)
+        let pts = vec![
+            StrokePoint::from_mouse(0.0, 0.0, 0),
+            StrokePoint::from_mouse(80.0, -40.0, 8),
+            StrokePoint::from_mouse(160.0, 40.0, 16),
+            StrokePoint::from_mouse(240.0, -40.0, 24),
+            StrokePoint::from_mouse(320.0, 0.0, 32),
+        ];
+        let mut st = Stroke {
+            id: 1,
+            tool: ToolKind::Pen,
+            color: [30, 34, 40, 255],
+            width: 3.0,
+            opacity: 1.0,
+            smoothing: 0.0,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+            brush_params: crate::model::BrushParams::for_tool(ToolKind::Pen),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: pts,
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut st);
+        layer.strokes.push(st);
+        doc.layers.push(layer);
+
+        let svg = render_svg_string(&doc);
+        // Must export densely resampled Catmull-Rom curve (>40 L commands), not just 4 polygonal chords!
+        let l_count = svg.matches(" L ").count();
+        assert!(
+            l_count > 40,
+            "expected smooth Catmull-Rom resampled SVG path for fast mouse stroke, got only {l_count} segments"
+        );
+        assert!(!svg.contains("NaN") && !svg.contains("inf"));
     }
 }

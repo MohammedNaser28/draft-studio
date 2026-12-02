@@ -5,6 +5,7 @@ mod brush;
 mod canvas;
 mod export;
 mod geometry;
+mod gpu_canvas;
 mod input;
 #[cfg(target_os = "linux")]
 mod input_linux;
@@ -229,6 +230,7 @@ fn main() -> eframe::Result<()> {
                 #[cfg(target_os = "linux")]
                 wayland_handles,
                 Some(cc.egui_ctx.clone()),
+                cc.gl.clone(),
             )))
         }),
     )

@@ -92,16 +92,71 @@ pub fn stabilize_points(raw: &[StrokePoint], stabilization: f32, out: &mut Vec<S
         out.push(filtered);
     }
 
-    // Always anchor the final sample cleanly to the actual lift-off point.
-    out.push(*raw.last().unwrap());
+    // Always anchor the final sample cleanly to the actual lift-off point,
+    // blending the last few interior samples smoothly so there is no abrupt end hook.
+    let last = *raw.last().unwrap();
+    let tail_blend = (raw.len().saturating_sub(2)).min(4);
+    if tail_blend >= 2 {
+        let lag_x = last.x - fx;
+        let lag_y = last.y - fy;
+        let start_idx = out.len() - tail_blend;
+        for k in 0..tail_blend {
+            let t = (k + 1) as f32 / (tail_blend + 1) as f32;
+            let w = t * t * (3.0 - 2.0 * t);
+            out[start_idx + k].x += lag_x * w * 0.65;
+            out[start_idx + k].y += lag_y * w * 0.65;
+        }
+    }
+    out.push(last);
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-5)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Detect whether vertex `i` in `pts` is an intentional sharp corner (e.g., 'v', 'w', 90° bend)
+/// rather than fine hand tremor, so smoothing never rounds off crisp handwriting cusps.
+#[inline]
+fn vertex_corner_and_spacing_weight(pts: &[StrokePoint], i: usize) -> (f32, f32, bool) {
+    let prev = pts[i - 1].pos();
+    let cur = pts[i].pos();
+    let next = pts[i + 1].pos();
+    let v0 = cur - prev;
+    let v1 = next - cur;
+    let l0 = v0.length();
+    let l1 = v1.length();
+    if l0 < 1e-4 || l1 < 1e-4 {
+        return (0.0, 1.0, false);
+    }
+    let dot = (v0 / l0).dot(v1 / l1).clamp(-1.0, 1.0);
+    let min_l = l0.min(l1);
+    let avg_l = 0.5 * (l0 + l1);
+
+    // Sparse/fast pointer samples carry macro-shape, not micro-tremor: attenuate relaxation
+    // progressively when sample spacing exceeds ~12 world units so fast flicks never flatten.
+    let excess = (avg_l - 12.0).max(0.0);
+    let spacing_w = 1.0 / (1.0 + (excess / 14.0) * (excess / 14.0));
+
+    // Intentional sharp corners with non-trivial arm lengths stay anchored instead of rounding.
+    let is_sharp = dot < 0.25 && min_l > 8.0;
+    let corner_w = if min_l > 8.0 {
+        smoothstep(0.18, 0.72, dot)
+    } else {
+        1.0
+    };
+
+    (corner_w * spacing_w, dot, is_sharp)
 }
 
 /// Pure, deterministic geometric smoothing pass reusing `scratch` and `out` buffers.
 ///
 /// - `smoothing >= 0.96`: collapses polyline into a crisp straight line between endpoints,
 ///   linearly interpolating pressure, tilt, and timestamps along the segment.
-/// - `smoothing in (0.02, 0.96)`: applies Laplacian relaxation + Chaikin subdivision while
-///   accurately interpolating pressure, tilt, and timestamps.
+/// - `smoothing in (0.02, 0.96)`: applies corner- and spacing-aware Taubin (shrinkage-free)
+///   relaxation + corner-preserving subdivision while accurately interpolating pressure,
+///   tilt, and timestamps without distorting original handwriting or flattening fast strokes.
 pub fn smooth_points_into(
     input: &[StrokePoint],
     smoothing: f32,
@@ -130,30 +185,41 @@ pub fn smooth_points_into(
         return;
     }
 
-    // Laplacian relaxation passes using two ping-pong buffers without per-pass heap allocations.
-    let iterations = (1.0 + s * 6.0).round() as usize;
-    let factor = 0.25 + s * 0.45;
+    // Corner-preserving, spacing-aware Taubin (lambda-mu) relaxation using two ping-pong buffers
+    // with zero per-pass heap allocations. Preserves loop area and sharp handwriting corners.
+    let iterations = (1.0 + s * 4.0).round() as usize;
+    let lambda = 0.22 + s * 0.34;
+    let mu = -0.46 * lambda;
     out.extend_from_slice(input);
 
     for _ in 0..iterations {
+        // 1) Forward shrinkage/damping step (lambda > 0)
         scratch.clear();
         scratch.extend_from_slice(out);
         for i in 1..(out.len() - 1) {
+            let (weight, _, is_sharp) = vertex_corner_and_spacing_weight(scratch, i);
+            if is_sharp || weight < 1e-4 {
+                out[i] = scratch[i];
+                continue;
+            }
             let mid = interpolate_point(&scratch[i - 1], &scratch[i + 1], 0.5);
             let cur = &scratch[i];
+            let f = lambda * weight;
             out[i] = StrokePoint {
-                x: cur.x + (mid.x - cur.x) * factor,
-                y: cur.y + (mid.y - cur.y) * factor,
+                x: cur.x + (mid.x - cur.x) * f,
+                y: cur.y + (mid.y - cur.y) * f,
                 // Keep pressure & tilt relaxation gentler so intentional spikes survive smoothing.
-                pressure: (cur.pressure + (mid.pressure - cur.pressure) * (0.28 * s))
+                pressure: (cur.pressure + (mid.pressure - cur.pressure) * (0.24 * s * weight))
                     .clamp(0.0, 1.0),
                 tilt_x: if cur.has_tilt || mid.has_tilt {
-                    (cur.tilt_x + (mid.tilt_x - cur.tilt_x) * (0.28 * s)).clamp(-90.0, 90.0)
+                    (cur.tilt_x + (mid.tilt_x - cur.tilt_x) * (0.24 * s * weight))
+                        .clamp(-90.0, 90.0)
                 } else {
                     0.0
                 },
                 tilt_y: if cur.has_tilt || mid.has_tilt {
-                    (cur.tilt_y + (mid.tilt_y - cur.tilt_y) * (0.28 * s)).clamp(-90.0, 90.0)
+                    (cur.tilt_y + (mid.tilt_y - cur.tilt_y) * (0.24 * s * weight))
+                        .clamp(-90.0, 90.0)
                 } else {
                     0.0
                 },
@@ -162,18 +228,63 @@ pub fn smooth_points_into(
                 provenance: cur.provenance,
             };
         }
+
+        // 2) Anti-shrinkage Taubin inflation step (mu < 0) on smooth curved stations only,
+        //    preventing small handwritten loops ('o', 'e', '8') from collapsing inward.
+        scratch.clear();
+        scratch.extend_from_slice(out);
+        for i in 1..(out.len() - 1) {
+            let (weight, dot, is_sharp) = vertex_corner_and_spacing_weight(scratch, i);
+            if is_sharp || dot <= 0.35 || weight < 1e-4 {
+                continue;
+            }
+            let mid_x = 0.5 * (scratch[i - 1].x + scratch[i + 1].x);
+            let mid_y = 0.5 * (scratch[i - 1].y + scratch[i + 1].y);
+            let cur = &scratch[i];
+            let f = mu * weight;
+            out[i].x = cur.x + (mid_x - cur.x) * f;
+            out[i].y = cur.y + (mid_y - cur.y) * f;
+        }
     }
 
-    // Chaikin corner-cutting subdivision for silky curves (bounded point count for 60fps perf).
+    // Corner- and sparse-peak-preserving Chaikin subdivision for silky curves (bounded point count).
+    // Intentional sharp corners AND sparse/fast peaks are preserved verbatim instead of clipped.
     if out.len() < 1200 && s > 0.15 {
         scratch.clear();
         scratch.reserve(out.len() * 2);
         scratch.push(out[0]);
-        for w in out.windows(2) {
-            scratch.push(interpolate_point(&w[0], &w[1], 0.25));
-            scratch.push(interpolate_point(&w[0], &w[1], 0.75));
+        let n = out.len();
+        let preserve_exact = |pts: &[StrokePoint], idx: usize| -> bool {
+            let (w, _, is_sharp) = vertex_corner_and_spacing_weight(pts, idx);
+            is_sharp || w < 0.35
+        };
+        for i in 0..(n - 1) {
+            let keep_i = i > 0 && preserve_exact(out, i);
+            let keep_next = i + 2 < n && preserve_exact(out, i + 1);
+            if keep_i {
+                if scratch
+                    .last()
+                    .map(|last| last.pos().distance_sq(out[i].pos()) > 1e-6)
+                    .unwrap_or(true)
+                {
+                    scratch.push(out[i]);
+                }
+            } else {
+                scratch.push(interpolate_point(&out[i], &out[i + 1], 0.25));
+            }
+            if keep_next {
+                scratch.push(out[i + 1]);
+            } else {
+                scratch.push(interpolate_point(&out[i], &out[i + 1], 0.75));
+            }
         }
-        scratch.push(*out.last().unwrap());
+        if scratch
+            .last()
+            .map(|last| last.pos().distance_sq(out[n - 1].pos()) > 1e-6)
+            .unwrap_or(true)
+        {
+            scratch.push(out[n - 1]);
+        }
         std::mem::swap(out, scratch);
     }
 }
@@ -352,7 +463,6 @@ impl ActiveStrokeGeometry {
         self.reset();
     }
 
-    #[cfg(test)]
     pub fn committed_prefix_len(&self) -> usize {
         self.committed_out_len
     }
@@ -1126,5 +1236,78 @@ mod tests {
         )
         .expect("interior hit should erase filled stroke");
         assert!(fill_hit.is_empty());
+    }
+
+    #[test]
+    fn fast_sparse_stroke_preserves_amplitude_under_smoothing() {
+        use std::f32::consts::TAU;
+        // 8 sparse points across 380 world units (~55 units apart)
+        let fast_raw: Vec<StrokePoint> = (0..=7)
+            .map(|i| {
+                let t = i as f32 / 7.0;
+                StrokePoint::from_hardware(
+                    t * 380.0,
+                    (t * TAU * 1.5).sin() * 24.0,
+                    0.5,
+                    None,
+                    None,
+                    i as u32 * 8,
+                )
+            })
+            .collect();
+        let raw_max_y = fast_raw.iter().map(|p| p.y.abs()).fold(0.0_f32, f32::max);
+        let smoothed = smooth_points(&fast_raw, 0.30);
+        let smooth_max_y = smoothed.iter().map(|p| p.y.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            smooth_max_y >= raw_max_y * 0.88,
+            "fast sparse stroke flattened too much: raw={raw_max_y}, smoothed={smooth_max_y}"
+        );
+    }
+
+    #[test]
+    fn sharp_handwriting_corners_and_cursive_loops_preserve_fidelity() {
+        use std::f32::consts::TAU;
+        // 1) Sharp 'vw' corners must remain crisp (vertices stay within 0.5 world units of originals)
+        let vw: Vec<StrokePoint> = [
+            (0.0_f32, 0.0),
+            (14.0, 34.0),
+            (28.0, 2.0),
+            (42.0, 34.0),
+            (56.0, 0.0),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y))| StrokePoint::from_hardware(x, y, 0.7, None, None, i as u32 * 16))
+        .collect();
+        let sm_vw = smooth_points(&vw, 0.35);
+        for apex in &vw[1..vw.len() - 1] {
+            let min_d = sm_vw
+                .iter()
+                .map(|p| p.pos().distance(apex.pos()))
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                min_d < 0.5,
+                "sharp corner {:?} was rounded off (nearest={min_d})",
+                apex.pos()
+            );
+        }
+
+        // 2) Small cursive 'o' loop (radius 14) must not shrink excessively under Taubin smoothing
+        let loop_pts: Vec<StrokePoint> = (0..=24)
+            .map(|i| {
+                let a = (i as f32 / 24.0) * TAU;
+                StrokePoint::from_hardware(14.0 * a.cos(), 14.0 * a.sin(), 0.7, None, None, i * 8)
+            })
+            .collect();
+        let sm_loop = smooth_points(&loop_pts, 0.35);
+        let avg_r: f32 = sm_loop
+            .iter()
+            .map(|p| p.pos().distance(Pos2::ZERO))
+            .sum::<f32>()
+            / sm_loop.len() as f32;
+        assert!(
+            avg_r > 12.8 && avg_r < 14.5,
+            "cursive loop shrank or inflated unexpectedly: avg_r={avg_r}"
+        );
     }
 }

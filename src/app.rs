@@ -1,9 +1,13 @@
-use crate::brush::rebuild_stroke_render_cache;
+use crate::brush::{
+    ensure_stroke_zoom_lod, rebuild_stroke_render_cache, tessellation_tier_for_zoom,
+    ActiveStrokeMeshBuilder,
+};
 use crate::canvas::{
-    draw_active_polyline_preview, draw_canvas_background_and_grid, draw_eraser_cursor,
-    draw_measurement_pill, draw_polyline_vertex_overlay, draw_precision_guide,
-    draw_selection_overlay, draw_shape, draw_shape_hover_outline, draw_slice_cursor, draw_stroke,
-    draw_stroke_hover_outline, polyline_vertex_handles, selection_handles, SelectionHandleHover,
+    draw_active_polyline_preview, draw_eraser_cursor, draw_measurement_pill,
+    draw_polyline_vertex_overlay, draw_precision_guide, draw_selection_overlay, draw_shape,
+    draw_shape_hover_outline, draw_slice_cursor, draw_stroke, draw_stroke_hover_outline,
+    draw_stroke_run_batched, draw_stroke_selection_halo, polyline_vertex_handles,
+    selection_handles, CanvasGridCache, SelectionHandleHover,
 };
 use crate::export::{
     export_svg, load_brush_slots, load_library, save_brush_slots, save_library,
@@ -14,6 +18,7 @@ use crate::geometry::{
     rotate_stroke_around, scale_stroke_around, screen_to_world, snap_to_grid_point, stroke_bounds,
     stroke_intersects_rect, translate_stroke, world_to_screen, ActiveStrokeGeometry,
 };
+use crate::gpu_canvas::{is_gpu_mesh_stroke, GpuCanvasRenderer};
 use crate::input::InputCollector;
 #[cfg(target_os = "linux")]
 use crate::input::TabletEvent;
@@ -46,6 +51,7 @@ use egui::{
 use std::collections::HashSet;
 use std::f32::consts::PI;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "linux"))]
@@ -161,7 +167,14 @@ pub struct DraftStudioApp {
     wayland_stylus_pos: Option<Pos2>,
     active_stroke: Option<Stroke>,
     active_stroke_geom: ActiveStrokeGeometry,
+    active_stroke_mesh: ActiveStrokeMeshBuilder,
     last_draw_frame_ms: u64,
+
+    // Retained GPU stroke batch renderer + cached grid mesh + scene revision counter
+    gl: Option<Arc<eframe::glow::Context>>,
+    gpu_canvas: Option<Arc<Mutex<GpuCanvasRenderer>>>,
+    grid_cache: CanvasGridCache,
+    scene_revision: u64,
 
     // Unified mixed selection (strokes + vector shapes)
     selected_objects: HashSet<SceneObjectRef>,
@@ -201,6 +214,7 @@ impl DraftStudioApp {
         x11_window_id: Option<u32>,
         #[cfg(target_os = "linux")] wayland_handles: Option<WaylandHandles>,
         repaint_ctx: Option<Context>,
+        gl: Option<Arc<eframe::glow::Context>>,
     ) -> Self {
         let use_shapes_doc = showcase_shapes
             || matches!(
@@ -381,6 +395,16 @@ impl DraftStudioApp {
             }
         }
 
+        let gpu_canvas = gl.as_ref().and_then(|gl_ctx| {
+            match GpuCanvasRenderer::new(gl_ctx) {
+                Ok(renderer) => Some(Arc::new(Mutex::new(renderer))),
+                Err(e) => {
+                    eprintln!("GPU stroke batch renderer init failed (falling back to batched egui::Mesh): {e}");
+                    None
+                }
+            }
+        });
+
         Self {
             docs,
             active_doc: 0,
@@ -411,7 +435,12 @@ impl DraftStudioApp {
             wayland_stylus_pos: None,
             active_stroke: None,
             active_stroke_geom: ActiveStrokeGeometry::default(),
+            active_stroke_mesh: ActiveStrokeMeshBuilder::default(),
             last_draw_frame_ms: 0,
+            gl,
+            gpu_canvas,
+            grid_cache: CanvasGridCache::default(),
+            scene_revision: 1,
             selected_objects,
             selected_vertex,
             select_drag: SelectDrag::None,
@@ -446,7 +475,13 @@ impl DraftStudioApp {
         self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
     }
 
+    #[inline]
+    fn mark_scene_dirty(&mut self) {
+        self.scene_revision = self.scene_revision.wrapping_add(1);
+    }
+
     fn push_undo(&mut self) {
+        self.mark_scene_dirty();
         let snapshot = self.doc().layers.clone();
         self.undo_stack.push(snapshot);
         if self.undo_stack.len() > 60 {
@@ -457,6 +492,7 @@ impl DraftStudioApp {
 
     fn undo(&mut self) {
         if let Some(prev) = self.undo_stack.pop() {
+            self.mark_scene_dirty();
             let cur = std::mem::replace(&mut self.doc_mut().layers, prev);
             self.redo_stack.push(cur);
             let max_idx = self.doc().layers.len().saturating_sub(1);
@@ -473,6 +509,7 @@ impl DraftStudioApp {
 
     fn redo(&mut self) {
         if let Some(next) = self.redo_stack.pop() {
+            self.mark_scene_dirty();
             let cur = std::mem::replace(&mut self.doc_mut().layers, next);
             self.undo_stack.push(cur);
             let max_idx = self.doc().layers.len().saturating_sub(1);
@@ -1095,6 +1132,7 @@ impl DraftStudioApp {
                 UiAction::SwitchDocument(idx) => {
                     if idx < self.docs.len() {
                         self.active_doc = idx;
+                        self.mark_scene_dirty();
                         self.undo_stack.clear();
                         self.redo_stack.clear();
                         self.selected_objects.clear();
@@ -1111,6 +1149,7 @@ impl DraftStudioApp {
                     );
                     self.docs.push(doc);
                     self.active_doc = self.docs.len() - 1;
+                    self.mark_scene_dirty();
                     self.undo_stack.clear();
                     self.redo_stack.clear();
                     self.selected_objects.clear();
@@ -2222,7 +2261,10 @@ impl DraftStudioApp {
                     stroke.smoothing,
                     &mut stroke.smoothed,
                 );
-                rebuild_stroke_render_cache(&mut stroke);
+                let zoom = self.doc().camera.zoom;
+                self.active_stroke_mesh.reset();
+                self.active_stroke_mesh
+                    .update_active_stroke(&mut stroke, 0, zoom);
                 self.active_stroke = Some(stroke);
             }
         }
@@ -2286,25 +2328,31 @@ impl DraftStudioApp {
                 self.last_draw_frame_ms = now_ms;
 
                 if added_any {
+                    let zoom = self.doc().camera.zoom;
+                    let committed = self.active_stroke_geom.committed_prefix_len();
                     if let Some(ref mut stroke) = self.active_stroke {
-                        rebuild_stroke_render_cache(stroke);
+                        self.active_stroke_mesh
+                            .update_active_stroke(stroke, committed, zoom);
                     }
                     ctx.request_repaint();
                 }
             } else {
                 if let Some(mut finished) = self.active_stroke.take() {
+                    let zoom = self.doc().camera.zoom;
                     self.active_stroke_geom.finish(
                         &finished.points,
                         finished.stabilization,
                         finished.smoothing,
                         &mut finished.smoothed,
                     );
-                    rebuild_stroke_render_cache(&mut finished);
+                    self.active_stroke_mesh
+                        .finish_active_stroke(&mut finished, zoom);
                     self.push_undo();
                     let idx = self.doc().active_layer;
                     if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
                         layer.strokes.push(finished);
                     }
+                    self.mark_scene_dirty();
                 }
                 self.input_collector.end_stroke();
             }
@@ -2709,6 +2757,7 @@ impl DraftStudioApp {
                                     }
                                 }
                             }
+                            self.mark_scene_dirty();
                             *applied_delta = target_delta;
                         }
                     }
@@ -2779,6 +2828,7 @@ impl DraftStudioApp {
                                     scale_stroke_around(s, active_pivot, sx, sy);
                                 }
                             }
+                            self.mark_scene_dirty();
                         }
                     }
                     self.select_drag = next_drag;
@@ -2831,6 +2881,7 @@ impl DraftStudioApp {
                                     rotate_stroke_around(s, *pivot, delta);
                                 }
                             }
+                            self.mark_scene_dirty();
                         }
                     }
                     self.select_drag = next_drag;
@@ -2910,6 +2961,7 @@ impl DraftStudioApp {
                         layer.strokes.retain(|s| !hit_test_stroke(s, wp, tol));
                         layer.shapes.retain(|sh| !sh.hit_test(wp, tol));
                     }
+                    self.mark_scene_dirty();
                 }
             }
         } else {
@@ -3061,6 +3113,7 @@ impl DraftStudioApp {
                 layer.shapes.retain(|sh| !hit_shape_ids.contains(&sh.id));
             }
         }
+        self.mark_scene_dirty();
         true
     }
 
@@ -3216,21 +3269,105 @@ impl eframe::App for DraftStudioApp {
                 self.handle_canvas_interaction(ctx, &response, rect);
 
                 let painter = ui.painter_at(rect);
-                draw_canvas_background_and_grid(&painter, rect, self.doc());
+                self.grid_cache
+                    .draw(&painter, rect, &self.docs[self.active_doc]);
 
-                // Draw all visible layers bottom-to-top (strokes + parametric vector shapes)
+                // Frustum-scoped lazy zoom-LOD upgrade: when zoomed in past 1.75x, upgrade ONLY
+                // visible strokes whose cached curve/cap tessellation tier is below the target tier.
                 let cam = self.doc().camera;
-                for layer in &self.doc().layers {
+                let target_tier = tessellation_tier_for_zoom(cam.zoom);
+                if target_tier > 1.01 {
+                    let pad_w = 48.0 / cam.zoom.max(0.05);
+                    let world_view = Rect::from_center_size(
+                        Pos2::new(cam.center[0], cam.center[1]),
+                        Vec2::new(
+                            rect.width() / cam.zoom.max(0.05) + pad_w * 2.0,
+                            rect.height() / cam.zoom.max(0.05) + pad_w * 2.0,
+                        ),
+                    );
+                    let mut upgraded_any = false;
+                    for layer in &mut self.docs[self.active_doc].layers {
+                        if !layer.visible {
+                            continue;
+                        }
+                        for stroke in &mut layer.strokes {
+                            if !is_gpu_mesh_stroke(stroke.tool) {
+                                continue;
+                            }
+                            if let Some(wb) = stroke_bounds(stroke) {
+                                if !world_view.intersects(wb) {
+                                    continue;
+                                }
+                            }
+                            if ensure_stroke_zoom_lod(stroke, cam.zoom) {
+                                upgraded_any = true;
+                            }
+                        }
+                    }
+                    if upgraded_any {
+                        self.mark_scene_dirty();
+                    }
+                }
+
+                // Sync GPU-resident static VBO/EBO ONLY if committed document state changed
+                if let (Some(ref gpu), Some(ref gl)) = (&self.gpu_canvas, &self.gl) {
+                    if let Ok(mut guard) = gpu.lock() {
+                        guard.sync_document(gl, self.doc(), self.scene_revision);
+                        guard.begin_frame_stats();
+                    }
+                }
+
+                // Draw all visible layers bottom-to-top, preserving exact stroke/shape z-order
+                for (layer_idx, layer) in self.doc().layers.iter().enumerate() {
                     if !layer.visible {
                         continue;
                     }
-                    for stroke in &layer.strokes {
-                        let r = SceneObjectRef::Stroke(stroke.id);
-                        if self.hovered_object == Some(r) {
-                            draw_stroke_hover_outline(&painter, stroke, &cam, rect);
+                    let mut i = 0usize;
+                    let n_strokes = layer.strokes.len();
+                    while i < n_strokes {
+                        if is_gpu_mesh_stroke(layer.strokes[i].tool) {
+                            let run_start = i;
+                            while i < n_strokes && is_gpu_mesh_stroke(layer.strokes[i].tool) {
+                                let stroke = &layer.strokes[i];
+                                let r = SceneObjectRef::Stroke(stroke.id);
+                                if self.hovered_object == Some(r) {
+                                    draw_stroke_hover_outline(&painter, stroke, &cam, rect);
+                                }
+                                if self.selected_objects.contains(&r) {
+                                    draw_stroke_selection_halo(&painter, stroke, &cam, rect);
+                                }
+                                i += 1;
+                            }
+                            let run_end = i;
+                            if let Some(ref gpu) = self.gpu_canvas {
+                                if let Some(cb) = GpuCanvasRenderer::build_layer_run_paint_callback(
+                                    gpu,
+                                    layer_idx,
+                                    run_start..run_end,
+                                    cam,
+                                    rect,
+                                ) {
+                                    painter.add(cb);
+                                }
+                            } else {
+                                draw_stroke_run_batched(
+                                    &painter,
+                                    &layer.strokes[run_start..run_end],
+                                    layer.opacity,
+                                    &cam,
+                                    rect,
+                                );
+                            }
+                        } else {
+                            let stroke = &layer.strokes[i];
+                            let r = SceneObjectRef::Stroke(stroke.id);
+                            if self.hovered_object == Some(r) {
+                                draw_stroke_hover_outline(&painter, stroke, &cam, rect);
+                            }
+                            let is_sel = self.selected_objects.contains(&r);
+                            draw_stroke(&painter, stroke, layer.opacity, &cam, rect, is_sel);
+                            i += 1;
                         }
-                        let is_sel = self.selected_objects.contains(&r);
-                        draw_stroke(&painter, stroke, layer.opacity, &cam, rect, is_sel);
                     }
                     for shape in &layer.shapes {
                         let r = SceneObjectRef::Shape(shape.id);
@@ -3242,7 +3379,7 @@ impl eframe::App for DraftStudioApp {
                     }
                 }
 
-                // Live in-progress stroke + measurement pill
+                // Live in-progress stroke (dedicated dynamic GPU draw call; zero static doc work!)
                 if let Some(ref stroke) = self.active_stroke {
                     let layer_op = self
                         .doc()
@@ -3250,7 +3387,21 @@ impl eframe::App for DraftStudioApp {
                         .get(self.doc().active_layer)
                         .map(|l| l.opacity)
                         .unwrap_or(1.0);
-                    draw_stroke(&painter, stroke, layer_op, &cam, rect, false);
+                    let drew_gpu = if let Some(ref gpu) = self.gpu_canvas {
+                        if let Some(cb) = GpuCanvasRenderer::build_active_stroke_callback(
+                            gpu, stroke, layer_op, cam, rect,
+                        ) {
+                            painter.add(cb);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !drew_gpu {
+                        draw_stroke(&painter, stroke, layer_op, &cam, rect, false);
+                    }
 
                     if self.doc().settings.show_measurements && stroke.points.len() >= 2 {
                         let first = stroke.points[0].pos();
@@ -3620,7 +3771,12 @@ impl eframe::App for DraftStudioApp {
         self.handle_screenshot_lifecycle(ctx);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let (Some(ref gpu), Some(gl_ctx)) = (&self.gpu_canvas, gl) {
+            if let Ok(mut guard) = gpu.lock() {
+                guard.destroy(gl_ctx);
+            }
+        }
         if self.screenshot_path.is_none() {
             let _ = save_brush_slots(&self.tools);
             let _ = save_library(&self.docs);
@@ -3643,6 +3799,7 @@ mod tests {
             ShowcasePreset::Default,
             None,
             #[cfg(target_os = "linux")]
+            None,
             None,
             None,
         );
@@ -3710,6 +3867,7 @@ mod tests {
             ShowcasePreset::Default,
             None,
             #[cfg(target_os = "linux")]
+            None,
             None,
             None,
         );
@@ -3788,6 +3946,7 @@ mod tests {
             ShowcasePreset::Default,
             None,
             #[cfg(target_os = "linux")]
+            None,
             None,
             None,
         );
@@ -3981,6 +4140,7 @@ mod tests {
             #[cfg(target_os = "linux")]
             None,
             None,
+            None,
         );
         app.docs[0] = Document::new_blank("poly-verts", "Polyline Vertices");
         app.active_doc = 0;
@@ -4074,6 +4234,7 @@ mod tests {
             #[cfg(target_os = "linux")]
             None,
             None,
+            None,
         );
         app.docs[0] = Document::new_blank("sel-cats", "Selection Categories");
         app.active_doc = 0;
@@ -4156,6 +4317,7 @@ mod tests {
             ShowcasePreset::Default,
             None,
             #[cfg(target_os = "linux")]
+            None,
             None,
             None,
         );
@@ -4263,6 +4425,7 @@ mod tests {
             #[cfg(target_os = "linux")]
             None,
             None,
+            None,
         );
         let orig_count = app.doc().total_strokes();
         assert!(orig_count >= 7);
@@ -4314,6 +4477,7 @@ mod tests {
             ShowcasePreset::Default,
             None,
             #[cfg(target_os = "linux")]
+            None,
             None,
             None,
         );

@@ -206,6 +206,10 @@ pub struct StrokeRenderCache {
     pub bounds: Option<Rect>,
     pub max_half_width: f32,
     pub has_variable_width: bool,
+    /// Zoom tier (`1.0`, `2.5`, `6.0`) at which curves and round caps were tessellated.
+    pub tessellation_scale: f32,
+    /// Whether `outline` has been generated (skipped during live drawing, populated on commit/export).
+    pub outline_valid: bool,
     pub valid: bool,
 }
 
@@ -217,6 +221,8 @@ impl StrokeRenderCache {
         self.bounds = None;
         self.max_half_width = 0.0;
         self.has_variable_width = false;
+        self.tessellation_scale = 0.0;
+        self.outline_valid = false;
         self.valid = false;
     }
 

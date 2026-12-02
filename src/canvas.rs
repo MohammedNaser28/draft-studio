@@ -1,38 +1,221 @@
 use crate::brush::build_stroke_render_cache;
 use crate::geometry::{stroke_bounds, world_to_screen};
 use crate::model::{
-    Camera, Document, GridType, GuideKind, MeasureUnit, ShapeGuide, Stroke, StrokeRenderCache,
-    ToolKind,
+    Camera, Document, GridType, GuideKind, MeasureUnit, PaperType, ShapeGuide, Stroke,
+    StrokeRenderCache, ToolKind,
 };
 use crate::shapes::{arrow_head_segments, ShapeGeometry, ShapeToolConfig, VectorShape};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke as EguiStroke, Vec2};
+use std::sync::Arc;
 
-pub fn draw_canvas_background_and_grid(painter: &Painter, viewport: Rect, doc: &Document) {
+/// Half-width of the analytical screen-space anti-aliasing fringe in physical pixels
+/// (matches `src/gpu_canvas.rs` vertex shader `aa_half = 0.65 * px`, total 1.30 physical px).
+pub const AA_HALF_PHYS_PX: f32 = 0.65;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GridCacheKey {
+    vp_min_x: u32,
+    vp_min_y: u32,
+    vp_max_x: u32,
+    vp_max_y: u32,
+    cam_x: u32,
+    cam_y: u32,
+    zoom: u32,
+    ppp: u32,
+    paper: PaperType,
+    grid: GridType,
+    spacing: u32,
+}
+
+/// Cached single-mesh background grid renderer.
+/// Replaces up to thousands of per-frame `painter.circle_filled` / `line_segment` tessellations
+/// with ONE cached `Arc<egui::Mesh>` rebuilt only when camera, viewport, DPI, or grid changes.
+#[derive(Debug, Default)]
+pub struct CanvasGridCache {
+    key: Option<GridCacheKey>,
+    mesh: Option<Arc<egui::Mesh>>,
+    pub rebuild_count: u64,
+}
+
+impl CanvasGridCache {
+    pub fn draw(&mut self, painter: &Painter, viewport: Rect, doc: &Document) {
+        let paper = doc.settings.paper;
+        painter.rect_filled(viewport, 0.0, paper.bg_color());
+
+        let ppp = painter.ctx().pixels_per_point().max(0.5);
+        let key = GridCacheKey {
+            vp_min_x: viewport.min.x.to_bits(),
+            vp_min_y: viewport.min.y.to_bits(),
+            vp_max_x: viewport.max.x.to_bits(),
+            vp_max_y: viewport.max.y.to_bits(),
+            cam_x: doc.camera.center[0].to_bits(),
+            cam_y: doc.camera.center[1].to_bits(),
+            zoom: doc.camera.zoom.to_bits(),
+            ppp: ppp.to_bits(),
+            paper,
+            grid: doc.settings.grid,
+            spacing: doc.settings.grid_spacing.to_bits(),
+        };
+
+        if self.key != Some(key) {
+            let mesh = build_grid_mesh(viewport, doc, ppp);
+            self.key = Some(key);
+            self.mesh = if mesh.indices.is_empty() {
+                None
+            } else {
+                Some(Arc::new(mesh))
+            };
+            self.rebuild_count += 1;
+        }
+
+        if let Some(ref mesh) = self.mesh {
+            painter.add(Shape::Mesh(Arc::clone(mesh)));
+        }
+    }
+}
+
+#[inline]
+fn snap_phys_pixel_center(v: f32, ppp: f32) -> f32 {
+    ((v * ppp).floor() + 0.5) / ppp
+}
+
+/// Emit an anti-aliased feathered line quad directly into `mesh` (zero Shape tessellation overhead).
+fn push_aa_line_quad(
+    mesh: &mut egui::Mesh,
+    a: Pos2,
+    b: Pos2,
+    width: f32,
+    color: Color32,
+    ppp: f32,
+) {
+    let dir = b - a;
+    let len = dir.length();
+    if len < 1e-4 {
+        return;
+    }
+    let unit = dir / len;
+    let n = Vec2::new(-unit.y, unit.x);
+    let px = 1.0 / ppp.max(0.5);
+    let aa = 0.55 * px;
+    let hw = (width * 0.5).max(0.1);
+    let (inner_hw, outer_hw, cov) = if hw < aa {
+        (0.0, 2.0 * aa, (hw / aa).clamp(0.18, 1.0))
+    } else {
+        (hw - aa, hw + aa, 1.0)
+    };
+    let solid = if cov < 0.999 {
+        color.linear_multiply(cov)
+    } else {
+        color
+    };
+    let clear = Color32::TRANSPARENT;
+
+    let base = mesh.vertices.len() as u32;
+    mesh.colored_vertex(a + n * outer_hw, clear);
+    mesh.colored_vertex(a + n * inner_hw, solid);
+    mesh.colored_vertex(a - n * inner_hw, solid);
+    mesh.colored_vertex(a - n * outer_hw, clear);
+
+    mesh.colored_vertex(b + n * outer_hw, clear);
+    mesh.colored_vertex(b + n * inner_hw, solid);
+    mesh.colored_vertex(b - n * inner_hw, solid);
+    mesh.colored_vertex(b - n * outer_hw, clear);
+
+    // Left fringe + core + right fringe
+    mesh.indices.extend_from_slice(&[
+        base,
+        base + 1,
+        base + 5,
+        base,
+        base + 5,
+        base + 4,
+        base + 1,
+        base + 2,
+        base + 6,
+        base + 1,
+        base + 6,
+        base + 5,
+        base + 2,
+        base + 3,
+        base + 7,
+        base + 2,
+        base + 7,
+        base + 6,
+    ]);
+}
+
+/// Emit a crisp feathered 8-sided dot directly into `mesh` (fast batched Dot grid).
+fn push_aa_dot(mesh: &mut egui::Mesh, c: Pos2, radius: f32, color: Color32, ppp: f32) {
+    const DIRS: [(f32, f32); 8] = [
+        (1.0, 0.0),
+        (0.70710677, 0.70710677),
+        (0.0, 1.0),
+        (-0.70710677, 0.70710677),
+        (-1.0, 0.0),
+        (-0.70710677, -0.70710677),
+        (0.0, -1.0),
+        (0.70710677, -0.70710677),
+    ];
+    let px = 1.0 / ppp.max(0.5);
+    let aa = 0.55 * px;
+    let r_in = (radius - aa).max(0.15);
+    let r_out = radius + aa;
+    let solid = color;
+    let clear = Color32::TRANSPARENT;
+
+    let center_idx = mesh.vertices.len() as u32;
+    mesh.colored_vertex(c, solid);
+    let inner_base = center_idx + 1;
+    for &(dx, dy) in &DIRS {
+        mesh.colored_vertex(Pos2::new(c.x + dx * r_in, c.y + dy * r_in), solid);
+    }
+    let outer_base = inner_base + 8;
+    for &(dx, dy) in &DIRS {
+        mesh.colored_vertex(Pos2::new(c.x + dx * r_out, c.y + dy * r_out), clear);
+    }
+    for i in 0..8u32 {
+        let next = (i + 1) % 8;
+        mesh.indices
+            .extend_from_slice(&[center_idx, inner_base + i, inner_base + next]);
+        let i0 = inner_base + i;
+        let i1 = inner_base + next;
+        let o0 = outer_base + i;
+        let o1 = outer_base + next;
+        mesh.indices.extend_from_slice(&[i0, o0, i1, i1, o0, o1]);
+    }
+}
+
+/// Build a single batched `egui::Mesh` for the drafting origin crosshair and background grid.
+pub fn build_grid_mesh(viewport: Rect, doc: &Document, ppp: f32) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
     let paper = doc.settings.paper;
-    painter.rect_filled(viewport, 0.0, paper.bg_color());
 
     // Subtle drafting origin crosshair at world (0,0)
     let origin = world_to_screen(Pos2::ZERO, &doc.camera, viewport);
     if viewport.expand(40.0).contains(origin) {
         let axis_col = paper.major_grid_color();
-        painter.line_segment(
-            [
-                Pos2::new(origin.x - 10.0, origin.y),
-                Pos2::new(origin.x + 10.0, origin.y),
-            ],
-            EguiStroke::new(1.0_f32, axis_col),
+        let ox = snap_phys_pixel_center(origin.x, ppp);
+        let oy = snap_phys_pixel_center(origin.y, ppp);
+        push_aa_line_quad(
+            &mut mesh,
+            Pos2::new(ox - 10.0, oy),
+            Pos2::new(ox + 10.0, oy),
+            1.0,
+            axis_col,
+            ppp,
         );
-        painter.line_segment(
-            [
-                Pos2::new(origin.x, origin.y - 10.0),
-                Pos2::new(origin.x, origin.y + 10.0),
-            ],
-            EguiStroke::new(1.0_f32, axis_col),
+        push_aa_line_quad(
+            &mut mesh,
+            Pos2::new(ox, oy - 10.0),
+            Pos2::new(ox, oy + 10.0),
+            1.0,
+            axis_col,
+            ppp,
         );
     }
 
     if doc.settings.grid == GridType::None {
-        return;
+        return mesh;
     }
 
     // Adaptive grid spacing so dots/lines never crowd or vanish when zooming
@@ -67,8 +250,10 @@ pub fn draw_canvas_background_and_grid(painter: &Painter, viewport: Rect, doc: &
             let dot_r = (screen_step * 0.042).clamp(1.0, 2.0);
             let major_r = (dot_r * 1.45).clamp(1.5, 2.8);
 
-            // Guard against excessive dot counts on ultra-wide screens
-            if ((ix1 - ix0) as i64 * (iy1 - iy0) as i64) < 16000 {
+            let count_est = ((ix1 - ix0) as i64).max(0) * ((iy1 - iy0) as i64).max(0);
+            if count_est < 16000 {
+                mesh.vertices.reserve((count_est as usize) * 17);
+                mesh.indices.reserve((count_est as usize) * 72);
                 for ix in ix0..=ix1 {
                     let wx = ix as f32 * world_step;
                     let sx = viewport.center().x + (wx - doc.camera.center[0]) * doc.camera.zoom;
@@ -84,10 +269,12 @@ pub fn draw_canvas_background_and_grid(painter: &Painter, viewport: Rect, doc: &
                             continue;
                         }
                         let is_major = major_x && iy.rem_euclid(5) == 0;
-                        painter.circle_filled(
+                        push_aa_dot(
+                            &mut mesh,
                             Pos2::new(sx, sy),
                             if is_major { major_r } else { dot_r },
                             if is_major { major_col } else { minor_col },
+                            ppp,
                         );
                     }
                 }
@@ -101,26 +288,34 @@ pub fn draw_canvas_background_and_grid(painter: &Painter, viewport: Rect, doc: &
 
             for ix in ix0..=ix1 {
                 let wx = ix as f32 * world_step;
-                let sx = viewport.center().x + (wx - doc.camera.center[0]) * doc.camera.zoom;
+                let sx = snap_phys_pixel_center(
+                    viewport.center().x + (wx - doc.camera.center[0]) * doc.camera.zoom,
+                    ppp,
+                );
                 let is_major = ix.rem_euclid(5) == 0;
-                painter.line_segment(
-                    [Pos2::new(sx, viewport.min.y), Pos2::new(sx, viewport.max.y)],
-                    EguiStroke::new(
-                        if is_major { 1.1 } else { 0.7_f32 },
-                        if is_major { major_col } else { minor_col },
-                    ),
+                push_aa_line_quad(
+                    &mut mesh,
+                    Pos2::new(sx, viewport.min.y),
+                    Pos2::new(sx, viewport.max.y),
+                    if is_major { 1.1 } else { 0.7_f32 },
+                    if is_major { major_col } else { minor_col },
+                    ppp,
                 );
             }
             for iy in iy0..=iy1 {
                 let wy = iy as f32 * world_step;
-                let sy = viewport.center().y + (wy - doc.camera.center[1]) * doc.camera.zoom;
+                let sy = snap_phys_pixel_center(
+                    viewport.center().y + (wy - doc.camera.center[1]) * doc.camera.zoom,
+                    ppp,
+                );
                 let is_major = iy.rem_euclid(5) == 0;
-                painter.line_segment(
-                    [Pos2::new(viewport.min.x, sy), Pos2::new(viewport.max.x, sy)],
-                    EguiStroke::new(
-                        if is_major { 1.1 } else { 0.7_f32 },
-                        if is_major { major_col } else { minor_col },
-                    ),
+                push_aa_line_quad(
+                    &mut mesh,
+                    Pos2::new(viewport.min.x, sy),
+                    Pos2::new(viewport.max.x, sy),
+                    if is_major { 1.1 } else { 0.7_f32 },
+                    if is_major { major_col } else { minor_col },
+                    ppp,
                 );
             }
         }
@@ -128,16 +323,21 @@ pub fn draw_canvas_background_and_grid(painter: &Painter, viewport: Rect, doc: &
             let dx = world_step * 0.8660254;
             let ix0 = (world_min_x / dx).floor() as i32 - 2;
             let ix1 = (world_max_x / dx).ceil() as i32 + 2;
-            // Vertical lines
             for ix in ix0..=ix1 {
                 let wx = ix as f32 * dx;
-                let sx = viewport.center().x + (wx - doc.camera.center[0]) * doc.camera.zoom;
-                painter.line_segment(
-                    [Pos2::new(sx, viewport.min.y), Pos2::new(sx, viewport.max.y)],
-                    EguiStroke::new(0.75_f32, minor_col),
+                let sx = snap_phys_pixel_center(
+                    viewport.center().x + (wx - doc.camera.center[0]) * doc.camera.zoom,
+                    ppp,
+                );
+                push_aa_line_quad(
+                    &mut mesh,
+                    Pos2::new(sx, viewport.min.y),
+                    Pos2::new(sx, viewport.max.y),
+                    0.75,
+                    minor_col,
+                    ppp,
                 );
             }
-            // +30 deg and -30 deg diagonals
             let slope = 0.57735027; // tan(30 deg)
             let span_x = world_max_x - world_min_x;
             let span_y = world_max_y - world_min_y;
@@ -145,26 +345,71 @@ pub fn draw_canvas_background_and_grid(painter: &Painter, viewport: Rect, doc: &
             let base_y = (world_min_y / world_step).floor() * world_step - span_x * slope;
             for i in -2..=diag_count {
                 let wy0 = base_y + i as f32 * world_step;
-                // +30 deg
                 let p0 = world_to_screen(Pos2::new(world_min_x, wy0), &doc.camera, viewport);
                 let p1 = world_to_screen(
                     Pos2::new(world_max_x, wy0 + span_x * slope),
                     &doc.camera,
                     viewport,
                 );
-                painter.line_segment([p0, p1], EguiStroke::new(0.75_f32, minor_col));
+                push_aa_line_quad(&mut mesh, p0, p1, 0.75, minor_col, ppp);
 
-                // -30 deg
                 let q0 = world_to_screen(
                     Pos2::new(world_min_x, wy0 + span_x * slope),
                     &doc.camera,
                     viewport,
                 );
                 let q1 = world_to_screen(Pos2::new(world_max_x, wy0), &doc.camera, viewport);
-                painter.line_segment([q0, q1], EguiStroke::new(0.75_f32, minor_col));
+                push_aa_line_quad(&mut mesh, q0, q1, 0.75, minor_col, ppp);
             }
         }
         GridType::None => {}
+    }
+
+    mesh
+}
+
+#[allow(dead_code)]
+pub fn draw_canvas_background_and_grid(painter: &Painter, viewport: Rect, doc: &Document) {
+    let mut cache = CanvasGridCache::default();
+    cache.draw(painter, viewport, doc);
+}
+
+/// Draw selection highlight halo underneath a selected stroke.
+pub fn draw_stroke_selection_halo(
+    painter: &Painter,
+    stroke: &Stroke,
+    camera: &Camera,
+    viewport: Rect,
+) {
+    let pts = stroke.render_points();
+    if pts.is_empty() {
+        return;
+    }
+    if let Some(wb) = stroke_bounds(stroke) {
+        let smin = world_to_screen(wb.min, camera, viewport);
+        let smax = world_to_screen(wb.max, camera, viewport);
+        if !viewport
+            .expand(40.0)
+            .intersects(Rect::from_min_max(smin, smax))
+        {
+            return;
+        }
+    }
+    let screen_width = (stroke.width * camera.zoom).max(0.75);
+    let halo_w = if stroke.render_cache.valid && stroke.render_cache.max_half_width > 0.0 {
+        (stroke.render_cache.max_half_width * 2.0 * camera.zoom + 6.0).max(6.0)
+    } else {
+        (screen_width + 6.0).max(6.0)
+    };
+    let sel_pts: Vec<Pos2> = pts
+        .iter()
+        .map(|p| world_to_screen(p.pos(), camera, viewport))
+        .collect();
+    let halo_col = Color32::from_rgba_unmultiplied(224, 90, 71, 68);
+    if sel_pts.len() == 1 {
+        painter.circle_filled(sel_pts[0], halo_w * 0.5, halo_col);
+    } else {
+        painter.add(Shape::line(sel_pts, EguiStroke::new(halo_w, halo_col)));
     }
 }
 
@@ -194,29 +439,8 @@ pub fn draw_stroke(
     let base_col = stroke.color32(layer_opacity);
     let screen_width = (stroke.width * camera.zoom).max(0.75);
 
-    // Highlight halo underneath selected strokes
     if selected {
-        let halo_w = if stroke.render_cache.valid && stroke.render_cache.max_half_width > 0.0 {
-            (stroke.render_cache.max_half_width * 2.0 * camera.zoom + 6.0).max(6.0)
-        } else {
-            (screen_width + 6.0).max(6.0)
-        };
-        let sel_pts: Vec<Pos2> = pts
-            .iter()
-            .map(|p| world_to_screen(p.pos(), camera, viewport))
-            .collect();
-        if sel_pts.len() == 1 {
-            painter.circle_filled(
-                sel_pts[0],
-                halo_w * 0.5,
-                Color32::from_rgba_unmultiplied(224, 90, 71, 68),
-            );
-        } else {
-            painter.add(Shape::line(
-                sel_pts,
-                EguiStroke::new(halo_w, Color32::from_rgba_unmultiplied(224, 90, 71, 68)),
-            ));
-        }
+        draw_stroke_selection_halo(painter, stroke, camera, viewport);
     }
 
     match stroke.tool {
@@ -239,13 +463,12 @@ pub fn draw_stroke(
                 ));
             }
         }
-        ToolKind::WirePen | ToolKind::Select | ToolKind::Slice | ToolKind::Eraser => {
+        ToolKind::Select | ToolKind::Slice | ToolKind::Eraser => {
             if pts.len() == 1 {
                 let sp = world_to_screen(pts[0].pos(), camera, viewport);
                 painter.circle_filled(sp, (screen_width * 0.5).max(1.2), base_col);
                 return;
             }
-            // Uniform razor-sharp architectural CAD stroke (preserved identity)
             let screen_pts: Vec<Pos2> = pts
                 .iter()
                 .map(|p| world_to_screen(p.pos(), camera, viewport))
@@ -259,7 +482,8 @@ pub fn draw_stroke(
         | ToolKind::FountainPen
         | ToolKind::Pencil
         | ToolKind::Marker
-        | ToolKind::Airbrush => {
+        | ToolKind::Airbrush
+        | ToolKind::WirePen => {
             // Render precomputed world-space variable-width / brush-specific vector mesh
             if stroke.render_cache.valid {
                 draw_cached_stroke_mesh(
@@ -271,7 +495,6 @@ pub fn draw_stroke(
                     viewport,
                 );
             } else {
-                // Safe lazy fallback if a caller constructed a Stroke without refreshing cache
                 let mut temp = StrokeRenderCache::default();
                 build_stroke_render_cache(
                     stroke.tool,
@@ -298,12 +521,13 @@ pub fn draw_stroke(
 
 /// Analytical physical-pixel AA transform for one cached `StrokeMeshVertex`.
 ///
-/// Produces `(screen_pos, coverage_alpha_multiplier)` so:
-/// - Strokes with `half_width * zoom >= aa_half` get a crisp ~1.1 physical-pixel AA fringe
-///   centered on the exact mathematical edge at every zoom level and display DPI (`ppp`).
+/// Produces `(screen_pos, coverage_alpha_multiplier)` matching the GPU vertex shader in
+/// `src/gpu_canvas.rs` bit-for-bit:
+/// - Strokes with `half_width * zoom >= aa_half` get a crisp `2 * AA_HALF_PHYS_PX` physical-pixel
+///   AA fringe centered on the exact mathematical edge at every zoom level and display DPI (`ppp`).
 /// - Thin/zoomed-out strokes (`half_width * zoom < aa_half`) smoothly collapse their inner
-///   edge onto the centerline (zero inversion/crossing) while maintaining a continuous
-///   `>= 1.1` physical-pixel AA tent with ink-mass-preserving alpha attenuation.
+///   edge onto the centerline (zero inversion/crossing) while maintaining a continuous AA tent
+///   with ink-mass-preserving alpha attenuation.
 #[inline]
 pub fn transform_stroke_vertex_to_screen(
     v: &crate::model::StrokeMeshVertex,
@@ -313,8 +537,8 @@ pub fn transform_stroke_vertex_to_screen(
     center: Pos2,
     pixels_per_point: f32,
 ) -> (Pos2, f32) {
-    let px = 1.0 / pixels_per_point.max(1.0);
-    let aa_half = 0.55 * px;
+    let px = 1.0 / pixels_per_point.max(0.5);
+    let aa_half = AA_HALF_PHYS_PX * px;
 
     let mut sx = center.x + (v.pos[0] - cam_x) * zoom;
     let mut sy = center.y + (v.pos[1] - cam_y) * zoom;
@@ -347,6 +571,44 @@ pub fn transform_stroke_vertex_to_screen(
     (Pos2::new(sx, sy), cov)
 }
 
+/// Append a cached brush mesh into an existing batched `egui::Mesh` (reducing N strokes to 1 draw call).
+pub fn append_cached_stroke_mesh_into(
+    mesh: &mut egui::Mesh,
+    cache: &StrokeRenderCache,
+    rgb: [u8; 4],
+    combined_opacity: f32,
+    camera: &Camera,
+    viewport: Rect,
+    ppp: f32,
+) {
+    if cache.vertices.is_empty() || cache.indices.is_empty() {
+        return;
+    }
+    let center = viewport.center();
+    let cam_x = camera.center[0];
+    let cam_y = camera.center[1];
+    let zoom = camera.zoom;
+    let base_a = combined_opacity.clamp(0.0, 1.0);
+    let (rf, gf, bf) = (rgb[0] as f32, rgb[1] as f32, rgb[2] as f32);
+
+    let base_vertex = mesh.vertices.len() as u32;
+    mesh.vertices.reserve(cache.vertices.len());
+    mesh.indices.reserve(cache.indices.len());
+
+    for v in &cache.vertices {
+        let (sp, cov) = transform_stroke_vertex_to_screen(v, cam_x, cam_y, zoom, center, ppp);
+        let a_f = (base_a * v.alpha * cov).clamp(0.0, 1.0);
+        let pr = (rf * a_f).round().clamp(0.0, 255.0) as u8;
+        let pg = (gf * a_f).round().clamp(0.0, 255.0) as u8;
+        let pb = (bf * a_f).round().clamp(0.0, 255.0) as u8;
+        let pa = (a_f * 255.0).round().clamp(0.0, 255.0) as u8;
+        mesh.colored_vertex(sp, Color32::from_rgba_premultiplied(pr, pg, pb, pa));
+    }
+    for &idx in &cache.indices {
+        mesh.indices.push(base_vertex + idx);
+    }
+}
+
 /// Fast O(V) world-to-screen transform of a cached brush mesh into a single `egui::Mesh`
 /// with zoom- and DPI-invariant screen-space anti-aliasing.
 pub fn draw_cached_stroke_mesh(
@@ -360,31 +622,89 @@ pub fn draw_cached_stroke_mesh(
     if cache.vertices.is_empty() || cache.indices.is_empty() {
         return;
     }
-    let center = viewport.center();
-    let cam_x = camera.center[0];
-    let cam_y = camera.center[1];
-    let zoom = camera.zoom;
-    let ppp = painter.ctx().pixels_per_point().max(1.0);
-    let base_a = combined_opacity.clamp(0.0, 1.0);
-    let (rf, gf, bf) = (rgb[0] as f32, rgb[1] as f32, rgb[2] as f32);
+    let ppp = painter.ctx().pixels_per_point().max(0.5);
+    let mut mesh = egui::Mesh::default();
+    append_cached_stroke_mesh_into(
+        &mut mesh,
+        cache,
+        rgb,
+        combined_opacity,
+        camera,
+        viewport,
+        ppp,
+    );
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Batched CPU-fallback stroke renderer for a contiguous slice of GPU-mesh strokes
+/// (used on non-glow backends like Windows `wgpu` and headless tests): collapses all
+/// frustum-visible strokes in a run into ONE `egui::Mesh` instead of N allocations/draw calls.
+pub fn draw_stroke_run_batched(
+    painter: &Painter,
+    strokes: &[Stroke],
+    layer_opacity: f32,
+    camera: &Camera,
+    viewport: Rect,
+) {
+    if strokes.is_empty() {
+        return;
+    }
+    let ppp = painter.ctx().pixels_per_point().max(0.5);
+    let pad_world = 48.0 / camera.zoom.max(0.05);
+    let half_w = viewport.width() * 0.5 / camera.zoom.max(0.05) + pad_world;
+    let half_h = viewport.height() * 0.5 / camera.zoom.max(0.05) + pad_world;
+    let world_view = Rect::from_center_size(
+        Pos2::new(camera.center[0], camera.center[1]),
+        Vec2::new(half_w * 2.0, half_h * 2.0),
+    );
 
     let mut mesh = egui::Mesh::default();
-    mesh.vertices.reserve(cache.vertices.len());
-    mesh.indices.extend_from_slice(&cache.indices);
-
-    for v in &cache.vertices {
-        let (sp, cov) = transform_stroke_vertex_to_screen(v, cam_x, cam_y, zoom, center, ppp);
-        let a_f = (base_a * v.alpha * cov).clamp(0.0, 1.0);
-        // True non-emissive premultiplied RGBA so layered Airbrush stamps and soft edges
-        // accumulate as natural pigment without sRGB additive glow clipping.
-        let pr = (rf * a_f).round().clamp(0.0, 255.0) as u8;
-        let pg = (gf * a_f).round().clamp(0.0, 255.0) as u8;
-        let pb = (bf * a_f).round().clamp(0.0, 255.0) as u8;
-        let pa = (a_f * 255.0).round().clamp(0.0, 255.0) as u8;
-        mesh.colored_vertex(sp, Color32::from_rgba_premultiplied(pr, pg, pb, pa));
+    for stroke in strokes {
+        if let Some(wb) = stroke_bounds(stroke) {
+            if !world_view.intersects(wb) {
+                continue;
+            }
+        }
+        if stroke.render_cache.valid {
+            append_cached_stroke_mesh_into(
+                &mut mesh,
+                &stroke.render_cache,
+                stroke.color,
+                stroke.opacity * layer_opacity,
+                camera,
+                viewport,
+                ppp,
+            );
+        } else {
+            let pts = stroke.render_points();
+            if !pts.is_empty() {
+                let mut temp = StrokeRenderCache::default();
+                build_stroke_render_cache(
+                    stroke.tool,
+                    pts,
+                    stroke.width,
+                    stroke.opacity,
+                    &stroke.pressure_mapping,
+                    &stroke.brush_params,
+                    stroke.id,
+                    &mut temp,
+                );
+                append_cached_stroke_mesh_into(
+                    &mut mesh,
+                    &temp,
+                    stroke.color,
+                    stroke.opacity * layer_opacity,
+                    camera,
+                    viewport,
+                    ppp,
+                );
+            }
+        }
     }
 
-    painter.add(Shape::mesh(mesh));
+    if !mesh.indices.is_empty() {
+        painter.add(Shape::mesh(mesh));
+    }
 }
 
 /// Render a parametric `VectorShape` in screen space using adaptive tessellation,
@@ -500,56 +820,60 @@ pub fn draw_shape(
     }
 }
 
-/// Simple robust ear-clipping / fan polygon fill for FilledStroke vector shapes.
+/// Robust ear-clipping polygon fill with analytical 1-physical-pixel outer AA fringe
+/// for `FilledStroke` and filled `VectorShape`s.
 fn draw_filled_polygon(painter: &Painter, pts: &[Pos2], color: Color32) {
-    if pts.len() < 3 {
+    if pts.is_empty() {
         return;
     }
-    // Remove duplicate closing point if present
+    // Remove duplicate closing / sub-half-pixel points
     let mut poly: Vec<Pos2> = Vec::with_capacity(pts.len());
     for &p in pts {
         if poly
             .last()
-            .map(|last| last.distance_sq(p) > 1.0)
+            .map(|last| last.distance_sq(p) > 0.25)
             .unwrap_or(true)
         {
             poly.push(p);
         }
     }
-    if poly.len() > 2 && poly.first().unwrap().distance_sq(*poly.last().unwrap()) < 4.0 {
+    if poly.len() > 2 && poly.first().unwrap().distance_sq(*poly.last().unwrap()) < 0.5 {
         poly.pop();
     }
     if poly.len() < 3 {
+        // Tiny zoomed-out filled polygon: draw a sub-pixel dot instead of disappearing
+        painter.circle_filled(poly[0], 0.9, color);
         return;
     }
 
-    // Build an egui Mesh with simple ear-clipping triangulation
+    let n = poly.len();
     let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(n * 2);
     for &p in &poly {
         mesh.colored_vertex(p, color);
     }
 
     // Determine polygon winding via signed area
     let mut area = 0.0f32;
-    for i in 0..poly.len() {
+    for i in 0..n {
         let a = poly[i];
-        let b = poly[(i + 1) % poly.len()];
+        let b = poly[(i + 1) % n];
         area += (a.x * b.y) - (b.x * a.y);
     }
     let ccw = area > 0.0;
 
-    let mut indices: Vec<u32> = (0..poly.len() as u32).collect();
+    let mut indices: Vec<u32> = (0..n as u32).collect();
     let mut guard = 0usize;
-    let max_iters = poly.len() * poly.len() + 16;
+    let max_iters = n * n + 16;
 
     while indices.len() > 3 && guard < max_iters {
         guard += 1;
-        let n = indices.len();
+        let rem = indices.len();
         let mut clipped = false;
-        for i in 0..n {
-            let prev = indices[(i + n - 1) % n];
+        for i in 0..rem {
+            let prev = indices[(i + rem - 1) % rem];
             let curr = indices[i];
-            let next = indices[(i + 1) % n];
+            let next = indices[(i + 1) % rem];
             let a = poly[prev as usize];
             let b = poly[curr as usize];
             let c = poly[next as usize];
@@ -560,7 +884,6 @@ fn draw_filled_polygon(painter: &Painter, pts: &[Pos2], color: Color32) {
                 continue;
             }
 
-            // Check no other vertex lies inside triangle (a, b, c)
             let mut any_inside = false;
             for &other in &indices {
                 if other == prev || other == curr || other == next {
@@ -585,10 +908,58 @@ fn draw_filled_polygon(painter: &Painter, pts: &[Pos2], color: Color32) {
     if indices.len() == 3 {
         mesh.add_triangle(indices[0], indices[1], indices[2]);
     } else if mesh.indices.is_empty() {
-        // Fallback triangle fan if self-intersecting
-        for i in 1..(poly.len() - 1) {
+        for i in 1..(n - 1) {
             mesh.add_triangle(0, i as u32, (i + 1) as u32);
         }
+    }
+
+    // Add analytical 1-physical-pixel outer AA fringe so filled polygons stay smooth even without MSAA
+    let ppp = painter.ctx().pixels_per_point().max(0.5);
+    let aa_px = 1.0 / ppp;
+    let outer_base = n as u32;
+    for i in 0..n {
+        let prev = poly[(i + n - 1) % n];
+        let curr = poly[i];
+        let next = poly[(i + 1) % n];
+        let e0 = curr - prev;
+        let e1 = next - curr;
+        let n0 = if e0.length_sq() > 1e-6 {
+            let u = e0.normalized();
+            if ccw {
+                Vec2::new(u.y, -u.x)
+            } else {
+                Vec2::new(-u.y, u.x)
+            }
+        } else {
+            Vec2::ZERO
+        };
+        let n1 = if e1.length_sq() > 1e-6 {
+            let u = e1.normalized();
+            if ccw {
+                Vec2::new(u.y, -u.x)
+            } else {
+                Vec2::new(-u.y, u.x)
+            }
+        } else {
+            Vec2::ZERO
+        };
+        let bis = n0 + n1;
+        let out_dir = if bis.length_sq() > 1e-5 {
+            let d = bis.normalized();
+            let miter = (1.0 / d.dot(n0).max(0.45)).min(1.6);
+            d * (aa_px * miter)
+        } else {
+            n1 * aa_px
+        };
+        mesh.colored_vertex(curr + out_dir, Color32::TRANSPARENT);
+    }
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let i0 = i as u32;
+        let i1 = next as u32;
+        let o0 = outer_base + i0;
+        let o1 = outer_base + i1;
+        mesh.indices.extend_from_slice(&[i0, o0, i1, i1, o0, o1]);
     }
 
     painter.add(Shape::mesh(mesh));
