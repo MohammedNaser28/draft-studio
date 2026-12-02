@@ -658,10 +658,10 @@ impl InputCollector {
         }
     }
 
-    /// Returns `ToolKind::Slice` when a focused stylus eraser is active; otherwise `selected`.
+    /// Returns `ToolKind::Eraser` when a focused stylus eraser is active; otherwise `selected`.
     pub fn effective_tool(&self, selected: ToolKind) -> ToolKind {
         if self.eraser_active && selected.is_drawing_tool() {
-            ToolKind::Slice
+            ToolKind::Eraser
         } else {
             selected
         }
@@ -910,7 +910,7 @@ mod tests {
         let mut collector = InputCollector::new(vec![Box::new(mock)]);
         collector.poll(4005, true, true);
         assert!(collector.is_eraser_active());
-        assert_eq!(collector.effective_tool(ToolKind::Pencil), ToolKind::Slice);
+        assert_eq!(collector.effective_tool(ToolKind::Pencil), ToolKind::Eraser);
 
         // Simulate hot-unplug via second backend event injection
         let mut unplug = MockTabletBackend::default();

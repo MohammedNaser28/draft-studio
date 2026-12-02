@@ -239,7 +239,7 @@ pub fn draw_stroke(
                 ));
             }
         }
-        ToolKind::WirePen | ToolKind::Select | ToolKind::Slice => {
+        ToolKind::WirePen | ToolKind::Select | ToolKind::Slice | ToolKind::Eraser => {
             if pts.len() == 1 {
                 let sp = world_to_screen(pts[0].pos(), camera, viewport);
                 painter.circle_filled(sp, (screen_width * 0.5).max(1.2), base_col);
@@ -1198,5 +1198,25 @@ pub fn draw_slice_cursor(painter: &Painter, pos: Pos2, radius: f32) {
         "Slice",
         FontId::proportional(10.5),
         col,
+    );
+}
+
+pub fn draw_eraser_cursor(painter: &Painter, pos: Pos2, radius: f32) {
+    let accent = Color32::from_rgb(224, 90, 71);
+    let ring_dark = Color32::from_rgba_unmultiplied(36, 40, 48, 190);
+    painter.circle_filled(
+        pos,
+        radius,
+        Color32::from_rgba_unmultiplied(255, 252, 248, 90),
+    );
+    painter.circle_stroke(pos, radius + 0.8, EguiStroke::new(1.1_f32, ring_dark));
+    painter.circle_stroke(pos, radius, EguiStroke::new(1.5_f32, accent));
+    painter.circle_filled(pos, 1.5, accent);
+    painter.text(
+        pos + Vec2::new(0.0, -radius - 10.0),
+        Align2::CENTER_CENTER,
+        "Eraser",
+        FontId::proportional(10.5),
+        accent,
     );
 }

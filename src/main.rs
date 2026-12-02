@@ -61,6 +61,8 @@ fn parse_cli() -> CliOptions {
             showcase_shapes = true;
         } else if arg == "--open-shapes" {
             preset = ShowcasePreset::ShapesPicker;
+        } else if arg == "--select-eraser" {
+            preset = ShowcasePreset::EraserSelected;
         } else if arg == "--open-colors" {
             preset = ShowcasePreset::ColorPalette;
         } else if arg == "--showcase-edit-shape" {
@@ -170,9 +172,8 @@ fn main() -> eframe::Result<()> {
         native_options.renderer = eframe::Renderer::Wgpu;
         let mut setup = WgpuSetupCreateNew::default();
         setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
-            let compatible = |a: &&wgpu::Adapter| {
-                surface.map_or(true, |s| a.is_surface_supported(s))
-            };
+            let compatible =
+                |a: &&wgpu::Adapter| surface.map_or(true, |s| a.is_surface_supported(s));
             let priority = |dt: wgpu::DeviceType| match dt {
                 wgpu::DeviceType::DiscreteGpu => 0,
                 wgpu::DeviceType::IntegratedGpu => 1,

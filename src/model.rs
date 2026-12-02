@@ -438,20 +438,22 @@ impl PressureMapping {
                 simulate_mouse_velocity: false,
                 curve: PressureCurve::from_preset(PressureCurvePreset::Soft),
             },
-            ToolKind::FilledStroke | ToolKind::WirePen | ToolKind::Select | ToolKind::Slice => {
-                Self {
-                    width_enabled: false,
-                    width_min_scale: 1.0,
-                    width_max_scale: 1.0,
-                    opacity_enabled: false,
-                    opacity_min_scale: 1.0,
-                    opacity_max_scale: 1.0,
-                    sensitivity: 0.0,
-                    pressure_smoothing: 0.0,
-                    simulate_mouse_velocity: false,
-                    curve: PressureCurve::from_preset(PressureCurvePreset::Linear),
-                }
-            }
+            ToolKind::FilledStroke
+            | ToolKind::WirePen
+            | ToolKind::Select
+            | ToolKind::Slice
+            | ToolKind::Eraser => Self {
+                width_enabled: false,
+                width_min_scale: 1.0,
+                width_max_scale: 1.0,
+                opacity_enabled: false,
+                opacity_min_scale: 1.0,
+                opacity_max_scale: 1.0,
+                sensitivity: 0.0,
+                pressure_smoothing: 0.0,
+                simulate_mouse_velocity: false,
+                curve: PressureCurve::from_preset(PressureCurvePreset::Linear),
+            },
         }
     }
 
@@ -501,6 +503,7 @@ pub enum ToolKind {
     WirePen,
     Select,
     Slice,
+    Eraser,
 }
 
 impl ToolKind {
@@ -515,6 +518,7 @@ impl ToolKind {
             ToolKind::WirePen => "Wire",
             ToolKind::Select => "Select",
             ToolKind::Slice => "Slice",
+            ToolKind::Eraser => "Eraser",
         }
     }
 
@@ -529,11 +533,12 @@ impl ToolKind {
             ToolKind::WirePen => "Uniform technical CAD line",
             ToolKind::Select => "Pick, nudge, scale & recolor",
             ToolKind::Slice => "Cut or erase vector strokes",
+            ToolKind::Eraser => "Erase strokes & shapes",
         }
     }
 
     pub fn is_drawing_tool(self) -> bool {
-        !matches!(self, ToolKind::Select | ToolKind::Slice)
+        !matches!(self, ToolKind::Select | ToolKind::Slice | ToolKind::Eraser)
     }
 
     pub fn supports_pressure_dynamics(self) -> bool {
@@ -632,6 +637,16 @@ impl ToolKind {
             ToolKind::Slice => ToolSlot {
                 kind: self,
                 width: 14.0,
+                opacity: 1.0,
+                smoothing: 0.0,
+                stabilization: 0.0,
+                color: [224, 90, 71, 255],
+                pressure_mapping: PressureMapping::for_tool(self),
+                brush_params: BrushParams::for_tool(self),
+            },
+            ToolKind::Eraser => ToolSlot {
+                kind: self,
+                width: 18.0,
                 opacity: 1.0,
                 smoothing: 0.0,
                 stabilization: 0.0,

@@ -1,17 +1,17 @@
 use crate::brush::rebuild_stroke_render_cache;
 use crate::canvas::{
-    draw_active_polyline_preview, draw_canvas_background_and_grid, draw_measurement_pill,
-    draw_polyline_vertex_overlay, draw_precision_guide, draw_selection_overlay, draw_shape,
-    draw_shape_hover_outline, draw_slice_cursor, draw_stroke, draw_stroke_hover_outline,
-    polyline_vertex_handles, selection_handles, SelectionHandleHover,
+    draw_active_polyline_preview, draw_canvas_background_and_grid, draw_eraser_cursor,
+    draw_measurement_pill, draw_polyline_vertex_overlay, draw_precision_guide,
+    draw_selection_overlay, draw_shape, draw_shape_hover_outline, draw_slice_cursor, draw_stroke,
+    draw_stroke_hover_outline, polyline_vertex_handles, selection_handles, SelectionHandleHover,
 };
 use crate::export::{
     export_svg, load_brush_slots, load_library, save_brush_slots, save_library,
     write_color_image_png,
 };
 use crate::geometry::{
-    hit_test_stroke, project_onto_guide, refresh_stroke_cache, rotate_stroke_around,
-    scale_stroke_around, screen_to_world, snap_to_grid_point, stroke_bounds,
+    erase_stroke_with_capsule, hit_test_stroke, project_onto_guide, refresh_stroke_cache,
+    rotate_stroke_around, scale_stroke_around, screen_to_world, snap_to_grid_point, stroke_bounds,
     stroke_intersects_rect, translate_stroke, world_to_screen, ActiveStrokeGeometry,
 };
 use crate::input::InputCollector;
@@ -103,11 +103,13 @@ enum SelectDrag {
 
 const TOOL_IDX_SELECT: usize = 7;
 const TOOL_IDX_SLICE: usize = 8;
+const TOOL_IDX_ERASER: usize = 9;
 
 /// Optional CLI showcase preset for automated visual verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShowcasePreset {
     Default,
+    EraserSelected,
     ShapesPicker,
     ColorPalette,
     EditParametricShape,
@@ -124,7 +126,7 @@ pub enum ShowcasePreset {
 pub struct DraftStudioApp {
     docs: Vec<Document>,
     active_doc: usize,
-    tools: [ToolSlot; 9],
+    tools: [ToolSlot; 10],
     active_tool: usize,
     ui_theme: UiTheme,
 
@@ -169,6 +171,8 @@ pub struct DraftStudioApp {
     hovered_object: Option<SceneObjectRef>,
     param_edit_undo_pushed: bool,
     slice_pushed_undo: bool,
+    eraser_pushed_undo: bool,
+    eraser_prev_world: Option<Pos2>,
 
     // Camera & cursor state
     panning: bool,
@@ -254,6 +258,7 @@ impl DraftStudioApp {
             ToolKind::WirePen.default_slot(),
             ToolKind::Select.default_slot(),
             ToolKind::Slice.default_slot(),
+            ToolKind::Eraser.default_slot(),
         ];
         if screenshot_path.is_none() {
             if let Some(saved) = load_brush_slots() {
@@ -299,7 +304,9 @@ impl DraftStudioApp {
                 | ShowcasePreset::Handwriting320
                 | ShowcasePreset::Handwriting55
         );
-        let mut active_tool = if matches!(
+        let mut active_tool = if preset == ShowcasePreset::EraserSelected {
+            TOOL_IDX_ERASER
+        } else if matches!(
             preset,
             ShowcasePreset::BrushDynamicsPanel | ShowcasePreset::BrushesZoomCloseup
         ) {
@@ -412,6 +419,8 @@ impl DraftStudioApp {
             hovered_object: None,
             param_edit_undo_pushed: false,
             slice_pushed_undo: false,
+            eraser_pushed_undo: false,
+            eraser_prev_world: None,
             panning: false,
             cursor_world: Pos2::ZERO,
             undo_stack: Vec::new(),
@@ -916,11 +925,15 @@ impl DraftStudioApp {
                     Key::Num7,
                     Key::Num8,
                     Key::Num9,
+                    Key::Num0,
                 ];
                 for (idx, k) in tool_keys.iter().enumerate() {
                     if i.key_pressed(*k) {
                         actions.push(UiAction::SelectTool(idx));
                     }
+                }
+                if i.key_pressed(Key::E) {
+                    actions.push(UiAction::SelectTool(TOOL_IDX_ERASER));
                 }
                 if i.key_pressed(Key::B) {
                     actions.push(UiAction::ToggleBrushDynamics);
@@ -1131,6 +1144,8 @@ impl DraftStudioApp {
                     self.show_shape_picker = false;
                     self.active_polyline.clear();
                     self.active_shape_drag = None;
+                    self.eraser_pushed_undo = false;
+                    self.eraser_prev_world = None;
                     self.active_tool = i.min(self.tools.len() - 1);
                     if !self.tools[self.active_tool]
                         .kind
@@ -2030,10 +2045,10 @@ impl DraftStudioApp {
             }
         }
 
-        // Stylus eraser automatically routes to Slice
+        // Physical stylus eraser end automatically routes to the dedicated Eraser tool
         if self.input_collector.is_eraser_active() {
-            let width = self.tools[TOOL_IDX_SLICE].width;
-            self.handle_slice_tool(ctx, response, viewport, width);
+            let width = self.tools[TOOL_IDX_ERASER].width;
+            self.handle_eraser_tool(ctx, response, viewport, width);
             return;
         }
 
@@ -2049,6 +2064,9 @@ impl DraftStudioApp {
             }
             ToolKind::Slice => {
                 self.handle_slice_tool(ctx, response, viewport, active_slot.width);
+            }
+            ToolKind::Eraser => {
+                self.handle_eraser_tool(ctx, response, viewport, active_slot.width);
             }
             _ => {
                 self.handle_drawing_tool(ctx, response, viewport, active_slot, now_ms);
@@ -2899,6 +2917,153 @@ impl DraftStudioApp {
         }
     }
 
+    fn handle_eraser_tool(
+        &mut self,
+        ctx: &Context,
+        response: &egui::Response,
+        viewport: Rect,
+        width: f32,
+    ) {
+        let active_layer_idx = self.doc().active_layer;
+        let can_edit = self
+            .doc()
+            .layers
+            .get(active_layer_idx)
+            .map(|l| l.is_editable())
+            .unwrap_or(false);
+
+        let world_radius = (width * 0.5).max(3.0 / self.doc().camera.zoom);
+
+        if response.drag_started_by(PointerButton::Primary) {
+            if !can_edit {
+                self.set_toast("Active layer is locked or hidden");
+                return;
+            }
+            self.eraser_pushed_undo = false;
+            self.eraser_prev_world = None;
+        }
+
+        if ctx.input(|i| i.pointer.primary_down())
+            && (response.dragged() || response.is_pointer_button_down_on())
+        {
+            if !can_edit {
+                return;
+            }
+            let mut frame_moves: Vec<Pos2> = Vec::new();
+            ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::PointerMoved(p) = ev {
+                        frame_moves.push(*p);
+                    }
+                }
+            });
+            if frame_moves.is_empty() {
+                if let Some(sp) = response.interact_pointer_pos() {
+                    frame_moves.push(sp);
+                }
+            }
+            for sp in frame_moves {
+                let wp = screen_to_world(sp, &self.doc().camera, viewport);
+                let from = self.eraser_prev_world.unwrap_or(wp);
+                self.erase_at_segment(from, wp, world_radius);
+                self.eraser_prev_world = Some(wp);
+            }
+        } else if response.clicked_by(PointerButton::Primary) {
+            if !can_edit {
+                self.set_toast("Active layer is locked or hidden");
+                return;
+            }
+            self.eraser_pushed_undo = false;
+            if let Some(sp) = response.interact_pointer_pos() {
+                let wp = screen_to_world(sp, &self.doc().camera, viewport);
+                self.erase_at_segment(wp, wp, world_radius);
+            }
+            self.eraser_pushed_undo = false;
+            self.eraser_prev_world = None;
+        } else {
+            self.eraser_pushed_undo = false;
+            self.eraser_prev_world = None;
+        }
+    }
+
+    fn erase_at_segment(&mut self, from_world: Pos2, to_world: Pos2, world_radius: f32) -> bool {
+        let idx = self.doc().active_layer;
+        let is_editable = self
+            .doc()
+            .layers
+            .get(idx)
+            .map(|l| l.is_editable())
+            .unwrap_or(false);
+        if !is_editable {
+            return false;
+        }
+
+        let safe_r = world_radius.max(0.5);
+        let mut next_id = self.doc().next_id;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+
+        let mut new_strokes: Option<Vec<Stroke>> = None;
+        let mut hit_shape_ids: Vec<u64> = Vec::new();
+
+        if let Some(layer) = self.doc().layers.get(idx) {
+            for (i, s) in layer.strokes.iter().enumerate() {
+                if let Some(frags) =
+                    erase_stroke_with_capsule(s, from_world, to_world, safe_r, &mut alloc)
+                {
+                    let vec = new_strokes.get_or_insert_with(|| {
+                        let mut v = Vec::with_capacity(layer.strokes.len() + 2);
+                        v.extend_from_slice(&layer.strokes[..i]);
+                        v
+                    });
+                    vec.extend(frags);
+                } else if let Some(ref mut vec) = new_strokes {
+                    vec.push(s.clone());
+                }
+            }
+
+            let dist = from_world.distance(to_world);
+            let steps = ((dist / (safe_r * 0.5).max(1.0)).ceil() as usize).clamp(1, 64);
+            for sh in &layer.shapes {
+                let mut hit = false;
+                for step in 0..=steps {
+                    let t = step as f32 / steps as f32;
+                    let pt = from_world.lerp(to_world, t);
+                    if sh.hit_test(pt, safe_r) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if hit {
+                    hit_shape_ids.push(sh.id);
+                }
+            }
+        }
+
+        if new_strokes.is_none() && hit_shape_ids.is_empty() {
+            return false;
+        }
+
+        if !self.eraser_pushed_undo {
+            self.push_undo();
+            self.eraser_pushed_undo = true;
+        }
+
+        self.doc_mut().next_id = next_id;
+        if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
+            if let Some(strokes) = new_strokes {
+                layer.strokes = strokes;
+            }
+            if !hit_shape_ids.is_empty() {
+                layer.shapes.retain(|sh| !hit_shape_ids.contains(&sh.id));
+            }
+        }
+        true
+    }
+
     fn handle_screenshot_lifecycle(&mut self, ctx: &Context) {
         let Some(path) = self.screenshot_path.clone() else {
             return;
@@ -3256,13 +3421,29 @@ impl eframe::App for DraftStudioApp {
                     );
                 }
 
-                // Slice tool or active stylus cursor ring
-                if !self.shapes_active
-                    && (self.tools[self.active_tool].kind == ToolKind::Slice
-                        || self.input_collector.is_eraser_active())
-                    && response.hovered()
-                {
-                    if let Some(sp) = ctx.input(|i| i.pointer.hover_pos()) {
+                // Eraser, Slice, or active stylus cursor ring
+                let stylus_eraser = self.input_collector.is_eraser_active();
+                let active_kind = self.tools[self.active_tool].kind;
+                let hover_or_stylus = {
+                    let mouse_hover = if response.hovered() {
+                        ctx.input(|i| i.pointer.hover_pos())
+                    } else {
+                        None
+                    };
+                    #[cfg(target_os = "linux")]
+                    let stylus_hover = self.wayland_stylus_pos.filter(|sp| rect.contains(*sp));
+                    #[cfg(not(target_os = "linux"))]
+                    let stylus_hover: Option<Pos2> = None;
+                    mouse_hover.or(stylus_hover)
+                };
+
+                if !self.shapes_active && (active_kind == ToolKind::Eraser || stylus_eraser) {
+                    if let Some(sp) = hover_or_stylus {
+                        let r = (self.tools[TOOL_IDX_ERASER].width * 0.5 * cam.zoom).max(4.0);
+                        draw_eraser_cursor(&painter, sp, r);
+                    }
+                } else if !self.shapes_active && active_kind == ToolKind::Slice {
+                    if let Some(sp) = hover_or_stylus {
                         let r = (self.tools[TOOL_IDX_SLICE].width * 0.6).max(8.0);
                         draw_slice_cursor(&painter, sp, r);
                     }
@@ -4123,5 +4304,153 @@ mod tests {
         let svg = render_svg_string(&loaded);
         assert!(svg.contains("<svg "));
         assert!(!svg.contains("NaN"));
+    }
+
+    #[test]
+    fn eraser_tool_is_selectable_erases_strokes_and_shapes_and_preserves_other_tools() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+        );
+
+        // All 9 existing tools remain at their exact indices, and Eraser is added at slot 9
+        let expected_kinds = [
+            ToolKind::Pen,
+            ToolKind::FountainPen,
+            ToolKind::Pencil,
+            ToolKind::Marker,
+            ToolKind::Airbrush,
+            ToolKind::FilledStroke,
+            ToolKind::WirePen,
+            ToolKind::Select,
+            ToolKind::Slice,
+            ToolKind::Eraser,
+        ];
+        for (i, &kind) in expected_kinds.iter().enumerate() {
+            assert_eq!(app.tools[i].kind, kind);
+        }
+
+        // Selecting Eraser via UiAction activates it independently and exits shapes/dynamics
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+        app.apply_actions(vec![UiAction::ActivateShapes], vp);
+        assert!(app.shapes_active);
+        app.apply_actions(vec![UiAction::SelectTool(TOOL_IDX_ERASER)], vp);
+        assert!(!app.shapes_active);
+        assert_eq!(app.active_tool, TOOL_IDX_ERASER);
+        assert_eq!(app.tools[app.active_tool].kind, ToolKind::Eraser);
+        assert!(!app.show_brush_dynamics);
+
+        // Set up a controlled blank doc with 2 strokes + 1 vector shape
+        app.docs[0] = Document::new_blank("eraser-test", "Eraser Integration");
+        app.active_doc = 0;
+        let layer_idx = app.doc().active_layer;
+
+        let s1_id = app.doc_mut().alloc_id();
+        let s2_id = app.doc_mut().alloc_id();
+        let rect_id = app.doc_mut().alloc_id();
+
+        let mut s1 = Stroke {
+            id: s1_id,
+            tool: ToolKind::Pen,
+            color: [34, 38, 44, 255],
+            width: 3.2,
+            opacity: 1.0,
+            smoothing: 0.25,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+            brush_params: BrushParams::for_tool(ToolKind::Pen),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: vec![
+                StrokePoint::from_mouse(-120.0, 0.0, 0),
+                StrokePoint::from_mouse(0.0, 0.0, 10),
+                StrokePoint::from_mouse(120.0, 0.0, 20),
+            ],
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut s1);
+
+        let mut s2 = Stroke {
+            id: s2_id,
+            tool: ToolKind::Marker,
+            color: [224, 90, 71, 255],
+            width: 14.0,
+            opacity: 0.4,
+            smoothing: 0.3,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Marker),
+            brush_params: BrushParams::for_tool(ToolKind::Marker),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: vec![
+                StrokePoint::from_mouse(-100.0, 140.0, 0),
+                StrokePoint::from_mouse(100.0, 140.0, 15),
+            ],
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut s2);
+
+        app.shape_cfg.active_kind = ShapeKind::Rectangle;
+        app.shape_cfg.fill_enabled = true;
+        let rect = build_shape_from_drag(
+            rect_id,
+            Pos2::new(-30.0, -90.0),
+            Pos2::new(30.0, -40.0),
+            false,
+            false,
+            &app.shape_cfg,
+        );
+
+        app.doc_mut().layers[layer_idx].strokes.extend([s1, s2]);
+        app.doc_mut().layers[layer_idx].shapes.push(rect);
+
+        // Locked layer blocks erasing cleanly
+        app.doc_mut().layers[layer_idx].locked = true;
+        assert!(!app.erase_at_segment(Pos2::new(0.0, -25.0), Pos2::new(0.0, 25.0), 10.0));
+        assert_eq!(app.doc().layers[layer_idx].strokes.len(), 2);
+        app.doc_mut().layers[layer_idx].locked = false;
+
+        // Erasing across s1 splits s1 into 2 valid strokes while leaving s2 untouched
+        assert!(app.erase_at_segment(Pos2::new(0.0, -25.0), Pos2::new(0.0, 25.0), 10.0));
+        assert_eq!(app.doc().layers[layer_idx].strokes.len(), 3);
+        assert!(app.doc().layers[layer_idx]
+            .strokes
+            .iter()
+            .any(|s| s.id == s2_id));
+        assert!(app.doc().layers[layer_idx]
+            .strokes
+            .iter()
+            .all(|s| s.render_cache.valid));
+
+        // Continuing same drag across rect erases rect without pushing a duplicate undo snapshot
+        assert!(app.erase_at_segment(Pos2::new(0.0, -65.0), Pos2::new(10.0, -65.0), 10.0));
+        assert!(app.doc().layers[layer_idx].shapes.is_empty());
+
+        // Single Undo restores both the split stroke and the erased shape
+        app.undo();
+        assert_eq!(app.doc().layers[layer_idx].strokes.len(), 2);
+        assert_eq!(app.doc().layers[layer_idx].shapes.len(), 1);
+
+        // Redo re-applies the erase cleanly
+        app.redo();
+        assert_eq!(app.doc().layers[layer_idx].strokes.len(), 3);
+        assert!(app.doc().layers[layer_idx].shapes.is_empty());
+
+        // Serialization and SVG export remain valid on erased fragments
+        let json = serde_json::to_string(app.doc()).expect("serialize erased doc");
+        let mut reloaded: Document = serde_json::from_str(&json).expect("reload erased doc");
+        reloaded.normalize_loaded();
+        let svg = render_svg_string(&reloaded);
+        assert!(svg.contains("<svg "));
+        assert!(!svg.contains("NaN"));
+
+        // Switching back to Pen works cleanly
+        app.apply_actions(vec![UiAction::SelectTool(0)], vp);
+        assert_eq!(app.tools[app.active_tool].kind, ToolKind::Pen);
     }
 }

@@ -555,6 +555,268 @@ pub fn rotate_stroke_around(stroke: &mut Stroke, pivot: Pos2, angle_rad: f32) {
     refresh_stroke_cache(stroke);
 }
 
+/// Intersect line segment `p0 -> p1` (`t in [0, 1]`) with closed disk `(center, radius)`.
+fn segment_disk_interval(p0: Pos2, p1: Pos2, center: Pos2, radius: f32) -> Option<(f32, f32)> {
+    let d = p1 - p0;
+    let f = p0 - center;
+    let r2 = radius * radius;
+    let a = d.length_sq();
+    if a < 1e-8 {
+        return if f.length_sq() <= r2 {
+            Some((0.0, 1.0))
+        } else {
+            None
+        };
+    }
+    let b = 2.0 * f.dot(d);
+    let c = f.length_sq() - r2;
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let sqrt_d = disc.sqrt();
+    let t0 = ((-b - sqrt_d) / (2.0 * a)).clamp(0.0, 1.0);
+    let t1 = ((-b + sqrt_d) / (2.0 * a)).clamp(0.0, 1.0);
+    if t1 < t0 || ((-b + sqrt_d) / (2.0 * a) < 0.0) || ((-b - sqrt_d) / (2.0 * a) > 1.0) {
+        return None;
+    }
+    Some((t0, t1))
+}
+
+/// Intersect line segment `p0 -> p1` (`t in [0, 1]`) with a swept capsule `(cap_a -> cap_b, radius)`.
+/// Because a capsule is convex, the intersection with any segment is either empty or one closed interval `[t0, t1]`.
+pub fn segment_capsule_interval(
+    p0: Pos2,
+    p1: Pos2,
+    cap_a: Pos2,
+    cap_b: Pos2,
+    radius: f32,
+) -> Option<(f32, f32)> {
+    let mut best: Option<(f32, f32)> = None;
+    let mut merge = |iv: Option<(f32, f32)>| {
+        if let Some((a, b)) = iv {
+            best = Some(match best {
+                Some((lo, hi)) => (lo.min(a), hi.max(b)),
+                None => (a, b),
+            });
+        }
+    };
+
+    merge(segment_disk_interval(p0, p1, cap_a, radius));
+    let ab = cap_b - cap_a;
+    let len = ab.length();
+    if len > 1e-5 {
+        merge(segment_disk_interval(p0, p1, cap_b, radius));
+
+        // Oriented rectangle between cap_a and cap_b of half-width `radius`
+        let dir = ab / len;
+        let perp = Vec2::new(-dir.y, dir.x);
+        let d = p1 - p0;
+        let rel = p0 - cap_a;
+
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        let clip_slab =
+            |val0: f32, dv: f32, min_v: f32, max_v: f32, lo: &mut f32, hi: &mut f32| -> bool {
+                if dv.abs() < 1e-8 {
+                    val0 >= min_v && val0 <= max_v
+                } else {
+                    let mut t_a = (min_v - val0) / dv;
+                    let mut t_b = (max_v - val0) / dv;
+                    if t_a > t_b {
+                        std::mem::swap(&mut t_a, &mut t_b);
+                    }
+                    *lo = lo.max(t_a);
+                    *hi = hi.min(t_b);
+                    *lo <= *hi
+                }
+            };
+
+        if clip_slab(rel.dot(dir), d.dot(dir), 0.0, len, &mut lo, &mut hi)
+            && clip_slab(
+                rel.dot(perp),
+                d.dot(perp),
+                -radius,
+                radius,
+                &mut lo,
+                &mut hi,
+            )
+        {
+            merge(Some((lo, hi)));
+        }
+    }
+
+    best
+}
+
+fn point_in_polygon(pt: Pos2, poly: &[StrokePoint]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let pi = poly[i].pos();
+        let pj = poly[j].pos();
+        let intersects = ((pi.y > pt.y) != (pj.y > pt.y))
+            && (pt.x < (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y + 1e-12) + pi.x);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn polyline_arc_len(pts: &[StrokePoint]) -> f32 {
+    pts.windows(2)
+        .map(|w| w[0].pos().distance(w[1].pos()))
+        .sum()
+}
+
+/// Geometrically erase portions of `stroke` intersecting the swept capsule `(cap_a -> cap_b, radius)`.
+///
+/// Returns `None` if the stroke is untouched, or `Some(fragments)` containing `0`, `1`, or `2+`
+/// surviving strokes with interpolated stylus metadata and refreshed render caches.
+pub fn erase_stroke_with_capsule(
+    stroke: &Stroke,
+    cap_a: Pos2,
+    cap_b: Pos2,
+    radius: f32,
+    alloc_id: &mut impl FnMut() -> u64,
+) -> Option<Vec<Stroke>> {
+    let safe_r = radius.max(0.5);
+    let eff_r = safe_r + stroke.width * 0.35;
+
+    // Fast AABB rejection
+    if let Some(bounds) = stroke_bounds(stroke) {
+        let cap_bounds = Rect::from_two_pos(cap_a, cap_b).expand(eff_r + stroke.width * 0.5 + 1.0);
+        if !bounds.intersects(cap_bounds) {
+            return None;
+        }
+    } else {
+        return None;
+    }
+
+    // Closed FilledStroke: erase whole fill when capsule touches edge or interior
+    if stroke.tool == crate::model::ToolKind::FilledStroke {
+        let rpts = stroke.render_points();
+        let mut hit = point_in_polygon(cap_a, rpts) || point_in_polygon(cap_b, rpts);
+        if !hit {
+            for w in rpts.windows(2) {
+                if segment_capsule_interval(w[0].pos(), w[1].pos(), cap_a, cap_b, eff_r).is_some() {
+                    hit = true;
+                    break;
+                }
+            }
+            if !hit && rpts.len() >= 3 {
+                if segment_capsule_interval(
+                    rpts.last().unwrap().pos(),
+                    rpts[0].pos(),
+                    cap_a,
+                    cap_b,
+                    eff_r,
+                )
+                .is_some()
+                {
+                    hit = true;
+                }
+            }
+        }
+        return if hit { Some(Vec::new()) } else { None };
+    }
+
+    // Single-point dot stroke
+    if stroke.points.len() == 1 {
+        let d = dist_point_to_segment(stroke.points[0].pos(), cap_a, cap_b);
+        return if d <= safe_r + stroke.width * 0.5 {
+            Some(Vec::new())
+        } else {
+            None
+        };
+    }
+
+    // For straight-line mode (smoothing >= 0.96), work on the true rendered endpoints
+    let source_pts: Vec<StrokePoint> = if stroke.smoothing >= 0.96 && stroke.points.len() >= 2 {
+        vec![stroke.points[0], *stroke.points.last().unwrap()]
+    } else {
+        stroke.points.clone()
+    };
+
+    let mut pieces: Vec<Vec<StrokePoint>> = Vec::new();
+    let mut current: Vec<StrokePoint> = Vec::new();
+    let mut any_hit = false;
+
+    for w in source_pts.windows(2) {
+        let p0 = w[0];
+        let p1 = w[1];
+        if let Some((t0, t1)) = segment_capsule_interval(p0.pos(), p1.pos(), cap_a, cap_b, eff_r) {
+            any_hit = true;
+            if t0 > 1e-4 {
+                if current.is_empty() {
+                    current.push(p0);
+                }
+                let cut = interpolate_point(&p0, &p1, t0);
+                if current
+                    .last()
+                    .map(|last| last.pos().distance(cut.pos()) > 1e-3)
+                    .unwrap_or(true)
+                {
+                    current.push(cut);
+                }
+            }
+            if current.len() >= 2 && polyline_arc_len(&current) >= 0.5 {
+                pieces.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            if t1 < 1.0 - 1e-4 {
+                let resume = interpolate_point(&p0, &p1, t1);
+                current.push(resume);
+                if resume.pos().distance(p1.pos()) > 1e-3 {
+                    current.push(p1);
+                }
+            }
+        } else {
+            if current.is_empty() {
+                current.push(p0);
+            }
+            current.push(p1);
+        }
+    }
+
+    if current.len() >= 2 && polyline_arc_len(&current) >= 0.5 {
+        pieces.push(current);
+    }
+
+    if !any_hit {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(pieces.len());
+    for pts in pieces {
+        let mut frag = Stroke {
+            id: alloc_id(),
+            tool: stroke.tool,
+            color: stroke.color,
+            width: stroke.width,
+            opacity: stroke.opacity,
+            smoothing: stroke.smoothing,
+            stabilization: stroke.stabilization,
+            pressure_mapping: stroke.pressure_mapping,
+            brush_params: stroke.brush_params,
+            input_provenance: stroke.input_provenance,
+            points: pts,
+            smoothed: Vec::new(),
+            render_cache: crate::model::StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut frag);
+        out.push(frag);
+    }
+
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,5 +983,148 @@ mod tests {
         let mut full_out = Vec::new();
         build_stroke_geometry(&raw, 0.4, 0.5, &mut stab, &mut scratch, &mut full_out);
         assert_eq!(live_out, full_out);
+    }
+
+    #[test]
+    fn erase_stroke_splits_two_point_segment_and_preserves_metadata() {
+        let mut stroke = Stroke {
+            id: 10,
+            tool: ToolKind::FountainPen,
+            color: [30, 34, 40, 255],
+            width: 4.0,
+            opacity: 1.0,
+            smoothing: 0.0,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::FountainPen),
+            brush_params: crate::model::BrushParams::for_tool(ToolKind::FountainPen),
+            input_provenance: PressureProvenance::Hardware,
+            points: vec![
+                StrokePoint::from_hardware(0.0, 0.0, 0.2, Some(-20.0), Some(10.0), 0),
+                StrokePoint::from_hardware(200.0, 0.0, 0.8, Some(20.0), Some(-10.0), 200),
+            ],
+            smoothed: Vec::new(),
+            render_cache: crate::model::StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut stroke);
+
+        let mut next_id = 100_u64;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+
+        // Untouched region returns None
+        assert!(erase_stroke_with_capsule(
+            &stroke,
+            Pos2::new(100.0, 80.0),
+            Pos2::new(100.0, 120.0),
+            10.0,
+            &mut alloc
+        )
+        .is_none());
+
+        // Sweeping vertically across the middle splits cleanly into 2 fragments
+        let frags = erase_stroke_with_capsule(
+            &stroke,
+            Pos2::new(100.0, -30.0),
+            Pos2::new(100.0, 30.0),
+            10.0,
+            &mut alloc,
+        )
+        .expect("stroke should be split");
+        assert_eq!(frags.len(), 2);
+        assert!(frags[0].render_cache.valid && frags[1].render_cache.valid);
+        assert_eq!(frags[0].tool, ToolKind::FountainPen);
+        assert_eq!(frags[1].tool, ToolKind::FountainPen);
+
+        // Left piece ends near 100 - (10 + 0.35*4) = 88.6, right piece starts near 111.4
+        let left_end = frags[0].points.last().unwrap();
+        let right_start = frags[1].points.first().unwrap();
+        assert!(
+            (left_end.x - 88.6).abs() < 0.2,
+            "left_end.x = {}",
+            left_end.x
+        );
+        assert!(
+            (right_start.x - 111.4).abs() < 0.2,
+            "right_start.x = {}",
+            right_start.x
+        );
+        // Interpolated hardware stylus pressure & tilt preserved at split points
+        assert!(left_end.has_tilt && left_end.is_hardware_pressure());
+        assert!(right_start.has_tilt && right_start.is_hardware_pressure());
+        assert!(left_end.pressure > 0.2 && left_end.pressure < 0.5);
+        assert!(right_start.pressure > 0.5 && right_start.pressure < 0.8);
+    }
+
+    #[test]
+    fn erase_stroke_handles_complete_removal_and_filled_strokes() {
+        let mut short = Stroke {
+            id: 20,
+            tool: ToolKind::Pen,
+            color: [20, 20, 20, 255],
+            width: 3.0,
+            opacity: 1.0,
+            smoothing: 0.2,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+            brush_params: crate::model::BrushParams::for_tool(ToolKind::Pen),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: vec![
+                StrokePoint::from_mouse(0.0, 0.0, 0),
+                StrokePoint::from_mouse(12.0, 0.0, 10),
+            ],
+            smoothed: Vec::new(),
+            render_cache: crate::model::StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut short);
+
+        let mut next_id = 200_u64;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+        let wiped = erase_stroke_with_capsule(
+            &short,
+            Pos2::new(-5.0, 0.0),
+            Pos2::new(20.0, 0.0),
+            12.0,
+            &mut alloc,
+        )
+        .expect("short stroke should be hit");
+        assert!(wiped.is_empty());
+
+        let filled = Stroke {
+            id: 21,
+            tool: ToolKind::FilledStroke,
+            color: [86, 152, 168, 255],
+            width: 2.0,
+            opacity: 0.4,
+            smoothing: 0.0,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::FilledStroke),
+            brush_params: crate::model::BrushParams::for_tool(ToolKind::FilledStroke),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: vec![
+                StrokePoint::from_mouse(0.0, 0.0, 0),
+                StrokePoint::from_mouse(40.0, 0.0, 10),
+                StrokePoint::from_mouse(40.0, 40.0, 20),
+                StrokePoint::from_mouse(0.0, 40.0, 30),
+            ],
+            smoothed: Vec::new(),
+            render_cache: crate::model::StrokeRenderCache::default(),
+        };
+        // Interior hit removes filled stroke
+        let fill_hit = erase_stroke_with_capsule(
+            &filled,
+            Pos2::new(20.0, 20.0),
+            Pos2::new(20.0, 20.0),
+            6.0,
+            &mut alloc,
+        )
+        .expect("interior hit should erase filled stroke");
+        assert!(fill_hit.is_empty());
     }
 }

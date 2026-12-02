@@ -495,13 +495,13 @@ pub fn draw_top_right_bar(
     }
 }
 
-/// Left-edge balanced 9-slot Concentric Radial Tool Wheel + Dedicated Shapes Category Satellite Orb
+/// Left-edge balanced 10-slot Concentric Radial Tool Wheel + Dedicated Shapes Category Satellite Orb
 /// + Contextual Properties Panel (adapts cleanly between Brushes, Shapes Creation, and Selected Vector Editing).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_tool_wheel(
     ctx: &Context,
     theme: &Theme,
-    tools: &mut [ToolSlot; 9],
+    tools: &mut [ToolSlot; 10],
     active_tool: usize,
     shapes_active: bool,
     show_shape_picker: bool,
@@ -531,9 +531,9 @@ pub fn draw_tool_wheel(
         .order(Order::Foreground)
         .show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(wheel_w, wheel_h), Sense::hover());
-            let center = Pos2::new(rect.min.x + 130.0, rect.min.y + 140.0);
-            let outer_r = 126.0_f32;
-            let ring_r = 91.0_f32;
+            let center = Pos2::new(rect.min.x + 141.0, rect.min.y + 150.0);
+            let outer_r = 137.0_f32;
+            let ring_r = 102.0_f32;
             let hub_r = 34.0_f32;
             let painter = ui.painter();
 
@@ -543,7 +543,7 @@ pub fn draw_tool_wheel(
             painter.circle_stroke(center, outer_r, EguiStroke::new(1.0_f32, theme.border));
             painter.circle_stroke(center, ring_r, EguiStroke::new(1.0_f32, theme.divider));
 
-            // 9 balanced radial tool slots with unmistakable icons + always-visible micro-labels
+            // 10 balanced radial tool slots with unmistakable icons + always-visible micro-labels
             let slot_r = 25.0_f32;
             let slot_count = tools.len() as f32;
             for (i, slot) in tools.iter().enumerate() {
@@ -624,10 +624,15 @@ pub fn draw_tool_wheel(
                 if resp.clicked() {
                     actions.push(UiAction::SelectTool(i));
                 }
+                let shortcut = if slot.kind == ToolKind::Eraser {
+                    "0 / E".to_string()
+                } else {
+                    format!("{}", i + 1)
+                };
                 resp.on_hover_text(format!(
                     "{} ({}) — {}",
                     slot.kind.label(),
-                    i + 1,
+                    shortcut,
                     slot.kind.short_desc()
                 ));
             }
@@ -2966,7 +2971,7 @@ pub fn draw_settings_popover(
                                     ui.add_space(space::XS);
                                     ui.label(theme.rich(
                                         TypeRole::HelperText,
-                                        "Left Drag: Draw / Select  •  Space / Right Drag: Pan\nScroll: Zoom  •  1–9: Tools  •  B: Brush  •  H: Shapes\n[ / ]: Size  •  G: Grid  •  S: Snap  •  R: Guide  •  C: Color  •  L: Layers",
+                                        "Left Drag: Draw / Select  •  Space / Right Drag: Pan\nScroll: Zoom  •  1–9, 0/E: Tools  •  B: Brush  •  H: Shapes\n[ / ]: Size  •  G: Grid  •  S: Snap  •  R: Guide  •  C: Color  •  L: Layers",
                                     ));
                                 });
                         });
@@ -3246,7 +3251,7 @@ pub fn draw_bottom_bar(
                                 if screen.width() >= 1060.0 {
                                     ui.label(theme.rich(
                                         TypeRole::StatusInfo,
-                                        "Space / Right-Drag: Pan  •  Scroll: Zoom  •  1–9: Tools  •  B: Brush  •  H: Shapes",
+                                        "Space / Right-Drag: Pan  •  Scroll: Zoom  •  1–9, 0/E: Tools  •  B: Brush  •  H: Shapes",
                                     ));
                                 }
                             });
@@ -3707,7 +3712,12 @@ fn draw_vector_icon(painter: &Painter, c: Pos2, icon: VectorIcon, col: Color32) 
                 for dy in [-3.4_f32, 3.4] {
                     let r = Rect::from_center_size(c + Vec2::new(dx, dy), Vec2::splat(4.6));
                     painter.rect_filled(r, 1.3, soft);
-                    painter.rect_stroke(r, 1.3, EguiStroke::new(1.3_f32, col), egui::StrokeKind::Middle);
+                    painter.rect_stroke(
+                        r,
+                        1.3,
+                        EguiStroke::new(1.3_f32, col),
+                        egui::StrokeKind::Middle,
+                    );
                 }
             }
         }
@@ -4070,11 +4080,7 @@ fn draw_tool_glyph(painter: &Painter, c: Pos2, kind: ToolKind, ink: Color32, swa
             ));
             // Graphite lead point
             painter.add(Shape::convex_polygon(
-                vec![
-                    tip,
-                    tip.lerp(w1, 0.36),
-                    tip.lerp(w2, 0.36),
-                ],
+                vec![tip, tip.lerp(w1, 0.36), tip.lerp(w2, 0.36)],
                 ink,
                 EguiStroke::NONE,
             ));
@@ -4205,7 +4211,12 @@ fn draw_tool_glyph(painter: &Painter, c: Pos2, kind: ToolKind, ink: Color32, swa
             for pt in [p0, p1] {
                 let node = Rect::from_center_size(pt, Vec2::splat(4.4));
                 painter.rect_filled(node, 0.6, Color32::WHITE);
-                painter.rect_stroke(node, 0.6, EguiStroke::new(1.3_f32, swatch), egui::StrokeKind::Middle);
+                painter.rect_stroke(
+                    node,
+                    0.6,
+                    EguiStroke::new(1.3_f32, swatch),
+                    egui::StrokeKind::Middle,
+                );
             }
             // Precision midpoint crosshair reticle
             painter.circle_stroke(c, 3.6, EguiStroke::new(1.1_f32, ink));
@@ -4232,7 +4243,10 @@ fn draw_tool_glyph(painter: &Painter, c: Pos2, kind: ToolKind, ink: Color32, swa
                 EguiStroke::new(2.2_f32, ink),
             );
             // Marquee corner badge at bottom-right
-            let m = EguiStroke::new(1.2_f32, Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 145));
+            let m = EguiStroke::new(
+                1.2_f32,
+                Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 145),
+            );
             painter.line_segment([c + Vec2::new(3.2, 6.8), c + Vec2::new(7.4, 6.8)], m);
             painter.line_segment([c + Vec2::new(7.4, 2.8), c + Vec2::new(7.4, 6.8)], m);
         }
@@ -4261,6 +4275,41 @@ fn draw_tool_glyph(painter: &Painter, c: Pos2, kind: ToolKind, ink: Color32, swa
             painter.line_segment(
                 [c + Vec2::new(-3.6, -7.0), c + Vec2::new(3.6, 7.2)],
                 EguiStroke::new(2.0_f32, Color32::from_rgb(224, 90, 71)),
+            );
+        }
+        ToolKind::Eraser => {
+            // Classic angled two-tone block eraser resting over a clean swipe baseline
+            let p_tl = c + Vec2::new(-0.8, -7.2);
+            let p_tr = c + Vec2::new(6.8, -1.6);
+            let p_mr = c + Vec2::new(2.6, 4.0);
+            let p_ml = c + Vec2::new(-5.0, -1.6);
+            let p_bl = c + Vec2::new(-7.4, 1.8);
+            let p_bm = c + Vec2::new(-2.4, 5.6);
+            let p_br = c + Vec2::new(0.2, 5.6);
+
+            // Upper sleeve half
+            painter.add(Shape::convex_polygon(
+                vec![p_tl, p_tr, p_mr, p_ml],
+                ink_soft,
+                EguiStroke::new(1.25_f32, ink),
+            ));
+            // Lower soft pink rubber erasing tip
+            painter.add(Shape::convex_polygon(
+                vec![p_ml, p_mr, p_br, p_bm, p_bl],
+                Color32::from_rgb(236, 152, 154),
+                EguiStroke::new(1.25_f32, ink),
+            ));
+            // Subtle crisp baseline & swept dust trail
+            painter.line_segment(
+                [c + Vec2::new(-6.6, 7.2), c + Vec2::new(7.4, 7.2)],
+                EguiStroke::new(1.3_f32, ink),
+            );
+            painter.line_segment(
+                [c + Vec2::new(2.8, 5.6), c + Vec2::new(6.4, 5.6)],
+                EguiStroke::new(
+                    1.1_f32,
+                    Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 120),
+                ),
             );
         }
     }
