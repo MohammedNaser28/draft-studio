@@ -6,13 +6,14 @@
 //! `FilledStroke`) produces distinct, zoom-consistent vector geometry while avoiding
 //! per-frame tessellation or allocations during pan/zoom/redraw.
 
-use crate::geometry::interpolate_point;
+use crate::geometry::{interpolate_point, is_intentional_sharp_corner_pts};
 use crate::model::{
     BrushParams, PressureMapping, PressureProvenance, Stroke, StrokeMeshVertex, StrokePoint,
     StrokeRenderCache, ToolKind, ToolSlot,
 };
 use crate::pressure::{
-    evaluate_sample_response, smooth_pressure_channel, tilt_magnitude_and_angle,
+    evaluate_sample_response, smooth_pressure_channel, smooth_pressure_channel_causal_seeded,
+    tilt_magnitude_and_angle,
 };
 use egui::{Pos2, Rect, Vec2};
 use std::f32::consts::{PI, TAU};
@@ -20,7 +21,107 @@ use std::f32::consts::{PI, TAU};
 /// Maximum spine points after gap-filling resampling (keeps memory & frame time bounded).
 const MAX_RESAMPLED_SPINE: usize = 4800;
 /// Maximum radial stamps for a single Airbrush stroke (guarantees 60fps even on huge strokes).
-const MAX_AIRBRUSH_STAMPS: usize = 420;
+const MAX_AIRBRUSH_STAMPS: usize = 360;
+/// Radial sectors per Airbrush Gaussian plume (12 sectors x 3 rings = smooth band-free falloff).
+const AIRBRUSH_RADIAL_SEGS: usize = 12;
+/// Subtle atomized micro-mist droplets emitted around each Airbrush plume.
+const AIRBRUSH_MIST_PER_STAMP: usize = 3;
+/// Exact vertex count emitted per Airbrush stamp (1 center + 3 rings + mist diamonds).
+#[cfg(test)]
+const AIRBRUSH_VERTS_PER_STAMP: usize = 1 + AIRBRUSH_RADIAL_SEGS * 3 + AIRBRUSH_MIST_PER_STAMP * 5;
+/// Maximum graphite tooth grain dabs for a single Pencil stroke.
+const MAX_PENCIL_GRAIN_DABS: usize = 2000;
+
+/// Explicit brush rendering model separating brush behavior from raw input storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrushModel {
+    /// Consistent round-tipped variable-width ink ribbon with responsive pressure and round caps/joins.
+    Pen,
+    /// Calligraphic elliptical nib with directional width contrast, arc-length-smoothed transitions,
+    /// subtle velocity ink flow, tilt azimuth steering, and angled nib terminals.
+    FountainPen,
+    /// Soft graphite core ribbon + continuous arc-length & world-space paper-tooth grain dabs + tilt shading.
+    Pencil,
+    /// Broad translucent chisel ribbon with subtle capillary wet-edge density, controlled pressure, and clean overlap.
+    Marker,
+    /// Input-frequency-independent arc-length Gaussian spray plume + subtle atomized mist droplets.
+    Airbrush,
+    /// Uniform pressure-independent architectural CAD hairline with crisp analytical AA and round caps.
+    WirePen,
+}
+
+/// Sanitized, immutable brush configuration passed cleanly into input interpretation and geometry stages.
+#[derive(Debug, Clone, Copy)]
+pub struct BrushConfig {
+    pub model: BrushModel,
+    pub base_width: f32,
+    pub base_opacity: f32,
+    pub mapping: PressureMapping,
+    pub params: BrushParams,
+    pub seed_id: u64,
+}
+
+impl BrushConfig {
+    pub fn from_tool(
+        tool: ToolKind,
+        base_width: f32,
+        base_opacity: f32,
+        mapping: &PressureMapping,
+        params: &BrushParams,
+        seed_id: u64,
+    ) -> Option<Self> {
+        let model = match tool {
+            ToolKind::Pen => BrushModel::Pen,
+            ToolKind::FountainPen => BrushModel::FountainPen,
+            ToolKind::Pencil => BrushModel::Pencil,
+            ToolKind::Marker => BrushModel::Marker,
+            ToolKind::Airbrush => BrushModel::Airbrush,
+            ToolKind::WirePen => BrushModel::WirePen,
+            _ => return None,
+        };
+        let safe_w = if base_width.is_finite() {
+            base_width.clamp(0.5, 200.0)
+        } else {
+            2.0
+        };
+        let safe_op = if base_opacity.is_finite() {
+            base_opacity.clamp(0.01, 1.0)
+        } else {
+            1.0
+        };
+        let mut clean_mapping = *mapping;
+        clean_mapping.sanitize_in_place();
+        let mut clean_params = *params;
+        clean_params.sanitize_in_place();
+        Some(Self {
+            model,
+            base_width: safe_w,
+            base_opacity: safe_op,
+            mapping: clean_mapping,
+            params: clean_params,
+            seed_id,
+        })
+    }
+
+    #[inline]
+    pub fn uses_round_caps_and_joins(&self) -> (bool, bool) {
+        match self.model {
+            BrushModel::Pen | BrushModel::WirePen | BrushModel::Pencil => (true, true),
+            BrushModel::FountainPen | BrushModel::Marker => (false, false),
+            BrushModel::Airbrush => (true, true),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AirbrushStamp {
+    center: Pos2,
+    rx: f32,
+    ry: f32,
+    angle: f32,
+    center_alpha: f32,
+    stamp_idx: u64,
+}
 
 /// Quantize camera zoom into discrete tessellation LOD tiers so curved strokes and round caps
 /// stay visually smooth even at 320%–800% zoom without thrashing caches during smooth zoom gestures.
@@ -42,6 +143,7 @@ pub struct BrushScratchBuffers {
     dense: Vec<StrokePoint>,
     arc: Vec<f32>,
     tangents: Vec<Vec2>,
+    speeds: Vec<f32>,
     half_widths: Vec<f32>,
     left_hw: Vec<f32>,
     right_hw: Vec<f32>,
@@ -50,12 +152,13 @@ pub struct BrushScratchBuffers {
     left_aa_dir: Vec<Vec2>,
     right_aa_dir: Vec<Vec2>,
     alphas: Vec<f32>,
+    center_alphas: Vec<f32>,
     world_feathers: Vec<f32>,
     raw_dir_factors: Vec<f32>,
     dir_factors: Vec<f32>,
     left_outline: Vec<Pos2>,
     right_outline: Vec<Pos2>,
-    stamps: Vec<(Pos2, f32, f32)>,
+    stamps: Vec<AirbrushStamp>,
 }
 
 /// Configuration for `build_stroke_render_cache_ex`.
@@ -220,109 +323,74 @@ pub fn build_stroke_render_cache_ex(
         return;
     }
 
-    // FilledStroke keeps its exact ear-clipped fill behavior
-    if matches!(
-        tool,
-        ToolKind::FilledStroke | ToolKind::Select | ToolKind::Slice | ToolKind::Eraser
-    ) {
+    // Resolve typed brush configuration cleanly before input interpretation & geometry generation
+    let Some(cfg) = BrushConfig::from_tool(tool, safe_w, safe_op, mapping, params, seed_id) else {
         out.bounds = compute_point_bounds(&scratch.clean, (safe_w * 0.6).max(2.0));
         out.max_half_width = safe_w * 0.5;
         out.has_variable_width = false;
         out.outline_valid = opts.build_outline;
         out.valid = true;
         return;
-    }
+    };
 
-    // Dedicated pressure-channel smoothing (independent of spatial smoothing)
-    if tool != ToolKind::WirePen {
+    // Dedicated pressure-channel smoothing (independent of spatial smoothing; bypassed for WirePen)
+    if cfg.model != BrushModel::WirePen {
         smooth_pressure_channel(
             &mut scratch.clean,
-            mapping.pressure_smoothing,
+            cfg.mapping.pressure_smoothing,
             opts.bidirectional_pressure,
         );
     }
 
     // Sagitta-bounded, gap-free Centripetal Catmull-Rom interpolation
-    resample_dense_spine_into(&scratch.clean, safe_w, tess_scale, &mut scratch.dense);
+    resample_dense_spine_into(
+        &scratch.clean,
+        cfg.base_width,
+        tess_scale,
+        &mut scratch.dense,
+    );
 
-    match tool {
-        ToolKind::Pen => {
-            build_pen_ribbon(
-                scratch,
-                safe_w,
-                safe_op,
-                mapping,
-                params,
-                tess_scale,
-                opts.build_outline,
-                out,
-            );
+    match cfg.model {
+        BrushModel::Airbrush => {
+            build_airbrush_canonical(&cfg, scratch, out);
         }
-        ToolKind::FountainPen => {
-            build_fountain_pen_ribbon(
-                scratch,
-                safe_w,
-                safe_op,
-                mapping,
-                params,
-                tess_scale,
-                opts.build_outline,
-                out,
-            );
+        _ => {
+            build_ribbon_brush_canonical(&cfg, tess_scale, opts.build_outline, scratch, out);
         }
-        ToolKind::Pencil => {
-            build_pencil_ribbon(
-                scratch,
-                safe_w,
-                safe_op,
-                mapping,
-                params,
-                seed_id,
-                tess_scale,
-                opts.build_outline,
-                out,
-            );
-        }
-        ToolKind::Marker => {
-            build_marker_ribbon(
-                scratch,
-                safe_w,
-                safe_op,
-                mapping,
-                params,
-                tess_scale,
-                opts.build_outline,
-                out,
-            );
-        }
-        ToolKind::Airbrush => {
-            build_airbrush_stamps(scratch, safe_w, safe_op, mapping, params, out);
-        }
-        ToolKind::WirePen => {
-            build_wire_pen_ribbon(scratch, safe_w, tess_scale, out);
-        }
-        _ => {}
     }
 
     out.outline_valid = opts.build_outline;
     out.valid = true;
 }
 
-/// Incremental, zero-allocation active-stroke mesh builder.
+/// Incremental, zero-allocation active-stroke mesh builder supporting ALL six dynamic brushes
+/// (`Pen`, `FountainPen`, `Pencil`, `Marker`, `Airbrush`, `WirePen`).
 ///
 /// While drawing a long stroke, committed spine stations are baked in-place at the front of
 /// `stroke.render_cache` (vertices `[0..frozen_vert_len]`, indices `[0..frozen_idx_len]`), and
 /// each pointer move truncates back to the frozen seam and tessellates ONLY the short mutable
-/// trailing window + live end cap in O(1) time. On lift-off (`finish`), a single deterministic
+/// trailing window + live end cap/tail in O(1) time, carrying continuous arc-length grain and
+/// spray state seamlessly across chunk boundaries. On lift-off (`finish`), a single deterministic
 /// full-stroke pass builds the exact canonical mesh + closed SVG outline.
 #[derive(Debug, Default)]
 pub struct ActiveStrokeMeshBuilder {
     scratch: BrushScratchBuffers,
+    frozen_stroke_id: u64,
+    frozen_tool: Option<ToolKind>,
+    frozen_width: f32,
+    frozen_tess_scale: f32,
     frozen_spine_idx: usize,
     frozen_vert_len: usize,
     frozen_idx_len: usize,
     frozen_last_station: Option<u32>,
+    frozen_last_pressure: Option<f32>,
     frozen_arc_len: f32,
+    frozen_grain_carry: f32,
+    frozen_grain_idx: u64,
+    frozen_grain_dabs: usize,
+    frozen_airbrush_carry: f32,
+    frozen_airbrush_stamp_idx: u64,
+    frozen_airbrush_stamps: usize,
     frozen_max_hw: f32,
     frozen_bounds: Option<Rect>,
     frozen_has_var_width: bool,
@@ -334,16 +402,45 @@ impl ActiveStrokeMeshBuilder {
     const COMMIT_BATCH: usize = 16;
 
     pub fn reset(&mut self) {
+        self.frozen_stroke_id = 0;
+        self.frozen_tool = None;
+        self.frozen_width = 0.0;
+        self.frozen_tess_scale = 0.0;
         self.frozen_spine_idx = 0;
         self.frozen_vert_len = 0;
         self.frozen_idx_len = 0;
         self.frozen_last_station = None;
+        self.frozen_last_pressure = None;
         self.frozen_arc_len = 0.0;
+        self.frozen_grain_carry = 0.0;
+        self.frozen_grain_idx = 0;
+        self.frozen_grain_dabs = 0;
+        self.frozen_airbrush_carry = 0.0;
+        self.frozen_airbrush_stamp_idx = 0;
+        self.frozen_airbrush_stamps = 0;
         self.frozen_max_hw = 0.0;
         self.frozen_bounds = None;
         self.frozen_has_var_width = false;
         self.incremental_rebuilds = 0;
         self.full_rebuilds = 0;
+    }
+
+    fn reset_frozen_prefix(&mut self) {
+        self.frozen_spine_idx = 0;
+        self.frozen_vert_len = 0;
+        self.frozen_idx_len = 0;
+        self.frozen_last_station = None;
+        self.frozen_last_pressure = None;
+        self.frozen_arc_len = 0.0;
+        self.frozen_grain_carry = 0.0;
+        self.frozen_grain_idx = 0;
+        self.frozen_grain_dabs = 0;
+        self.frozen_airbrush_carry = 0.0;
+        self.frozen_airbrush_stamp_idx = 0;
+        self.frozen_airbrush_stamps = 0;
+        self.frozen_max_hw = 0.0;
+        self.frozen_bounds = None;
+        self.frozen_has_var_width = false;
     }
 
     /// Incrementally update `stroke.render_cache` during live pointer motion.
@@ -360,21 +457,33 @@ impl ActiveStrokeMeshBuilder {
             &stroke.smoothed
         };
 
-        // Short strokes, straight-line mode, Airbrush, FilledStroke, or tapered strokes use
-        // fast scratch-reusing rebuild (zero temp allocations, no SVG outline).
+        // Invalidate frozen prefix cleanly if zoom LOD, stroke identity, tool, or width changed mid-stroke
+        if self.frozen_vert_len > 0
+            && (self.frozen_stroke_id != stroke.id
+                || self.frozen_tool != Some(stroke.tool)
+                || (self.frozen_width - stroke.width).abs() > 1e-4
+                || (self.frozen_tess_scale - tess_scale).abs() > 0.01)
+        {
+            self.reset_frozen_prefix();
+        }
+
+        // All six drawing brushes support O(1) incremental live updates once the spine exceeds
+        // the short-stroke threshold (tapered strokes and straight-line mode stay on fast full rebuild).
         let can_incremental = matches!(
             stroke.tool,
-            ToolKind::Pen | ToolKind::FountainPen | ToolKind::Marker | ToolKind::WirePen
+            ToolKind::Pen
+                | ToolKind::FountainPen
+                | ToolKind::Pencil
+                | ToolKind::Marker
+                | ToolKind::Airbrush
+                | ToolKind::WirePen
         ) && stroke.smoothing < 0.96
             && stroke.brush_params.taper <= 0.01
-            && spine.len() > 48
-            && committed_spine_len > 20;
+            && spine.len() > 36
+            && committed_spine_len > 16;
 
         if !can_incremental {
-            self.frozen_spine_idx = 0;
-            self.frozen_vert_len = 0;
-            self.frozen_idx_len = 0;
-            self.frozen_last_station = None;
+            self.reset_frozen_prefix();
             self.full_rebuilds += 1;
             build_stroke_render_cache_ex(
                 stroke.tool,
@@ -395,8 +504,35 @@ impl ActiveStrokeMeshBuilder {
             return;
         }
 
+        let Some(cfg) = BrushConfig::from_tool(
+            stroke.tool,
+            stroke.width,
+            stroke.opacity,
+            &stroke.pressure_mapping,
+            &stroke.brush_params,
+            stroke.id,
+        ) else {
+            return;
+        };
+
         // Safe frozen boundary leaving 4 spine points of Catmull-Rom context before the mutable tail
-        let safe_commit = committed_spine_len.saturating_sub(4);
+        let mut safe_commit = committed_spine_len.saturating_sub(4).min(spine.len());
+        // Never freeze a seam directly on a sharp corner vertex, so outer round joins stay interior
+        // to a chunk and never get clipped across chunk boundaries.
+        while safe_commit > self.frozen_spine_idx + 2 && safe_commit < spine.len() {
+            let boundary = safe_commit - 1;
+            if boundary > 0
+                && is_intentional_sharp_corner_pts(
+                    &spine[boundary - 1],
+                    &spine[boundary],
+                    &spine[boundary + 1],
+                )
+            {
+                safe_commit -= 1;
+            } else {
+                break;
+            }
+        }
 
         // Advance frozen prefix in-place whenever enough new committed spine points accumulate
         if safe_commit >= self.frozen_spine_idx + Self::COMMIT_BATCH {
@@ -412,39 +548,64 @@ impl ActiveStrokeMeshBuilder {
 
             if chunk_start == 0 {
                 stroke.render_cache.clear();
-                self.frozen_vert_len = 0;
-                self.frozen_idx_len = 0;
-                self.frozen_last_station = None;
-                self.frozen_arc_len = 0.0;
-                self.frozen_max_hw = 0.0;
-                self.frozen_bounds = None;
-                self.frozen_has_var_width = false;
+                self.reset_frozen_prefix();
+                self.frozen_stroke_id = stroke.id;
+                self.frozen_tool = Some(stroke.tool);
+                self.frozen_width = stroke.width;
+                self.frozen_tess_scale = tess_scale;
             } else {
                 stroke.render_cache.vertices.truncate(self.frozen_vert_len);
                 stroke.render_cache.indices.truncate(self.frozen_idx_len);
             }
 
-            let seam = append_ribbon_segment_inplace(
-                stroke.tool,
-                &spine[chunk_start..chunk_end],
-                prev_ctx,
-                next_ctx,
-                stroke.width,
-                stroke.opacity,
-                &stroke.pressure_mapping,
-                &stroke.brush_params,
-                tess_scale,
-                self.frozen_last_station,
-                include_start_cap,
-                false, // no end cap on frozen prefix
-                &mut self.scratch,
-                &mut stroke.render_cache,
-            );
+            let seam = if cfg.model == BrushModel::Airbrush {
+                append_airbrush_segment_inplace(
+                    &cfg,
+                    &spine[chunk_start..chunk_end],
+                    prev_ctx,
+                    next_ctx,
+                    tess_scale,
+                    self.frozen_last_pressure,
+                    self.frozen_arc_len,
+                    self.frozen_airbrush_carry,
+                    self.frozen_airbrush_stamp_idx,
+                    self.frozen_airbrush_stamps,
+                    include_start_cap,
+                    &mut self.scratch,
+                    &mut stroke.render_cache,
+                )
+            } else {
+                append_ribbon_segment_inplace(
+                    &cfg,
+                    &spine[chunk_start..chunk_end],
+                    prev_ctx,
+                    next_ctx,
+                    tess_scale,
+                    self.frozen_last_station,
+                    self.frozen_last_pressure,
+                    self.frozen_arc_len,
+                    self.frozen_grain_carry,
+                    self.frozen_grain_idx,
+                    self.frozen_grain_dabs,
+                    include_start_cap,
+                    false, // no end cap on frozen prefix
+                    &mut self.scratch,
+                    &mut stroke.render_cache,
+                )
+            };
 
             self.frozen_spine_idx = chunk_end.saturating_sub(1);
             self.frozen_vert_len = stroke.render_cache.vertices.len();
             self.frozen_idx_len = stroke.render_cache.indices.len();
             self.frozen_last_station = seam.last_station;
+            self.frozen_last_pressure = seam.last_pressure;
+            self.frozen_arc_len = seam.end_arc_len;
+            self.frozen_grain_carry = seam.end_grain_carry;
+            self.frozen_grain_idx = seam.end_grain_idx;
+            self.frozen_grain_dabs = seam.end_grain_dabs;
+            self.frozen_airbrush_carry = seam.end_airbrush_carry;
+            self.frozen_airbrush_stamp_idx = seam.end_airbrush_stamp_idx;
+            self.frozen_airbrush_stamps = seam.end_airbrush_stamps;
             self.frozen_max_hw = self.frozen_max_hw.max(seam.max_hw);
             self.frozen_has_var_width |= seam.has_var_width;
             if let Some(b) = seam.bounds {
@@ -455,7 +616,7 @@ impl ActiveStrokeMeshBuilder {
             }
         }
 
-        // Now truncate back to frozen prefix and tessellate ONLY the short trailing window + live end cap!
+        // Now truncate back to frozen prefix and tessellate ONLY the short trailing window + live tail!
         if self.frozen_vert_len > 0 && self.frozen_spine_idx < spine.len().saturating_sub(1) {
             self.incremental_rebuilds += 1;
             stroke.render_cache.vertices.truncate(self.frozen_vert_len);
@@ -466,22 +627,41 @@ impl ActiveStrokeMeshBuilder {
             } else {
                 None
             };
-            let seam = append_ribbon_segment_inplace(
-                stroke.tool,
-                &spine[self.frozen_spine_idx..],
-                prev_ctx,
-                None,
-                stroke.width,
-                stroke.opacity,
-                &stroke.pressure_mapping,
-                &stroke.brush_params,
-                tess_scale,
-                self.frozen_last_station,
-                false,
-                true, // live end cap
-                &mut self.scratch,
-                &mut stroke.render_cache,
-            );
+            let seam = if cfg.model == BrushModel::Airbrush {
+                append_airbrush_segment_inplace(
+                    &cfg,
+                    &spine[self.frozen_spine_idx..],
+                    prev_ctx,
+                    None,
+                    tess_scale,
+                    self.frozen_last_pressure,
+                    self.frozen_arc_len,
+                    self.frozen_airbrush_carry,
+                    self.frozen_airbrush_stamp_idx,
+                    self.frozen_airbrush_stamps,
+                    false,
+                    &mut self.scratch,
+                    &mut stroke.render_cache,
+                )
+            } else {
+                append_ribbon_segment_inplace(
+                    &cfg,
+                    &spine[self.frozen_spine_idx..],
+                    prev_ctx,
+                    None,
+                    tess_scale,
+                    self.frozen_last_station,
+                    self.frozen_last_pressure,
+                    self.frozen_arc_len,
+                    self.frozen_grain_carry,
+                    self.frozen_grain_idx,
+                    self.frozen_grain_dabs,
+                    false,
+                    true, // live end cap
+                    &mut self.scratch,
+                    &mut stroke.render_cache,
+                )
+            };
 
             stroke.render_cache.max_half_width = self.frozen_max_hw.max(seam.max_hw);
             stroke.render_cache.has_variable_width =
@@ -552,22 +732,17 @@ impl ActiveStrokeMeshBuilder {
 
 struct RibbonSeamResult {
     last_station: Option<u32>,
+    last_pressure: Option<f32>,
+    end_arc_len: f32,
+    end_grain_carry: f32,
+    end_grain_idx: u64,
+    end_grain_dabs: usize,
+    end_airbrush_carry: f32,
+    end_airbrush_stamp_idx: u64,
+    end_airbrush_stamps: usize,
     max_hw: f32,
     bounds: Option<Rect>,
     has_var_width: bool,
-}
-
-/// Detect intentional sharp corners (e.g., 90° architectural corners, 'v'/'w' cusps, hairpins)
-/// while keeping tight curved handwriting loops smooth.
-#[inline]
-fn is_sharp_corner(prev_vec: Vec2, next_vec: Vec2) -> bool {
-    let prev_len = prev_vec.length();
-    let next_len = next_vec.length();
-    if prev_len < 1e-4 || next_len < 1e-4 {
-        return false;
-    }
-    let dot = (prev_vec / prev_len).dot(next_vec / next_len);
-    dot < 0.20 || (dot < 0.50 && prev_len > 22.0 && next_len > 22.0)
 }
 
 /// Perpendicular distance from point `p` to line segment `a -> b`.
@@ -661,10 +836,10 @@ fn resample_dense_spine_slice_into(
         };
 
         let sharp_start = prev_pt
-            .map(|p0| is_sharp_corner(p1.pos() - p0.pos(), seg_vec))
+            .map(|p0| is_intentional_sharp_corner_pts(&p0, &p1, &p2))
             .unwrap_or(false);
         let sharp_end = next_pt
-            .map(|p3| is_sharp_corner(seg_vec, p3.pos() - p2.pos()))
+            .map(|p3| is_intentional_sharp_corner_pts(&p1, &p2, &p3))
             .unwrap_or(false);
         let both_linear = sharp_start && sharp_end;
 
@@ -827,9 +1002,12 @@ fn compute_mesh_bounds(verts: &[StrokeMeshVertex]) -> Option<Rect> {
     ))
 }
 
-/// Compute cumulative arc length along `pts` and unit tangents into reusable buffers.
-fn compute_arc_and_tangents_into(
+/// Compute cumulative arc length along `pts` and unit tangents into reusable buffers,
+/// optionally using neighboring `prev_ctx` / `next_ctx` positions for smooth chunk-seam tangents.
+fn compute_arc_and_tangents_with_ctx_into(
     pts: &[StrokePoint],
+    prev_ctx: Option<Pos2>,
+    next_ctx: Option<Pos2>,
     arc: &mut Vec<f32>,
     tangents: &mut Vec<Vec2>,
 ) {
@@ -853,9 +1031,31 @@ fn compute_arc_and_tangents_into(
 
     for i in 0..n {
         let dir = if i == 0 {
-            pts[1].pos() - pts[0].pos()
+            let d_next = (pts[1].pos() - pts[0].pos()).normalized();
+            if let Some(p_prev) = prev_ctx {
+                let d_prev = (pts[0].pos() - p_prev).normalized();
+                let sum = d_prev + d_next;
+                if sum.length_sq() > 1e-5 {
+                    sum
+                } else {
+                    d_next
+                }
+            } else {
+                pts[1].pos() - pts[0].pos()
+            }
         } else if i == n - 1 {
-            pts[n - 1].pos() - pts[n - 2].pos()
+            let d_prev = (pts[n - 1].pos() - pts[n - 2].pos()).normalized();
+            if let Some(p_next) = next_ctx {
+                let d_next = (p_next - pts[n - 1].pos()).normalized();
+                let sum = d_prev + d_next;
+                if sum.length_sq() > 1e-5 {
+                    sum
+                } else {
+                    d_prev
+                }
+            } else {
+                pts[n - 1].pos() - pts[n - 2].pos()
+            }
         } else {
             let d_prev = (pts[i].pos() - pts[i - 1].pos()).normalized();
             let d_next = (pts[i + 1].pos() - pts[i].pos()).normalized();
@@ -875,6 +1075,15 @@ fn compute_arc_and_tangents_into(
             Vec2::X
         };
     }
+}
+
+/// Compute cumulative arc length along `pts` and unit tangents into reusable buffers.
+fn compute_arc_and_tangents_into(
+    pts: &[StrokePoint],
+    arc: &mut Vec<f32>,
+    tangents: &mut Vec<Vec2>,
+) {
+    compute_arc_and_tangents_with_ctx_into(pts, None, None, arc, tangents);
 }
 
 #[inline]
@@ -1073,6 +1282,7 @@ fn emit_feathered_ribbon(
     left_hw: &[f32],
     right_hw: &[f32],
     alphas: &[f32],
+    center_alphas: Option<&[f32]>,
     world_feathers: &[f32],
     cfg: RibbonEmitConfig,
     left_outline: &mut Vec<Pos2>,
@@ -1084,6 +1294,10 @@ fn emit_feathered_ribbon(
         return (cfg.initial_prev_station, 0.0);
     }
 
+    let has_center = center_alphas.is_some();
+    let ir_off: u32 = if has_center { 3 } else { 2 };
+    let or_off: u32 = if has_center { 4 } else { 3 };
+
     if cfg.build_outline {
         left_outline.clear();
         right_outline.clear();
@@ -1091,8 +1305,10 @@ fn emit_feathered_ribbon(
         right_outline.reserve(n + 16);
     }
 
-    out.vertices.reserve(n * 4 + 64);
-    out.indices.reserve((n - 1) * 18 + 128);
+    let verts_per_station = if has_center { 5 } else { 4 };
+    let idx_per_seg = if has_center { 24 } else { 18 };
+    out.vertices.reserve(n * verts_per_station + 64);
+    out.indices.reserve((n - 1) * idx_per_seg + 128);
 
     let mut max_hw = 0.0_f32;
     let mut prev_station_base: Option<u32> = cfg.initial_prev_station;
@@ -1107,6 +1323,7 @@ fn emit_feathered_ribbon(
                         hw_l: f32,
                         hw_r: f32,
                         a: f32,
+                        c_a: Option<f32>,
                         wf: f32|
      -> u32 {
         let inner_aa_off = if wf > 1e-4 { 0.0 } else { -0.5 };
@@ -1129,6 +1346,14 @@ fn emit_feathered_ribbon(
             hw_l,
             a,
         ));
+        if let Some(ca) = c_a {
+            let p_mid = Pos2::new((p_il.x + p_ir.x) * 0.5, (p_il.y + p_ir.y) * 0.5);
+            out.vertices.push(StrokeMeshVertex::interior(
+                [p_mid.x, p_mid.y],
+                (hw_l + hw_r) * 0.5,
+                ca,
+            ));
+        }
         out.vertices.push(StrokeMeshVertex::edge(
             [p_ir.x, p_ir.y],
             [ro_dir.x, ro_dir.y],
@@ -1147,15 +1372,30 @@ fn emit_feathered_ribbon(
     };
 
     let stitch_stations = |out: &mut StrokeRenderCache, b0: u32, b1: u32| {
-        // Left feather quad: (ol0, il0, il1, ol1)
-        out.indices
-            .extend_from_slice(&[b0, b0 + 1, b1 + 1, b0, b1 + 1, b1]);
-        // Core solid quad: (il0, ir0, ir1, il1)
-        out.indices
-            .extend_from_slice(&[b0 + 1, b0 + 2, b1 + 2, b0 + 1, b1 + 2, b1 + 1]);
-        // Right feather quad: (ir0, or0, or1, ir1)
-        out.indices
-            .extend_from_slice(&[b0 + 2, b0 + 3, b1 + 3, b0 + 2, b1 + 3, b1 + 2]);
+        if has_center {
+            // Left feather: (0, 1)
+            out.indices
+                .extend_from_slice(&[b0, b0 + 1, b1 + 1, b0, b1 + 1, b1]);
+            // Left core half: (1, 2)
+            out.indices
+                .extend_from_slice(&[b0 + 1, b0 + 2, b1 + 2, b0 + 1, b1 + 2, b1 + 1]);
+            // Right core half: (2, 3)
+            out.indices
+                .extend_from_slice(&[b0 + 2, b0 + 3, b1 + 3, b0 + 2, b1 + 3, b1 + 2]);
+            // Right feather: (3, 4)
+            out.indices
+                .extend_from_slice(&[b0 + 3, b0 + 4, b1 + 4, b0 + 3, b1 + 4, b1 + 3]);
+        } else {
+            // Left feather quad: (ol0, il0, il1, ol1)
+            out.indices
+                .extend_from_slice(&[b0, b0 + 1, b1 + 1, b0, b1 + 1, b1]);
+            // Core solid quad: (il0, ir0, ir1, il1)
+            out.indices
+                .extend_from_slice(&[b0 + 1, b0 + 2, b1 + 2, b0 + 1, b1 + 2, b1 + 1]);
+            // Right feather quad: (ir0, or0, or1, ir1)
+            out.indices
+                .extend_from_slice(&[b0 + 2, b0 + 3, b1 + 3, b0 + 2, b1 + 3, b1 + 2]);
+        }
     };
 
     let start_i = if cfg.initial_prev_station.is_some() {
@@ -1167,6 +1407,7 @@ fn emit_feathered_ribbon(
     for i in start_i..n {
         let c = pts[i].pos();
         let a = alphas[i].clamp(0.0, 1.0);
+        let c_a = center_alphas.map(|ca| ca[i].clamp(0.0, 1.0));
         let wf = world_feathers[i].max(0.0);
 
         // Check for a sharp corner that needs an overlap-free outer join fan.
@@ -1219,9 +1460,7 @@ fn emit_feathered_ribbon(
             let (in_dir, inner_off) = if in_bis.length_sq() > 1e-4 && dot > -0.82 {
                 let dir = in_bis.normalized();
                 let cos_half = dir.dot(in_n0).max(0.28);
-                let miter_d = (hw_in / cos_half).min(hw_in * 1.50);
-                // Only clamp longitudinal projection on acute/hairpin bends (dot <= 0.0) so short
-                // segments on thick curved strokes never suffer an inward width dent.
+                let miter_d = (hw_in / cos_half).min(hw_in * 1.45);
                 let d_clamped = if dot <= 0.0 {
                     let max_proj = prev_len.min(next_len) * 0.90;
                     let proj = (dir * miter_d).dot(-prev_dir).abs();
@@ -1233,7 +1472,7 @@ fn emit_feathered_ribbon(
                 } else {
                     miter_d.max(hw_in * 0.72)
                 };
-                (dir, dir * d_clamped.min(hw_in * 1.50))
+                (dir, dir * d_clamped.min(hw_in * 1.45))
             } else {
                 let dir = safe_unit(in_bis, -prev_dir);
                 (dir, dir * (hw_in * 0.25))
@@ -1246,7 +1485,7 @@ fn emit_feathered_ribbon(
                 (inner_off, out0, in_dir, out0_dir, inner_hw, hw_out)
             };
             let arr_base = push_station(
-                out, c, arr_lo, arr_ro, arr_ld, arr_rd, arr_hwl, arr_hwr, a, wf,
+                out, c, arr_lo, arr_ro, arr_ld, arr_rd, arr_hwl, arr_hwr, a, c_a, wf,
             );
             if first_station_base.is_none() {
                 first_station_base = Some(arr_base);
@@ -1294,7 +1533,7 @@ fn emit_feathered_ribbon(
             if left_is_outer {
                 arc_pairs.push((arr_base, arr_base + 1));
             } else {
-                arc_pairs.push((arr_base + 3, arr_base + 2));
+                arc_pairs.push((arr_base + or_off, arr_base + ir_off));
             }
 
             for s in 1..join_segs {
@@ -1335,7 +1574,7 @@ fn emit_feathered_ribbon(
                 (inner_off, out1, in_dir, out1_dir, inner_hw, hw_out)
             };
             let dep_base = push_station(
-                out, c, dep_lo, dep_ro, dep_ld, dep_rd, dep_hwl, dep_hwr, a, wf,
+                out, c, dep_lo, dep_ro, dep_ld, dep_rd, dep_hwl, dep_hwr, a, c_a, wf,
             );
             if cfg.build_outline {
                 if left_is_outer {
@@ -1347,20 +1586,18 @@ fn emit_feathered_ribbon(
             if left_is_outer {
                 arc_pairs.push((dep_base, dep_base + 1));
             } else {
-                arc_pairs.push((dep_base + 3, dep_base + 2));
+                arc_pairs.push((dep_base + or_off, dep_base + ir_off));
             }
 
             let pivot = if left_is_outer {
-                arr_base + 2
+                arr_base + ir_off
             } else {
                 arr_base + 1
             };
             for pair in arc_pairs.windows(2) {
                 let (o0, i0) = pair[0];
                 let (o1, i1) = pair[1];
-                // Core fan triangle from shared inner corner (zero overlap with ribbon quads!)
                 out.indices.extend_from_slice(&[pivot, i0, i1]);
-                // Outer AA fringe quad
                 out.indices.extend_from_slice(&[o0, i0, i1, o0, i1, o1]);
             }
 
@@ -1369,10 +1606,8 @@ fn emit_feathered_ribbon(
         } else {
             let lo = left_offsets[i];
             let ro = right_offsets[i];
-            // Always use true geometric outward edge normals (immune to swallowtail offset pinning)
             let lo_dir = left_aa_dirs[i];
             let ro_dir = right_aa_dirs[i];
-            // True perpendicular half-width for accurate sub-pixel AA coverage attenuation
             let hw_l = left_hw[i].max(0.15);
             let hw_r = right_hw[i].max(0.15);
 
@@ -1382,7 +1617,7 @@ fn emit_feathered_ribbon(
             }
             max_hw = max_hw.max(hw_l + wf).max(hw_r + wf);
 
-            let base = push_station(out, c, lo, ro, lo_dir, ro_dir, hw_l, hw_r, a, wf);
+            let base = push_station(out, c, lo, ro, lo_dir, ro_dir, hw_l, hw_r, a, c_a, wf);
             if first_station_base.is_none() {
                 first_station_base = Some(base);
             }
@@ -1483,7 +1718,7 @@ fn emit_feathered_ribbon(
                     start_c,
                     start_r,
                     start_l,
-                    (first_b + 3, first_b + 2),
+                    (first_b + or_off, first_b + ir_off),
                     (first_b, first_b + 1),
                     bwd,
                     alphas[0],
@@ -1500,7 +1735,7 @@ fn emit_feathered_ribbon(
                     end_l,
                     end_r,
                     (last_b, last_b + 1),
-                    (last_b + 3, last_b + 2),
+                    (last_b + or_off, last_b + ir_off),
                     fwd,
                     alphas[n - 1],
                     world_feathers[n - 1],
@@ -1512,12 +1747,12 @@ fn emit_feathered_ribbon(
     } else {
         if cfg.emit_start_cap {
             if let Some(first_b) = first_station_base {
-                emit_flat_cap_aa(first_b, bwd, out);
+                emit_flat_cap_aa(first_b, has_center, bwd, out);
             }
         }
         if cfg.emit_end_cap {
             if let Some(last_b) = prev_station_base {
-                emit_flat_cap_aa(last_b, fwd, out);
+                emit_flat_cap_aa(last_b, has_center, fwd, out);
             }
         }
     }
@@ -1528,17 +1763,21 @@ fn emit_feathered_ribbon(
 /// Emit a non-overlapping screen-space AA fringe across a flat or angled chisel terminal
 /// using the exact outward normal perpendicular to the chisel edge and propagating true
 /// half-width so zoomed-out FountainPen & Marker terminals collapse cleanly without flaring.
-fn emit_flat_cap_aa(station_base: u32, outward_dir: Vec2, out: &mut StrokeRenderCache) {
+fn emit_flat_cap_aa(
+    station_base: u32,
+    has_center: bool,
+    outward_dir: Vec2,
+    out: &mut StrokeRenderCache,
+) {
     let ol = station_base;
     let il = station_base + 1;
-    let ir = station_base + 2;
-    let or = station_base + 3;
+    let ir = station_base + if has_center { 3 } else { 2 };
+    let or = station_base + if has_center { 4 } else { 3 };
     let il_v = out.vertices[il as usize];
     let ir_v = out.vertices[ir as usize];
     let il_pos = Pos2::from(il_v.pos);
     let ir_pos = Pos2::from(ir_v.pos);
 
-    // True outward normal perpendicular to the angled terminal edge (il -> ir)
     let edge = ir_pos - il_pos;
     let end_n = if edge.length_sq() > 1e-6 {
         let cand = perp(edge.normalized());
@@ -1572,12 +1811,26 @@ fn emit_flat_cap_aa(station_base: u32, outward_dir: Vec2, out: &mut StrokeRender
         ir_v.half_width,
         0.0,
     ));
-    out.indices.extend_from_slice(&[
-        il, cap_l, cap_r, // End fringe quad tri 1
-        il, cap_r, ir, // End fringe quad tri 2
-        ol, cap_l, il, // Left miter corner fill
-        ir, cap_r, or, // Right miter corner fill
-    ]);
+    if has_center {
+        let mid = station_base + 2;
+        let mid_v = out.vertices[mid as usize];
+        let cap_m = out.vertices.len() as u32;
+        out.vertices.push(StrokeMeshVertex::edge(
+            mid_v.pos,
+            [end_n.x, end_n.y],
+            0.5,
+            mid_v.half_width,
+            0.0,
+        ));
+        out.indices.extend_from_slice(&[
+            il, cap_l, cap_m, il, cap_m, mid, mid, cap_m, cap_r, mid, cap_r, ir, ol, cap_l, il, ir,
+            cap_r, or,
+        ]);
+    } else {
+        out.indices.extend_from_slice(&[
+            il, cap_l, cap_r, il, cap_r, ir, ol, cap_l, il, ir, cap_r, or,
+        ]);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1662,297 +1915,150 @@ fn emit_round_cap_mesh(
     ]);
 }
 
-/// 1. Pen: predictable, clean, smooth round-tipped variable-width vector stroke.
-#[allow(clippy::too_many_arguments)]
-fn build_pen_ribbon(
-    scratch: &mut BrushScratchBuffers,
-    base_width: f32,
-    base_opacity: f32,
-    mapping: &PressureMapping,
-    params: &BrushParams,
-    tessellation_scale: f32,
-    build_outline: bool,
-    out: &mut StrokeRenderCache,
-) {
-    let n = scratch.dense.len();
-    if n == 1 {
-        let resp = evaluate_sample_response(&scratch.dense[0], base_width, base_opacity, mapping);
-        let r = (resp.width * 0.5).max(0.35);
-        let rel_a = (resp.opacity / base_opacity.max(0.01)).clamp(0.05, 1.0);
-        emit_single_disc(
-            scratch.dense[0].pos(),
-            r,
-            r,
-            0.0,
-            rel_a,
-            0.0,
-            tessellation_scale,
-            build_outline,
-            out,
-        );
-        out.has_variable_width = false;
-        return;
-    }
+// ============================================================================
+// Stage 2: Deterministic Noise, Paper Tooth & Brush Input Interpretation
+// ============================================================================
 
-    compute_arc_and_tangents_into(&scratch.dense, &mut scratch.arc, &mut scratch.tangents);
-    let total_len = *scratch.arc.last().unwrap_or(&0.0);
-
-    scratch.half_widths.clear();
-    scratch.left_off.clear();
-    scratch.right_off.clear();
-    scratch.left_aa_dir.clear();
-    scratch.right_aa_dir.clear();
-    scratch.alphas.clear();
-    scratch.world_feathers.clear();
-    scratch.half_widths.reserve(n);
-    scratch.left_off.reserve(n);
-    scratch.right_off.reserve(n);
-    scratch.left_aa_dir.reserve(n);
-    scratch.right_aa_dir.reserve(n);
-    scratch.alphas.reserve(n);
-    scratch.world_feathers.resize(n, 0.0);
-
-    for i in 0..n {
-        let resp = evaluate_sample_response(&scratch.dense[i], base_width, base_opacity, mapping);
-        let taper = endpoint_taper_factor(scratch.arc[i], total_len, params.taper);
-        let hw = (resp.width * 0.5 * taper).max(0.22);
-        let normal = perp(scratch.tangents[i]);
-        let miter = compute_clamped_miter(&scratch.dense, i, normal);
-        let off = normal * (hw * miter);
-
-        scratch.half_widths.push(hw);
-        scratch.left_off.push(off);
-        scratch.right_off.push(-off);
-        scratch.left_aa_dir.push(normal);
-        scratch.right_aa_dir.push(-normal);
-        scratch
-            .alphas
-            .push((resp.opacity / base_opacity.max(0.01)).clamp(0.05, 1.0));
-    }
-
-    clamp_swallowtails(&scratch.dense, &mut scratch.left_off, &scratch.half_widths);
-    clamp_swallowtails(&scratch.dense, &mut scratch.right_off, &scratch.half_widths);
-
-    let (_, max_hw) = emit_feathered_ribbon(
-        &scratch.dense,
-        &scratch.left_off,
-        &scratch.right_off,
-        &scratch.left_aa_dir,
-        &scratch.right_aa_dir,
-        &scratch.half_widths,
-        &scratch.half_widths,
-        &scratch.alphas,
-        &scratch.world_feathers,
-        RibbonEmitConfig {
-            round_caps: true,
-            round_joins: true,
-            tessellation_scale,
-            build_outline,
-            emit_start_cap: true,
-            emit_end_cap: true,
-            initial_prev_station: None,
-        },
-        &mut scratch.left_outline,
-        &mut scratch.right_outline,
-        out,
-    );
-    out.max_half_width = max_hw;
-    out.bounds = compute_mesh_bounds(&out.vertices);
-    out.has_variable_width = profile_varies(&scratch.half_widths);
+/// Smooth cubic-Hermite interpolated 1D value noise along continuous arc-length (zero banding).
+#[inline]
+fn smooth_noise_1d(x: f32, seed: u64) -> f32 {
+    let i = x.floor() as i64;
+    let f = (x - i as f32).clamp(0.0, 1.0);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash_01(seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let b = hash_01(seed ^ ((i + 1) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    a + (b - a) * u
 }
 
-/// 2. Fountain Pen: calligraphic elliptical/chisel nib with directional width modulation,
-///    pressure sensitivity, optional stylus tilt azimuth steering, and angled nib terminals.
-#[allow(clippy::too_many_arguments)]
-fn build_fountain_pen_ribbon(
-    scratch: &mut BrushScratchBuffers,
-    base_width: f32,
-    base_opacity: f32,
-    mapping: &PressureMapping,
-    params: &BrushParams,
-    tessellation_scale: f32,
-    build_outline: bool,
-    out: &mut StrokeRenderCache,
-) {
-    let base_nib_rad = params.nib_angle_deg.to_radians();
-    let thin_ratio = (1.0 - params.nib_flatness.clamp(0.15, 0.92)).clamp(0.10, 0.85);
-    let n = scratch.dense.len();
+/// 2-octave continuous arc-length fBm in [0.0, 1.0] (non-repeating, chunk-seam continuous).
+#[inline]
+fn fbm_1d(x: f32, seed: u64) -> f32 {
+    let n0 = smooth_noise_1d(x, seed);
+    let n1 = smooth_noise_1d(x * 2.13 + 17.3, seed ^ 0xA5A5_5A5A_1234_5678);
+    n0 * 0.65 + n1 * 0.35
+}
 
-    if n == 1 {
-        let resp = evaluate_sample_response(&scratch.dense[0], base_width, base_opacity, mapping);
-        let rx = (resp.width * 0.5).max(0.4);
-        let ry = (rx * thin_ratio).max(0.25);
-        let rel_a = (resp.opacity / base_opacity.max(0.01)).clamp(0.05, 1.0);
-        emit_single_disc(
-            scratch.dense[0].pos(),
-            rx,
-            ry,
-            base_nib_rad,
-            rel_a,
-            0.0,
-            tessellation_scale,
-            build_outline,
-            out,
-        );
-        out.has_variable_width = true;
+#[inline]
+fn hash_2d(ix: i64, iy: i64, seed: u64) -> f32 {
+    let h = seed
+        ^ (ix as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (iy as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    hash_01(h)
+}
+
+#[inline]
+fn smooth_noise_2d(x: f32, y: f32, seed: u64) -> f32 {
+    let ix = x.floor() as i64;
+    let iy = y.floor() as i64;
+    let fx = (x - ix as f32).clamp(0.0, 1.0);
+    let fy = (y - iy as f32).clamp(0.0, 1.0);
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let v00 = hash_2d(ix, iy, seed);
+    let v10 = hash_2d(ix + 1, iy, seed);
+    let v01 = hash_2d(ix, iy + 1, seed);
+    let v11 = hash_2d(ix + 1, iy + 1, seed);
+    let vx0 = v00 + (v10 - v00) * ux;
+    let vx1 = v01 + (v11 - v01) * ux;
+    vx0 + (vx1 - vx0) * uy
+}
+
+/// Deterministic world-space 2D cold-press drafting paper tooth field in [0.0, 1.0].
+/// Anchored in world coordinates so overlapping Pencil strokes naturally catch the same
+/// paper grain and accumulate organically without artificial tiling.
+#[inline]
+pub(crate) fn paper_tooth_2d(wx: f32, wy: f32) -> f32 {
+    const PAPER_SEED_A: u64 = 0x5041_5045_5254_4F31;
+    const PAPER_SEED_B: u64 = 0x5041_5045_5254_4F32;
+    let coarse = smooth_noise_2d(wx * 0.36, wy * 0.36, PAPER_SEED_A);
+    let fine = smooth_noise_2d(wx * 0.89 + 11.7, wy * 0.89 - 7.3, PAPER_SEED_B);
+    (coarse * 0.56 + fine * 0.44).clamp(0.0, 1.0)
+}
+
+/// Arc-length-weighted Gaussian filter over directional nib factors so thick-to-thin
+/// transitions stay silky and completely independent of Catmull-Rom vertex spacing.
+fn smooth_directional_factors_arclen(arc: &[f32], raw: &[f32], sigma: f32, out: &mut Vec<f32>) {
+    let n = raw.len();
+    out.clear();
+    out.reserve(n);
+    if n <= 2 || sigma <= 1e-3 {
+        out.extend_from_slice(raw);
         return;
     }
-
-    compute_arc_and_tangents_into(&scratch.dense, &mut scratch.arc, &mut scratch.tangents);
-    let total_len = *scratch.arc.last().unwrap_or(&0.0);
-
-    // Compute smoothed directional nib factors so rapid micro-jitter never flickers width
-    scratch.raw_dir_factors.clear();
-    scratch.raw_dir_factors.reserve(n);
+    let cutoff = sigma * 2.2;
+    let inv_two_sig_sq = 0.5 / (sigma * sigma);
     for i in 0..n {
-        let mut nib_rad = base_nib_rad;
-        if scratch.dense[i].has_tilt {
-            let (t_mag, t_az) =
-                tilt_magnitude_and_angle(scratch.dense[i].tilt_x, scratch.dense[i].tilt_y);
-            if t_mag > 0.12 {
-                let diff = wrap_angle_pi(t_az - nib_rad);
-                nib_rad += diff * (t_mag * 0.35);
+        let ai = arc[i];
+        let mut w_sum = 1.0_f32;
+        let mut v_sum = raw[i];
+        let mut j = i;
+        while j > 0 {
+            j -= 1;
+            let d = ai - arc[j];
+            if d > cutoff {
+                break;
             }
+            let w = (-d * d * inv_two_sig_sq).exp();
+            w_sum += w;
+            v_sum += raw[j] * w;
         }
-        let stroke_ang = scratch.tangents[i].y.atan2(scratch.tangents[i].x);
-        let delta = stroke_ang - nib_rad;
-        let s = delta.sin();
-        let c = delta.cos();
-        let factor = (s * s + (thin_ratio * c) * (thin_ratio * c)).sqrt();
-        scratch.raw_dir_factors.push(factor);
+        let mut k = i + 1;
+        while k < n {
+            let d = arc[k] - ai;
+            if d > cutoff {
+                break;
+            }
+            let w = (-d * d * inv_two_sig_sq).exp();
+            w_sum += w;
+            v_sum += raw[k] * w;
+            k += 1;
+        }
+        out.push(v_sum / w_sum);
     }
-
-    scratch.dir_factors.clear();
-    scratch
-        .dir_factors
-        .extend_from_slice(&scratch.raw_dir_factors);
-    for i in 1..(n - 1) {
-        scratch.dir_factors[i] = (scratch.raw_dir_factors[i - 1]
-            + 2.0 * scratch.raw_dir_factors[i]
-            + scratch.raw_dir_factors[i + 1])
-            * 0.25;
-    }
-
-    scratch.half_widths.clear();
-    scratch.left_off.clear();
-    scratch.right_off.clear();
-    scratch.left_aa_dir.clear();
-    scratch.right_aa_dir.clear();
-    scratch.alphas.clear();
-    scratch.world_feathers.clear();
-    scratch.half_widths.reserve(n);
-    scratch.left_off.reserve(n);
-    scratch.right_off.reserve(n);
-    scratch.left_aa_dir.reserve(n);
-    scratch.right_aa_dir.reserve(n);
-    scratch.alphas.reserve(n);
-    scratch.world_feathers.resize(n, 0.0);
-
-    let nib_vec = Vec2::new(base_nib_rad.cos(), base_nib_rad.sin());
-
-    for i in 0..n {
-        let resp = evaluate_sample_response(&scratch.dense[i], base_width, base_opacity, mapping);
-        let taper = endpoint_taper_factor(scratch.arc[i], total_len, params.taper);
-        let hw = (resp.width * 0.5 * scratch.dir_factors[i] * taper).max(0.22);
-        let normal = perp(scratch.tangents[i]);
-        let miter = compute_clamped_miter(&scratch.dense, i, normal).min(1.50);
-
-        let off = if i == 0 || i == n - 1 {
-            let signed_nib = if nib_vec.dot(normal) >= 0.0 {
-                nib_vec
-            } else {
-                -nib_vec
-            };
-            let blended = (normal * 0.65 + signed_nib * 0.35).normalized();
-            blended * (hw * 1.05)
-        } else {
-            normal * (hw * miter)
-        };
-
-        scratch.half_widths.push(hw);
-        scratch.left_off.push(off);
-        scratch.right_off.push(-off);
-        scratch.left_aa_dir.push(normal);
-        scratch.right_aa_dir.push(-normal);
-        scratch
-            .alphas
-            .push((resp.opacity / base_opacity.max(0.01)).clamp(0.05, 1.0));
-    }
-
-    clamp_swallowtails(&scratch.dense, &mut scratch.left_off, &scratch.half_widths);
-    clamp_swallowtails(&scratch.dense, &mut scratch.right_off, &scratch.half_widths);
-
-    let (_, max_hw) = emit_feathered_ribbon(
-        &scratch.dense,
-        &scratch.left_off,
-        &scratch.right_off,
-        &scratch.left_aa_dir,
-        &scratch.right_aa_dir,
-        &scratch.half_widths,
-        &scratch.half_widths,
-        &scratch.alphas,
-        &scratch.world_feathers,
-        RibbonEmitConfig {
-            round_caps: false,
-            round_joins: false,
-            tessellation_scale,
-            build_outline,
-            emit_start_cap: true,
-            emit_end_cap: true,
-            initial_prev_station: None,
-        },
-        &mut scratch.left_outline,
-        &mut scratch.right_outline,
-        out,
-    );
-    out.max_half_width = max_hw;
-    out.bounds = compute_mesh_bounds(&out.vertices);
-    let has_dyn = scratch
-        .dense
-        .iter()
-        .any(|p| p.provenance != PressureProvenance::MouseDefault);
-    out.has_variable_width = profile_varies(&scratch.half_widths) || has_dyn;
 }
 
-/// 3. Pencil: soft graphite appearance with deterministic arc-length paper-tooth grain
-///    and stylus tilt side-shading (zero per-frame RNG or expensive blur effects).
-#[allow(clippy::too_many_arguments)]
-fn build_pencil_ribbon(
-    scratch: &mut BrushScratchBuffers,
-    base_width: f32,
-    base_opacity: f32,
-    mapping: &PressureMapping,
-    params: &BrushParams,
-    seed_id: u64,
-    tessellation_scale: f32,
-    build_outline: bool,
-    out: &mut StrokeRenderCache,
-) {
-    let grain = params.grain.clamp(0.0, 1.0);
-    let n = scratch.dense.len();
-
-    if n == 1 {
-        let resp = evaluate_sample_response(&scratch.dense[0], base_width, base_opacity, mapping);
-        let r = (resp.width * 0.5).max(0.35);
-        let rel_a = (resp.opacity / base_opacity.max(0.01)).clamp(0.08, 1.0) * 0.85;
-        let feather = (r * (0.45 + 0.5 * grain)).clamp(0.4, 2.2);
-        emit_single_disc(
-            scratch.dense[0].pos(),
-            r * 0.8,
-            r * 0.8,
-            0.0,
-            rel_a,
-            feather,
-            tessellation_scale,
-            build_outline,
-            out,
-        );
-        out.has_variable_width = false;
+/// Compute local stroke speed (world units / sec) from timestamps where valid (`dt_ms > 0`),
+/// writing 0.0 when timestamps are absent/constant so mouse or synthetic strokes stay unaffected.
+fn compute_local_speeds_into(pts: &[StrokePoint], out: &mut Vec<f32>) {
+    let n = pts.len();
+    out.clear();
+    out.resize(n, 0.0);
+    if n < 2 {
         return;
     }
+    for i in 0..n {
+        let i0 = i.saturating_sub(1);
+        let i1 = (i + 1).min(n - 1);
+        let dt_ms = pts[i1].timestamp_ms.saturating_sub(pts[i0].timestamp_ms);
+        if dt_ms > 0 {
+            let dist = pts[i0].pos().distance(pts[i1].pos());
+            out[i] = (dist * 1000.0 / dt_ms as f32).clamp(0.0, 5000.0);
+        }
+    }
+    // Gentle 3-tap speed damping to prevent single-packet clock jitter
+    if n >= 3 {
+        let mut prev = out[0];
+        for i in 1..(n - 1) {
+            let cur = out[i];
+            out[i] = (prev + 2.0 * cur + out[i + 1]) * 0.25;
+            prev = cur;
+        }
+    }
+}
 
-    compute_arc_and_tangents_into(&scratch.dense, &mut scratch.arc, &mut scratch.tangents);
-
+/// Stage 2: Interpret raw/resampled input stations into brush-specific geometric offsets,
+/// edge/center alpha profiles, and world-space edge feathers. Shared identically by both
+/// canonical full-stroke builds and incremental `ActiveStrokeMeshBuilder` chunks.
+#[allow(clippy::too_many_arguments)]
+fn interpret_ribbon_stations_into(
+    cfg: &BrushConfig,
+    arc_offset: f32,
+    total_len_for_taper: Option<f32>,
+    emit_start_cap: bool,
+    emit_end_cap: bool,
+    scratch: &mut BrushScratchBuffers,
+) -> bool {
+    let n = scratch.dense.len();
     scratch.half_widths.clear();
     scratch.left_hw.clear();
     scratch.right_hw.clear();
@@ -1961,221 +2067,606 @@ fn build_pencil_ribbon(
     scratch.left_aa_dir.clear();
     scratch.right_aa_dir.clear();
     scratch.alphas.clear();
+    scratch.center_alphas.clear();
     scratch.world_feathers.clear();
+
     scratch.half_widths.reserve(n);
-    scratch.left_hw.reserve(n);
-    scratch.right_hw.reserve(n);
     scratch.left_off.reserve(n);
     scratch.right_off.reserve(n);
     scratch.left_aa_dir.reserve(n);
     scratch.right_aa_dir.reserve(n);
     scratch.alphas.reserve(n);
-    scratch.world_feathers.reserve(n);
 
-    for i in 0..n {
-        let resp = evaluate_sample_response(&scratch.dense[i], base_width, base_opacity, mapping);
-
-        let (tilt_widen, tilt_soft) = if scratch.dense[i].has_tilt {
-            let (mag, _) =
-                tilt_magnitude_and_angle(scratch.dense[i].tilt_x, scratch.dense[i].tilt_y);
-            let tilt_excess = ((mag - 0.25) / 0.75).clamp(0.0, 1.0);
-            (1.0 + tilt_excess * 1.15, 1.0 - tilt_excess * 0.25)
-        } else {
-            (1.0, 1.0)
-        };
-
-        let hw_base = (resp.width * 0.5 * tilt_widen).max(0.30);
-        let bucket = (scratch.arc[i] * 0.45).floor() as u64;
-        let h_l = hash_01(seed_id ^ bucket.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let h_r = hash_01(seed_id.wrapping_add(17) ^ bucket.wrapping_mul(0xBF58_476D_1CE4_E5B9));
-        let h_a = hash_01(seed_id.wrapping_add(53) ^ bucket.wrapping_mul(0x94D0_49BB_1331_11EB));
-
-        let tooth_l = 1.0 + (h_l - 0.5) * 0.44 * grain;
-        let tooth_r = 1.0 + (h_r - 0.5) * 0.44 * grain;
-        let core_w_l = (hw_base * 0.68 * tooth_l).max(0.18);
-        let core_w_r = (hw_base * 0.68 * tooth_r).max(0.18);
-
-        let normal = perp(scratch.tangents[i]);
-        let miter = compute_clamped_miter(&scratch.dense, i, normal);
-
-        scratch.half_widths.push(hw_base);
-        scratch.left_hw.push(core_w_l);
-        scratch.right_hw.push(core_w_r);
-        scratch.left_off.push(normal * (core_w_l * miter));
-        scratch.right_off.push(-normal * (core_w_r * miter));
-        scratch.left_aa_dir.push(normal);
-        scratch.right_aa_dir.push(-normal);
-
-        let rel_op = (resp.opacity / base_opacity.max(0.01)).clamp(0.08, 1.0);
-        let grain_mod = 1.0 - grain * 0.36 * h_a;
-        scratch
-            .alphas
-            .push((rel_op * tilt_soft * grain_mod * 0.86).clamp(0.06, 0.96));
-        scratch
-            .world_feathers
-            .push((hw_base * (0.48 + 0.42 * grain)).clamp(0.38, 2.6));
-    }
-
-    clamp_swallowtails(&scratch.dense, &mut scratch.left_off, &scratch.left_hw);
-    clamp_swallowtails(&scratch.dense, &mut scratch.right_off, &scratch.right_hw);
-
-    let (_, max_hw) = emit_feathered_ribbon(
-        &scratch.dense,
-        &scratch.left_off,
-        &scratch.right_off,
-        &scratch.left_aa_dir,
-        &scratch.right_aa_dir,
-        &scratch.left_hw,
-        &scratch.right_hw,
-        &scratch.alphas,
-        &scratch.world_feathers,
-        RibbonEmitConfig {
-            round_caps: true,
-            round_joins: true,
-            tessellation_scale,
-            build_outline,
-            emit_start_cap: true,
-            emit_end_cap: true,
-            initial_prev_station: None,
-        },
-        &mut scratch.left_outline,
-        &mut scratch.right_outline,
-        out,
-    );
-
-    // Subtle secondary graphite tooth fiber baked into the SAME mesh (zero extra draw calls!)
-    if grain > 0.12 && n >= 3 {
-        let base_v = out.vertices.len() as u32;
-        let mut fiber_count = 0usize;
-        for i in 0..n {
-            let bucket = (scratch.arc[i] * 0.7).floor() as u64;
-            let jitter = (hash_01(seed_id ^ (bucket.wrapping_mul(0x517C_C1B7_2722_0A95))) - 0.5)
-                * 2.0
-                * scratch.half_widths[i]
-                * 0.55
-                * grain;
-            let normal = perp(scratch.tangents[i]);
-            let c = scratch.dense[i].pos() + normal * jitter;
-            let fw = (scratch.half_widths[i] * 0.28).clamp(0.2, 1.1);
-            let a = (scratch.alphas[i] * 0.34 * grain).clamp(0.02, 0.38);
-            let p_l = c + normal * fw;
-            let p_r = c - normal * fw;
-            out.vertices.push(StrokeMeshVertex::interior(
-                [p_l.x, p_l.y],
-                scratch.half_widths[i],
-                a,
-            ));
-            out.vertices.push(StrokeMeshVertex::interior(
-                [p_r.x, p_r.y],
-                scratch.half_widths[i],
-                a,
-            ));
-            fiber_count += 1;
+    match cfg.model {
+        BrushModel::Pen => {
+            scratch.world_feathers.resize(n, 0.0);
+            for i in 0..n {
+                let resp = evaluate_sample_response(
+                    &scratch.dense[i],
+                    cfg.base_width,
+                    cfg.base_opacity,
+                    &cfg.mapping,
+                );
+                let taper = total_len_for_taper
+                    .map(|tl| endpoint_taper_factor(scratch.arc[i], tl, cfg.params.taper))
+                    .unwrap_or(1.0);
+                let hw = (resp.width * 0.5 * taper).max(0.22);
+                let normal = perp(scratch.tangents[i]);
+                let miter = compute_clamped_miter(&scratch.dense, i, normal);
+                let off = normal * (hw * miter);
+                scratch.half_widths.push(hw);
+                scratch.left_off.push(off);
+                scratch.right_off.push(-off);
+                scratch.left_aa_dir.push(normal);
+                scratch.right_aa_dir.push(-normal);
+                scratch
+                    .alphas
+                    .push((resp.opacity / cfg.base_opacity.max(0.01)).clamp(0.05, 1.0));
+            }
+            false
         }
-        for i in 0..(fiber_count.saturating_sub(1)) {
-            let v0 = base_v + (i * 2) as u32;
-            let v1 = v0 + 2;
-            out.indices
-                .extend_from_slice(&[v0, v0 + 1, v1 + 1, v0, v1 + 1, v1]);
-        }
-    }
+        BrushModel::FountainPen => {
+            let base_nib_rad = cfg.params.nib_angle_deg.to_radians();
+            let thin_ratio = (1.0 - cfg.params.nib_flatness.clamp(0.15, 0.92)).clamp(0.10, 0.85);
+            let nib_vec = Vec2::new(base_nib_rad.cos(), base_nib_rad.sin());
 
-    out.max_half_width = max_hw;
-    out.has_variable_width = profile_varies(&scratch.half_widths);
-    out.bounds = compute_mesh_bounds(&out.vertices);
+            scratch.raw_dir_factors.clear();
+            scratch.raw_dir_factors.reserve(n);
+            for i in 0..n {
+                let mut nib_rad = base_nib_rad;
+                if scratch.dense[i].has_tilt {
+                    let (t_mag, t_az) =
+                        tilt_magnitude_and_angle(scratch.dense[i].tilt_x, scratch.dense[i].tilt_y);
+                    if t_mag > 0.12 {
+                        let diff = wrap_angle_pi(t_az - nib_rad);
+                        nib_rad += diff * (t_mag * 0.35);
+                    }
+                }
+                let stroke_ang = scratch.tangents[i].y.atan2(scratch.tangents[i].x);
+                let delta = stroke_ang - nib_rad;
+                let s = delta.sin();
+                let c = delta.cos();
+                scratch
+                    .raw_dir_factors
+                    .push((s * s + (thin_ratio * c) * (thin_ratio * c)).sqrt());
+            }
+
+            let sigma = (cfg.base_width * 0.42).clamp(1.6, 6.0);
+            smooth_directional_factors_arclen(
+                &scratch.arc,
+                &scratch.raw_dir_factors,
+                sigma,
+                &mut scratch.dir_factors,
+            );
+            compute_local_speeds_into(&scratch.dense, &mut scratch.speeds);
+
+            scratch.world_feathers.resize(n, 0.0);
+            for i in 0..n {
+                let resp = evaluate_sample_response(
+                    &scratch.dense[i],
+                    cfg.base_width,
+                    cfg.base_opacity,
+                    &cfg.mapping,
+                );
+                let taper = total_len_for_taper
+                    .map(|tl| endpoint_taper_factor(scratch.arc[i], tl, cfg.params.taper))
+                    .unwrap_or(1.0);
+                // Subtle natural ink-flow velocity modulation on hardware stylus strokes only:
+                // fast flicks slightly thin (up to -11%), deliberate slow strokes stay rich.
+                let vel_flow = if scratch.dense[i].provenance == PressureProvenance::Hardware
+                    && scratch.speeds[i] > 1.0
+                {
+                    let speed_norm = ((scratch.speeds[i] - 320.0) / 2200.0).clamp(0.0, 1.0);
+                    1.0 - 0.11 * speed_norm
+                } else {
+                    1.0
+                };
+                let hw = (resp.width * 0.5 * scratch.dir_factors[i] * taper * vel_flow).max(0.22);
+                let normal = perp(scratch.tangents[i]);
+                let miter = compute_clamped_miter(&scratch.dense, i, normal).min(1.42);
+                let is_terminal = (emit_start_cap && i == 0) || (emit_end_cap && i == n - 1);
+                let off = if is_terminal {
+                    let signed_nib = if nib_vec.dot(normal) >= 0.0 {
+                        nib_vec
+                    } else {
+                        -nib_vec
+                    };
+                    (normal * 0.62 + signed_nib * 0.38).normalized() * (hw * 1.04)
+                } else {
+                    normal * (hw * miter)
+                };
+
+                scratch.half_widths.push(hw);
+                scratch.left_off.push(off);
+                scratch.right_off.push(-off);
+                scratch.left_aa_dir.push(normal);
+                scratch.right_aa_dir.push(-normal);
+                scratch
+                    .alphas
+                    .push((resp.opacity / cfg.base_opacity.max(0.01)).clamp(0.05, 1.0));
+            }
+            false
+        }
+        BrushModel::Pencil => {
+            let grain = cfg.params.grain.clamp(0.0, 1.0);
+            scratch.left_hw.reserve(n);
+            scratch.right_hw.reserve(n);
+            scratch.world_feathers.reserve(n);
+
+            for i in 0..n {
+                let resp = evaluate_sample_response(
+                    &scratch.dense[i],
+                    cfg.base_width,
+                    cfg.base_opacity,
+                    &cfg.mapping,
+                );
+                let (tilt_widen, tilt_soft) = if scratch.dense[i].has_tilt {
+                    let (mag, _) =
+                        tilt_magnitude_and_angle(scratch.dense[i].tilt_x, scratch.dense[i].tilt_y);
+                    let tilt_excess = ((mag - 0.22) / 0.78).clamp(0.0, 1.0);
+                    (1.0 + tilt_excess * 1.25, 1.0 - tilt_excess * 0.28)
+                } else {
+                    (1.0, 1.0)
+                };
+
+                let hw_base = (resp.width * 0.5 * tilt_widen).max(0.30);
+                let total_arc = arc_offset + scratch.arc[i];
+                let pos = scratch.dense[i].pos();
+                let normal = perp(scratch.tangents[i]);
+                let miter = compute_clamped_miter(&scratch.dense, i, normal);
+
+                // Smooth continuous arc-length fBm + world-space paper tooth (ZERO step banding!)
+                let n_l = fbm_1d(total_arc * 0.26, cfg.seed_id ^ 0x1111_2222_3333_4444);
+                let n_r = fbm_1d(total_arc * 0.26 + 31.7, cfg.seed_id ^ 0x5555_6666_7777_8888);
+                let tooth_c = paper_tooth_2d(pos.x, pos.y);
+                let tooth_l = paper_tooth_2d(
+                    pos.x + normal.x * hw_base * 0.65,
+                    pos.y + normal.y * hw_base * 0.65,
+                );
+                let tooth_r = paper_tooth_2d(
+                    pos.x - normal.x * hw_base * 0.65,
+                    pos.y - normal.y * hw_base * 0.65,
+                );
+
+                let edge_mod_l = 1.0 + ((n_l * 0.55 + tooth_l * 0.45) - 0.5) * 0.48 * grain;
+                let edge_mod_r = 1.0 + ((n_r * 0.55 + tooth_r * 0.45) - 0.5) * 0.48 * grain;
+                let core_w_l = (hw_base * 0.66 * edge_mod_l).max(0.18);
+                let core_w_r = (hw_base * 0.66 * edge_mod_r).max(0.18);
+
+                scratch.half_widths.push(hw_base);
+                scratch.left_hw.push(core_w_l);
+                scratch.right_hw.push(core_w_r);
+                scratch.left_off.push(normal * (core_w_l * miter));
+                scratch.right_off.push(-normal * (core_w_r * miter));
+                scratch.left_aa_dir.push(normal);
+                scratch.right_aa_dir.push(-normal);
+
+                // Soft graphite base bed leaves headroom so crisp world-space paper-tooth dabs read clearly
+                let rel_op = (resp.opacity / cfg.base_opacity.max(0.01)).clamp(0.08, 1.0);
+                let bed_tooth = 1.0 - grain * (0.44 * (1.0 - tooth_c));
+                let bed_alpha =
+                    (rel_op * tilt_soft * bed_tooth * (0.76 - 0.18 * grain)).clamp(0.05, 0.86);
+                scratch.alphas.push(bed_alpha);
+                scratch
+                    .world_feathers
+                    .push((hw_base * (0.38 + 0.36 * grain)).clamp(0.32, 2.2));
+            }
+            false
+        }
+        BrushModel::Marker => {
+            let chisel_rad = cfg.params.chisel_angle_deg.to_radians();
+            let thin_ratio = 0.44_f32;
+            let chisel_vec = Vec2::new(chisel_rad.cos(), chisel_rad.sin());
+
+            scratch.raw_dir_factors.clear();
+            scratch.raw_dir_factors.reserve(n);
+            for i in 0..n {
+                let stroke_ang = scratch.tangents[i].y.atan2(scratch.tangents[i].x);
+                let delta = stroke_ang - chisel_rad;
+                let s = delta.sin();
+                let c = delta.cos();
+                scratch
+                    .raw_dir_factors
+                    .push((s * s + (thin_ratio * c) * (thin_ratio * c)).sqrt());
+            }
+            let sigma = (cfg.base_width * 0.35).clamp(2.0, 7.0);
+            smooth_directional_factors_arclen(
+                &scratch.arc,
+                &scratch.raw_dir_factors,
+                sigma,
+                &mut scratch.dir_factors,
+            );
+
+            scratch.center_alphas.reserve(n);
+            scratch.world_feathers.reserve(n);
+            for i in 0..n {
+                let resp = evaluate_sample_response(
+                    &scratch.dense[i],
+                    cfg.base_width,
+                    cfg.base_opacity,
+                    &cfg.mapping,
+                );
+                let hw = (resp.width * 0.5 * scratch.dir_factors[i]).max(0.6);
+                let normal = perp(scratch.tangents[i]);
+                let miter = compute_clamped_miter(&scratch.dense, i, normal).min(1.42);
+                let is_terminal = (emit_start_cap && i == 0) || (emit_end_cap && i == n - 1);
+                let off = if is_terminal {
+                    let signed_chisel = if chisel_vec.dot(normal) >= 0.0 {
+                        chisel_vec
+                    } else {
+                        -chisel_vec
+                    };
+                    (normal * 0.52 + signed_chisel * 0.48).normalized() * hw
+                } else {
+                    normal * (hw * miter)
+                };
+
+                let base_a = (resp.opacity / cfg.base_opacity.max(0.01)).clamp(0.18, 1.0);
+                // Authentic Copic alcohol-marker capillary edge pooling: subtle richer pigment
+                // along the felt boundary vs slightly lighter smooth center wash, zero overdraw!
+                let edge_a = (base_a * 1.08).clamp(0.18, 1.0);
+                let center_a = (base_a * 0.89).clamp(0.15, 1.0);
+
+                scratch.half_widths.push(hw);
+                scratch.left_off.push(off);
+                scratch.right_off.push(-off);
+                scratch.left_aa_dir.push(normal);
+                scratch.right_aa_dir.push(-normal);
+                scratch.alphas.push(edge_a);
+                scratch.center_alphas.push(center_a);
+                // Subtle alcohol-ink felt bleed softens edges organically without blurring
+                scratch.world_feathers.push((hw * 0.055).clamp(0.18, 0.55));
+            }
+            true
+        }
+        BrushModel::WirePen => {
+            let hw = (cfg.base_width * 0.5).max(0.22);
+            scratch.half_widths.resize(n, hw);
+            scratch.alphas.resize(n, 1.0);
+            scratch.world_feathers.resize(n, 0.0);
+            for i in 0..n {
+                let normal = perp(scratch.tangents[i]);
+                let miter = compute_clamped_miter(&scratch.dense, i, normal);
+                let off = normal * (hw * miter);
+                scratch.left_off.push(off);
+                scratch.right_off.push(-off);
+                scratch.left_aa_dir.push(normal);
+                scratch.right_aa_dir.push(-normal);
+            }
+            false
+        }
+        BrushModel::Airbrush => false,
+    }
 }
 
-/// 4. Marker: broad translucent chisel-nib stroke with consistent single-mesh opacity
-///    (no joint double-darkening within a stroke; natural translucent layering across strokes)
-///    and pressure-aware width.
-#[allow(clippy::too_many_arguments)]
-fn build_marker_ribbon(
-    scratch: &mut BrushScratchBuffers,
-    base_width: f32,
-    base_opacity: f32,
-    mapping: &PressureMapping,
-    params: &BrushParams,
+// ============================================================================
+// Stage 3: Brush-Specific Geometry Emitters (Canonical + Incremental Parity)
+// ============================================================================
+
+/// Emit clean, brush-appropriate single-point tap geometry.
+fn emit_single_brush_tap(
+    cfg: &BrushConfig,
+    pt: &StrokePoint,
     tessellation_scale: f32,
     build_outline: bool,
     out: &mut StrokeRenderCache,
 ) {
-    let chisel_rad = params.chisel_angle_deg.to_radians();
-    let thin_ratio = 0.44_f32;
-    let n = scratch.dense.len();
+    match cfg.model {
+        BrushModel::WirePen => {
+            let hw = (cfg.base_width * 0.5).max(0.22);
+            emit_single_disc(
+                pt.pos(),
+                hw,
+                hw,
+                0.0,
+                1.0,
+                0.0,
+                tessellation_scale,
+                false,
+                out,
+            );
+            out.has_variable_width = false;
+        }
+        BrushModel::Pen => {
+            let resp = evaluate_sample_response(pt, cfg.base_width, cfg.base_opacity, &cfg.mapping);
+            let r = (resp.width * 0.5).max(0.35);
+            let rel_a = (resp.opacity / cfg.base_opacity.max(0.01)).clamp(0.05, 1.0);
+            emit_single_disc(
+                pt.pos(),
+                r,
+                r,
+                0.0,
+                rel_a,
+                0.0,
+                tessellation_scale,
+                build_outline,
+                out,
+            );
+            out.has_variable_width = false;
+        }
+        BrushModel::FountainPen => {
+            let nib_rad = cfg.params.nib_angle_deg.to_radians();
+            let thin_ratio = (1.0 - cfg.params.nib_flatness.clamp(0.15, 0.92)).clamp(0.10, 0.85);
+            let resp = evaluate_sample_response(pt, cfg.base_width, cfg.base_opacity, &cfg.mapping);
+            let rx = (resp.width * 0.5).max(0.4);
+            let ry = (rx * thin_ratio).max(0.25);
+            let rel_a = (resp.opacity / cfg.base_opacity.max(0.01)).clamp(0.05, 1.0);
+            emit_single_disc(
+                pt.pos(),
+                rx,
+                ry,
+                nib_rad,
+                rel_a,
+                0.0,
+                tessellation_scale,
+                build_outline,
+                out,
+            );
+            out.has_variable_width = true;
+        }
+        BrushModel::Marker => {
+            let chisel_rad = cfg.params.chisel_angle_deg.to_radians();
+            let resp = evaluate_sample_response(pt, cfg.base_width, cfg.base_opacity, &cfg.mapping);
+            let rx = (resp.width * 0.5).max(0.8);
+            let ry = (rx * 0.44).max(0.5);
+            let rel_a = (resp.opacity / cfg.base_opacity.max(0.01)).clamp(0.18, 1.0);
+            let feather = (rx * 0.055).clamp(0.18, 0.55);
+            emit_single_disc(
+                pt.pos(),
+                rx,
+                ry,
+                chisel_rad,
+                rel_a,
+                feather,
+                tessellation_scale,
+                build_outline,
+                out,
+            );
+            out.has_variable_width = true;
+        }
+        BrushModel::Pencil => {
+            let grain = cfg.params.grain.clamp(0.0, 1.0);
+            let resp = evaluate_sample_response(pt, cfg.base_width, cfg.base_opacity, &cfg.mapping);
+            let r = (resp.width * 0.5).max(0.35);
+            let tooth = paper_tooth_2d(pt.x, pt.y);
+            let rel_a = (resp.opacity / cfg.base_opacity.max(0.01)).clamp(0.08, 1.0)
+                * (0.62 + 0.30 * tooth);
+            let feather = (r * (0.42 + 0.44 * grain)).clamp(0.35, 2.2);
+            emit_single_disc(
+                pt.pos(),
+                r * 0.78,
+                r * 0.78,
+                0.0,
+                rel_a,
+                feather,
+                tessellation_scale,
+                build_outline,
+                out,
+            );
+            // Add a small cluster of graphite tooth dabs on tap so even dots feel like pencil
+            if grain > 0.10 {
+                let dabs = 5usize;
+                for k in 0..dabs {
+                    let ang = (k as f32 * 2.399_963_2) + hash_01(cfg.seed_id ^ k as u64) * TAU;
+                    let rad = r * (0.22 + 0.65 * hash_01(cfg.seed_id.wrapping_add(k as u64 * 31)));
+                    let p = Pos2::new(pt.x + rad * ang.cos(), pt.y + rad * ang.sin());
+                    let dt = paper_tooth_2d(p.x, p.y);
+                    let da = (rel_a * grain * (0.35 + 0.65 * dt)).clamp(0.04, 0.85);
+                    let dr = (r * 0.24).clamp(0.28, 1.4);
+                    emit_soft_diamond_dab(p, dr, dr * 0.82, ang, da, out);
+                }
+            }
+            out.has_variable_width = false;
+        }
+        BrushModel::Airbrush => {
+            let resp = evaluate_sample_response(pt, cfg.base_width, cfg.base_opacity, &cfg.mapping);
+            let r = (resp.width * 0.62).max(1.5);
+            let flow = (resp.opacity / cfg.base_opacity.max(0.01)).clamp(0.08, 1.0);
+            let c_alpha = (flow * 0.58).clamp(0.04, 0.72);
+            let stamp = AirbrushStamp {
+                center: pt.pos(),
+                rx: r,
+                ry: r,
+                angle: 0.0,
+                center_alpha: c_alpha,
+                stamp_idx: 0,
+            };
+            emit_single_airbrush_stamp(
+                &stamp,
+                cfg.params.softness.clamp(0.2, 1.0),
+                cfg.seed_id,
+                out,
+            );
+            out.max_half_width = r;
+            out.has_variable_width = false;
+            out.bounds = compute_mesh_bounds(&out.vertices);
+        }
+    }
+}
 
+/// Emit one soft-edged 5-vertex diamond dab (center alpha -> 0 at perimeter) for graphite grain
+/// or fine airbrush atomized mist particles. Zero extra shader complexity; GPU & CPU identical!
+#[inline]
+fn emit_soft_diamond_dab(
+    center: Pos2,
+    rx: f32,
+    ry: f32,
+    angle: f32,
+    alpha: f32,
+    out: &mut StrokeRenderCache,
+) {
+    if alpha < 0.015 || rx < 0.08 || ry < 0.08 {
+        return;
+    }
+    let (sa, ca) = angle.sin_cos();
+    let ax = Vec2::new(ca * rx, sa * rx);
+    let ay = Vec2::new(-sa * ry, ca * ry);
+    let base = out.vertices.len() as u32;
+    out.vertices
+        .push(StrokeMeshVertex::interior([center.x, center.y], 0.0, alpha));
+    let p0 = center + ax;
+    let p1 = center + ay;
+    let p2 = center - ax;
+    let p3 = center - ay;
+    out.vertices
+        .push(StrokeMeshVertex::interior([p0.x, p0.y], 0.0, 0.0));
+    out.vertices
+        .push(StrokeMeshVertex::interior([p1.x, p1.y], 0.0, 0.0));
+    out.vertices
+        .push(StrokeMeshVertex::interior([p2.x, p2.y], 0.0, 0.0));
+    out.vertices
+        .push(StrokeMeshVertex::interior([p3.x, p3.y], 0.0, 0.0));
+    out.indices.extend_from_slice(&[
+        base,
+        base + 1,
+        base + 2,
+        base,
+        base + 2,
+        base + 3,
+        base,
+        base + 3,
+        base + 4,
+        base,
+        base + 4,
+        base + 1,
+    ]);
+}
+
+/// Continuous arc-length + world-space paper-tooth graphite grain dab emitter for Pencil.
+/// Uses irrational Weyl/golden-ratio scatter so there is zero visible periodic repetition and
+/// exact continuity across incremental `ActiveStrokeMeshBuilder` chunks.
+#[allow(clippy::too_many_arguments)]
+fn emit_pencil_grain_dabs_inplace(
+    cfg: &BrushConfig,
+    pts: &[StrokePoint],
+    tangents: &[Vec2],
+    half_widths: &[f32],
+    alphas: &[f32],
+    mut carry: f32,
+    mut grain_idx: u64,
+    mut dabs_so_far: usize,
+    total_len_hint: Option<f32>,
+    out: &mut StrokeRenderCache,
+) -> (f32, u64, usize) {
+    let grain = cfg.params.grain.clamp(0.0, 1.0);
+    if grain <= 0.08 || pts.len() < 2 || dabs_so_far >= MAX_PENCIL_GRAIN_DABS {
+        return (carry, grain_idx, dabs_so_far);
+    }
+
+    let dabs_per_step: usize = if grain > 0.65 {
+        4
+    } else if grain > 0.30 {
+        3
+    } else {
+        2
+    };
+    let base_step = (cfg.base_width * 0.24).clamp(0.95, 2.4);
+    let min_budget_step = total_len_hint
+        .map(|tl| {
+            let max_steps = (MAX_PENCIL_GRAIN_DABS / dabs_per_step).max(1) as f32;
+            tl / max_steps
+        })
+        .unwrap_or(0.0);
+    let step = base_step.max(min_budget_step).max(0.75);
+
+    const PHI_INV: f32 = 0.618_033_988_75;
+    const PSI_INV: f32 = 0.754_877_666_25;
+
+    for i in 0..(pts.len() - 1) {
+        let p0 = pts[i].pos();
+        let p1 = pts[i + 1].pos();
+        let seg = p1 - p0;
+        let seg_len = seg.length();
+        if seg_len < 1e-4 {
+            continue;
+        }
+        let seg_ang = seg.y.atan2(seg.x);
+        let n0 = perp(tangents[i]);
+        let n1 = perp(tangents[i + 1]);
+        let mut d = step - carry;
+        while d <= seg_len && dabs_so_far < MAX_PENCIL_GRAIN_DABS {
+            let t = (d / seg_len).clamp(0.0, 1.0);
+            let center = p0 + seg * t;
+            let normal = safe_unit(n0 * (1.0 - t) + n1 * t, n0);
+            let hw = half_widths[i] + (half_widths[i + 1] - half_widths[i]) * t;
+            let base_a = alphas[i] + (alphas[i + 1] - alphas[i]) * t;
+
+            let step_seed = cfg.seed_id ^ grain_idx.wrapping_mul(0x517C_C1B7_2722_0A95);
+            let phase = hash_01(step_seed);
+            for k in 0..dabs_per_step {
+                if dabs_so_far >= MAX_PENCIL_GRAIN_DABS {
+                    break;
+                }
+                let idx_f = (grain_idx as f32) + (k as f32) * 1.37;
+                // Irrational Weyl low-discrepancy scatter across ribbon width (zero periodic bands!)
+                let u_lat =
+                    ((phase + (k as f32) * PHI_INV + idx_f * 0.132_471_8).fract()) * 2.0 - 1.0;
+                let u_lon = ((phase * 1.7 + (k as f32) * PSI_INV).fract() - 0.5) * step * 0.85;
+                let dab_pos = center + normal * (u_lat * hw * 0.96) + (seg / seg_len) * u_lon;
+
+                // World-space paper tooth modulates graphite deposition: peaks catch dark graphite,
+                // valleys show natural paper texture through!
+                let tooth = paper_tooth_2d(dab_pos.x, dab_pos.y);
+                let tooth_response = tooth.powf(1.45);
+                // Keep outer edges slightly more broken/airy than core
+                let edge_falloff = (1.0 - u_lat.abs() * 0.35).clamp(0.45, 1.0);
+                let dab_alpha = (base_a * grain * (0.28 + 1.05 * tooth_response) * edge_falloff)
+                    .clamp(0.03, 0.88);
+                let size_var = 0.72 + 0.56 * hash_01(step_seed.wrapping_add(k as u64 * 97));
+                let rx = (hw * 0.34 * size_var).clamp(0.32, 2.3);
+                let ry = (rx * (0.58 + 0.36 * tooth)).clamp(0.24, 1.8);
+                let ang = seg_ang + (hash_01(step_seed.wrapping_add(k as u64 * 193)) - 0.5) * 0.9;
+                emit_soft_diamond_dab(dab_pos, rx, ry, ang, dab_alpha, out);
+                dabs_so_far += 1;
+            }
+            grain_idx += 1;
+            d += step;
+        }
+        carry = (seg_len - (d - step)).clamp(0.0, step);
+    }
+
+    (carry, grain_idx, dabs_so_far)
+}
+
+/// Canonical full-stroke build for all ribbon-based brushes (`Pen`, `FountainPen`, `Pencil`, `Marker`, `WirePen`).
+fn build_ribbon_brush_canonical(
+    cfg: &BrushConfig,
+    tessellation_scale: f32,
+    build_outline: bool,
+    scratch: &mut BrushScratchBuffers,
+    out: &mut StrokeRenderCache,
+) {
+    let n = scratch.dense.len();
     if n == 1 {
-        let resp = evaluate_sample_response(&scratch.dense[0], base_width, base_opacity, mapping);
-        let rx = (resp.width * 0.5).max(0.8);
-        let ry = (rx * thin_ratio).max(0.5);
-        let rel_a = (resp.opacity / base_opacity.max(0.01)).clamp(0.1, 1.0);
-        emit_single_disc(
-            scratch.dense[0].pos(),
-            rx,
-            ry,
-            chisel_rad,
-            rel_a,
-            0.0,
-            tessellation_scale,
-            build_outline,
-            out,
-        );
-        out.has_variable_width = true;
+        let pt = scratch.dense[0];
+        emit_single_brush_tap(cfg, &pt, tessellation_scale, build_outline, out);
         return;
     }
 
     compute_arc_and_tangents_into(&scratch.dense, &mut scratch.arc, &mut scratch.tangents);
-    let chisel_vec = Vec2::new(chisel_rad.cos(), chisel_rad.sin());
+    let total_len = *scratch.arc.last().unwrap_or(&0.0);
 
-    scratch.half_widths.clear();
-    scratch.left_off.clear();
-    scratch.right_off.clear();
-    scratch.left_aa_dir.clear();
-    scratch.right_aa_dir.clear();
-    scratch.alphas.clear();
-    scratch.world_feathers.clear();
-    scratch.half_widths.reserve(n);
-    scratch.left_off.reserve(n);
-    scratch.right_off.reserve(n);
-    scratch.left_aa_dir.reserve(n);
-    scratch.right_aa_dir.reserve(n);
-    scratch.alphas.reserve(n);
-    scratch.world_feathers.resize(n, 0.0);
+    let has_center = interpret_ribbon_stations_into(cfg, 0.0, Some(total_len), true, true, scratch);
 
-    for i in 0..n {
-        let resp = evaluate_sample_response(&scratch.dense[i], base_width, base_opacity, mapping);
-        let stroke_ang = scratch.tangents[i].y.atan2(scratch.tangents[i].x);
-        let delta = stroke_ang - chisel_rad;
-        let s = delta.sin();
-        let c = delta.cos();
-        let chisel_factor = (s * s + (thin_ratio * c) * (thin_ratio * c)).sqrt();
-
-        let hw = (resp.width * 0.5 * chisel_factor).max(0.6);
-        let normal = perp(scratch.tangents[i]);
-        let miter = compute_clamped_miter(&scratch.dense, i, normal).min(1.45);
-
-        let off = if i == 0 || i == n - 1 {
-            let signed_chisel = if chisel_vec.dot(normal) >= 0.0 {
-                chisel_vec
-            } else {
-                -chisel_vec
-            };
-            (normal * 0.55 + signed_chisel * 0.45).normalized() * hw
-        } else {
-            normal * (hw * miter)
-        };
-
-        scratch.half_widths.push(hw);
-        scratch.left_off.push(off);
-        scratch.right_off.push(-off);
-        scratch.left_aa_dir.push(normal);
-        scratch.right_aa_dir.push(-normal);
-        scratch
-            .alphas
-            .push((resp.opacity / base_opacity.max(0.01)).clamp(0.15, 1.0));
+    if cfg.model == BrushModel::Pencil {
+        clamp_swallowtails(&scratch.dense, &mut scratch.left_off, &scratch.left_hw);
+        clamp_swallowtails(&scratch.dense, &mut scratch.right_off, &scratch.right_hw);
+    } else {
+        clamp_swallowtails(&scratch.dense, &mut scratch.left_off, &scratch.half_widths);
+        clamp_swallowtails(&scratch.dense, &mut scratch.right_off, &scratch.half_widths);
     }
 
-    clamp_swallowtails(&scratch.dense, &mut scratch.left_off, &scratch.half_widths);
-    clamp_swallowtails(&scratch.dense, &mut scratch.right_off, &scratch.half_widths);
+    let (round_caps, round_joins) = cfg.uses_round_caps_and_joins();
+    let (l_hw, r_hw): (&[f32], &[f32]) = if cfg.model == BrushModel::Pencil {
+        (&scratch.left_hw, &scratch.right_hw)
+    } else {
+        (&scratch.half_widths, &scratch.half_widths)
+    };
+    let center_opt = if has_center {
+        Some(scratch.center_alphas.as_slice())
+    } else {
+        None
+    };
 
     let (_, max_hw) = emit_feathered_ribbon(
         &scratch.dense,
@@ -2183,15 +2674,16 @@ fn build_marker_ribbon(
         &scratch.right_off,
         &scratch.left_aa_dir,
         &scratch.right_aa_dir,
-        &scratch.half_widths,
-        &scratch.half_widths,
+        l_hw,
+        r_hw,
         &scratch.alphas,
+        center_opt,
         &scratch.world_feathers,
         RibbonEmitConfig {
-            round_caps: false,
-            round_joins: false,
+            round_caps,
+            round_joins,
             tessellation_scale,
-            build_outline,
+            build_outline: build_outline && cfg.model != BrushModel::WirePen,
             emit_start_cap: true,
             emit_end_cap: true,
             initial_prev_station: None,
@@ -2200,234 +2692,290 @@ fn build_marker_ribbon(
         &mut scratch.right_outline,
         out,
     );
+
+    // Continuous arc-length + world-space paper-tooth graphite grain dabs for Pencil
+    if cfg.model == BrushModel::Pencil {
+        emit_pencil_grain_dabs_inplace(
+            cfg,
+            &scratch.dense,
+            &scratch.tangents,
+            &scratch.half_widths,
+            &scratch.alphas,
+            0.0,
+            0,
+            0,
+            Some(total_len),
+            out,
+        );
+    }
+
     out.max_half_width = max_hw;
     out.bounds = compute_mesh_bounds(&out.vertices);
-    out.has_variable_width = profile_varies(&scratch.half_widths) || n >= 2;
+    out.has_variable_width = match cfg.model {
+        BrushModel::WirePen => false,
+        BrushModel::FountainPen => {
+            let has_dyn = scratch
+                .dense
+                .iter()
+                .any(|p| p.provenance != PressureProvenance::MouseDefault);
+            profile_varies(&scratch.half_widths) || has_dyn
+        }
+        BrushModel::Marker => profile_varies(&scratch.half_widths) || n >= 2,
+        _ => profile_varies(&scratch.half_widths),
+    };
 }
 
-/// 5. Airbrush: soft radial spray distribution with natural accumulation and controlled stamp budget.
-fn build_airbrush_stamps(
-    scratch: &mut BrushScratchBuffers,
-    base_width: f32,
-    base_opacity: f32,
-    mapping: &PressureMapping,
-    params: &BrushParams,
+/// Emit one 3-ring smooth Gaussian Airbrush plume + subtle deterministic atomized mist droplets.
+fn emit_single_airbrush_stamp(
+    stamp: &AirbrushStamp,
+    softness: f32,
+    seed_id: u64,
     out: &mut StrokeRenderCache,
 ) {
-    let softness = params.softness.clamp(0.2, 1.0);
-    let segs = 10usize;
-    let pts = &scratch.dense;
+    let segs = AIRBRUSH_RADIAL_SEGS;
+    let c = stamp.center;
+    let c_alpha = stamp.center_alpha;
+    let (sa, ca) = stamp.angle.sin_cos();
 
-    // Collect arc-length-spaced stamp descriptors into reusable buffer
+    // True Gaussian radial falloff across 3 concentric rings (zero polygonal ring banding!)
+    let sigma = (0.34 + 0.16 * softness).clamp(0.32, 0.56);
+    let gauss = |r_norm: f32| -> f32 { (-0.5 * (r_norm / sigma) * (r_norm / sigma)).exp() };
+    let r1 = 0.34_f32;
+    let r2 = 0.68_f32;
+    let a1 = c_alpha * gauss(r1);
+    let a2 = c_alpha * gauss(r2) * 0.72;
+
+    let c_idx = out.vertices.len() as u32;
+    out.vertices
+        .push(StrokeMeshVertex::interior([c.x, c.y], 0.0, c_alpha));
+
+    let ring1_base = out.vertices.len() as u32;
+    for s in 0..segs {
+        let ang = (s as f32 / segs as f32) * TAU;
+        let lx = stamp.rx * r1 * ang.cos();
+        let ly = stamp.ry * r1 * ang.sin();
+        let wx = c.x + lx * ca - ly * sa;
+        let wy = c.y + lx * sa + ly * ca;
+        out.vertices
+            .push(StrokeMeshVertex::interior([wx, wy], 0.0, a1));
+    }
+
+    let ring2_base = out.vertices.len() as u32;
+    for s in 0..segs {
+        let ang = (s as f32 / segs as f32) * TAU;
+        let lx = stamp.rx * r2 * ang.cos();
+        let ly = stamp.ry * r2 * ang.sin();
+        let wx = c.x + lx * ca - ly * sa;
+        let wy = c.y + lx * sa + ly * ca;
+        out.vertices
+            .push(StrokeMeshVertex::interior([wx, wy], 0.0, a2));
+    }
+
+    let ring3_base = out.vertices.len() as u32;
+    for s in 0..segs {
+        let ang = (s as f32 / segs as f32) * TAU;
+        let lx = stamp.rx * ang.cos();
+        let ly = stamp.ry * ang.sin();
+        let wx = c.x + lx * ca - ly * sa;
+        let wy = c.y + lx * sa + ly * ca;
+        out.vertices
+            .push(StrokeMeshVertex::interior([wx, wy], 0.0, 0.0));
+    }
+
+    for s in 0..segs {
+        let next = (s + 1) % segs;
+        let i1_0 = ring1_base + s as u32;
+        let i1_1 = ring1_base + next as u32;
+        let i2_0 = ring2_base + s as u32;
+        let i2_1 = ring2_base + next as u32;
+        let i3_0 = ring3_base + s as u32;
+        let i3_1 = ring3_base + next as u32;
+        out.indices.extend_from_slice(&[c_idx, i1_0, i1_1]);
+        out.indices
+            .extend_from_slice(&[i1_0, i2_0, i1_1, i1_1, i2_0, i2_1]);
+        out.indices
+            .extend_from_slice(&[i2_0, i3_0, i2_1, i2_1, i3_0, i3_1]);
+    }
+
+    // Subtle deterministic atomized mist particles around the outer spray plume (golden-angle scatter)
+    let stamp_seed = seed_id ^ stamp.stamp_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let base_ang = hash_01(stamp_seed) * TAU;
+    let r_avg = (stamp.rx + stamp.ry) * 0.5;
+    for m in 0..AIRBRUSH_MIST_PER_STAMP {
+        let ang = base_ang + (m as f32) * 2.399_963_2;
+        let dist_frac = 0.42 + 0.64 * hash_01(stamp_seed.wrapping_add((m as u64 + 1) * 73));
+        let lx = stamp.rx * dist_frac * ang.cos();
+        let ly = stamp.ry * dist_frac * ang.sin();
+        let p = Pos2::new(c.x + lx * ca - ly * sa, c.y + lx * sa + ly * ca);
+        let mr = (r_avg * (0.14 + 0.14 * softness)).clamp(0.65, 6.0);
+        let ma =
+            (c_alpha * (0.16 + 0.14 * softness) * (1.15 - dist_frac * 0.55)).clamp(0.015, 0.24);
+        emit_soft_diamond_dab(p, mr, mr * 0.88, ang, ma, out);
+    }
+}
+
+/// Evaluate one airbrush stamp descriptor with overlap-compensated optical density so
+/// resulting opacity is invariant to input event frequency and stamp step size.
+#[inline]
+fn make_airbrush_stamp(
+    cfg: &BrushConfig,
+    sample: &StrokePoint,
+    step: f32,
+    stamp_idx: u64,
+) -> AirbrushStamp {
+    let resp = evaluate_sample_response(sample, cfg.base_width, cfg.base_opacity, &cfg.mapping);
+    let r_base = (resp.width * 0.60).max(1.5);
+    let (rx, ry, angle) = if sample.has_tilt {
+        let (t_mag, t_az) = tilt_magnitude_and_angle(sample.tilt_x, sample.tilt_y);
+        let excess = ((t_mag - 0.25) / 0.75).clamp(0.0, 1.0);
+        (
+            r_base * (1.0 + excess * 0.42),
+            r_base * (1.0 - excess * 0.10),
+            t_az,
+        )
+    } else {
+        (r_base, r_base, 0.0)
+    };
+    let flow = (resp.opacity / cfg.base_opacity.max(0.01)).clamp(0.08, 1.0);
+    // Exact overlap-compensated per-stamp alpha:
+    // effective overlapping stamps across a diameter ~ (2 * r_base / step) * 0.46
+    let overlap_n = ((2.0 * r_base / step.max(0.75)) * 0.46).max(1.0);
+    let target_peak = (flow * 0.90).clamp(0.05, 0.94);
+    let c_alpha = (1.0 - (1.0 - target_peak).powf(1.0 / overlap_n)).clamp(0.025, 0.68);
+    AirbrushStamp {
+        center: sample.pos(),
+        rx,
+        ry,
+        angle,
+        center_alpha: c_alpha,
+        stamp_idx,
+    }
+}
+
+/// Event-rate-independent arc-length Airbrush stamp generator shared by canonical AND incremental paths.
+#[allow(clippy::too_many_arguments)]
+fn emit_airbrush_stamps_into(
+    cfg: &BrushConfig,
+    pts: &[StrokePoint],
+    mut carry: f32,
+    mut stamp_idx: u64,
+    mut stamps_so_far: usize,
+    emit_initial_stamp: bool,
+    min_step_budget: f32,
+    scratch: &mut BrushScratchBuffers,
+    out: &mut StrokeRenderCache,
+) -> (f32, u64, usize, f32) {
+    let softness = cfg.params.softness.clamp(0.2, 1.0);
     scratch.stamps.clear();
-    let resp0 = evaluate_sample_response(&pts[0], base_width, base_opacity, mapping);
-    let r0 = (resp0.width * 0.58).max(1.5);
-    let flow0 = (resp0.opacity / base_opacity.max(0.01)).clamp(0.08, 1.0);
-    scratch.stamps.push((pts[0].pos(), r0, flow0));
+
+    if emit_initial_stamp && !pts.is_empty() && stamps_so_far < MAX_AIRBRUSH_STAMPS {
+        let resp0 =
+            evaluate_sample_response(&pts[0], cfg.base_width, cfg.base_opacity, &cfg.mapping);
+        let r0 = (resp0.width * 0.60).max(1.5);
+        let step0 = (r0 * 0.28).clamp(1.8, 12.0).max(min_step_budget);
+        scratch
+            .stamps
+            .push(make_airbrush_stamp(cfg, &pts[0], step0, stamp_idx));
+        stamp_idx += 1;
+        stamps_so_far += 1;
+    }
 
     if pts.len() >= 2 {
-        let mut total_len = 0.0_f32;
-        for w in pts.windows(2) {
-            total_len += w[0].pos().distance(w[1].pos());
-        }
-        let min_step_budget = total_len / (MAX_AIRBRUSH_STAMPS.saturating_sub(2) as f32);
-
-        let mut carry = 0.0_f32;
         for w in pts.windows(2) {
             let seg_len = w[0].pos().distance(w[1].pos());
             if seg_len < 1e-4 {
                 continue;
             }
-            let r_avg = (evaluate_sample_response(&w[0], base_width, base_opacity, mapping).width
-                + evaluate_sample_response(&w[1], base_width, base_opacity, mapping).width)
-                * 0.29;
-            let step = (r_avg * 0.34).max(2.2).max(min_step_budget);
+            let r_avg =
+                (evaluate_sample_response(&w[0], cfg.base_width, cfg.base_opacity, &cfg.mapping)
+                    .width
+                    + evaluate_sample_response(
+                        &w[1],
+                        cfg.base_width,
+                        cfg.base_opacity,
+                        &cfg.mapping,
+                    )
+                    .width)
+                    * 0.30;
+            let step = (r_avg * 0.28).clamp(1.8, 12.0).max(min_step_budget);
             let mut d = step - carry;
-            while d <= seg_len && scratch.stamps.len() < MAX_AIRBRUSH_STAMPS {
+            while d <= seg_len && stamps_so_far < MAX_AIRBRUSH_STAMPS {
                 let t = (d / seg_len).clamp(0.0, 1.0);
                 let sample = interpolate_point(&w[0], &w[1], t);
-                let resp = evaluate_sample_response(&sample, base_width, base_opacity, mapping);
-                let r = (resp.width * 0.58).max(1.5);
-                let flow = (resp.opacity / base_opacity.max(0.01)).clamp(0.08, 1.0);
-                scratch.stamps.push((sample.pos(), r, flow));
+                scratch
+                    .stamps
+                    .push(make_airbrush_stamp(cfg, &sample, step, stamp_idx));
+                stamp_idx += 1;
+                stamps_so_far += 1;
                 d += step;
             }
             carry = (seg_len - (d - step)).clamp(0.0, step);
         }
     }
 
-    // Two concentric rings per radial stamp (center -> mid -> outer fade to 0) in ONE mesh
-    let verts_per_stamp = 1 + segs * 2;
-    let idx_per_stamp = segs * 9;
+    let verts_per_stamp = 1 + AIRBRUSH_RADIAL_SEGS * 3 + AIRBRUSH_MIST_PER_STAMP * 5;
+    let idx_per_stamp = AIRBRUSH_RADIAL_SEGS * 15 + AIRBRUSH_MIST_PER_STAMP * 12;
     out.vertices.reserve(scratch.stamps.len() * verts_per_stamp);
     out.indices.reserve(scratch.stamps.len() * idx_per_stamp);
 
     let mut max_r = 0.0_f32;
-    let per_stamp_gain = 0.56_f32;
-    let mid_radius_frac = (1.0 - softness * 0.50).clamp(0.28, 0.78);
-
-    for &(center, radius, flow) in &scratch.stamps {
-        max_r = max_r.max(radius);
-        let c_alpha = (flow * per_stamp_gain).clamp(0.04, 0.78);
-        let m_alpha = c_alpha * (0.50 - 0.16 * softness);
-
-        let c_idx = out.vertices.len() as u32;
-        out.vertices.push(StrokeMeshVertex::interior(
-            [center.x, center.y],
-            0.0,
-            c_alpha,
-        ));
-
-        let mid_base = out.vertices.len() as u32;
-        let r_mid = radius * mid_radius_frac;
-        for s in 0..segs {
-            let a = (s as f32 / segs as f32) * TAU;
-            out.vertices.push(StrokeMeshVertex::interior(
-                [center.x + r_mid * a.cos(), center.y + r_mid * a.sin()],
-                0.0,
-                m_alpha,
-            ));
-        }
-
-        let outer_base = out.vertices.len() as u32;
-        for s in 0..segs {
-            let a = (s as f32 / segs as f32) * TAU;
-            out.vertices.push(StrokeMeshVertex::interior(
-                [center.x + radius * a.cos(), center.y + radius * a.sin()],
-                0.0,
-                0.0,
-            ));
-        }
-
-        for s in 0..segs {
-            let next = (s + 1) % segs;
-            let m0 = mid_base + s as u32;
-            let m1 = mid_base + next as u32;
-            let o0 = outer_base + s as u32;
-            let o1 = outer_base + next as u32;
-            out.indices.extend_from_slice(&[c_idx, m0, m1]);
-            out.indices.extend_from_slice(&[m0, o0, m1, m1, o0, o1]);
-        }
+    for stamp in &scratch.stamps {
+        max_r = max_r.max(stamp.rx.max(stamp.ry));
+        emit_single_airbrush_stamp(stamp, softness, cfg.seed_id, out);
     }
+
+    (carry, stamp_idx, stamps_so_far, max_r)
+}
+
+/// Canonical full-stroke build for Airbrush.
+fn build_airbrush_canonical(
+    cfg: &BrushConfig,
+    scratch: &mut BrushScratchBuffers,
+    out: &mut StrokeRenderCache,
+) {
+    if scratch.dense.len() == 1 {
+        let pt = scratch.dense[0];
+        emit_single_brush_tap(cfg, &pt, 1.0, false, out);
+        return;
+    }
+
+    let mut total_len = 0.0_f32;
+    for w in scratch.dense.windows(2) {
+        total_len += w[0].pos().distance(w[1].pos());
+    }
+    let min_step_budget = total_len / (MAX_AIRBRUSH_STAMPS.saturating_sub(2) as f32);
+
+    // Move dense points temporarily so `scratch.stamps` can be borrowed cleanly without cloning
+    let dense = std::mem::take(&mut scratch.dense);
+    let (_, _, _, max_r) =
+        emit_airbrush_stamps_into(cfg, &dense, 0.0, 0, 0, true, min_step_budget, scratch, out);
+    scratch.dense = dense;
 
     out.max_half_width = max_r;
     out.has_variable_width = false;
     out.bounds = compute_mesh_bounds(&out.vertices);
 }
 
-/// 6. WirePen: uniform pressure-independent architectural CAD hairline with crisp analytical AA,
-///    round caps/joins matching SVG export, and full GPU batching.
-fn build_wire_pen_ribbon(
-    scratch: &mut BrushScratchBuffers,
-    base_width: f32,
-    tessellation_scale: f32,
-    out: &mut StrokeRenderCache,
-) {
-    let n = scratch.dense.len();
-    let hw = (base_width * 0.5).max(0.22);
-    if n == 1 {
-        emit_single_disc(
-            scratch.dense[0].pos(),
-            hw,
-            hw,
-            0.0,
-            1.0,
-            0.0,
-            tessellation_scale,
-            false,
-            out,
-        );
-        out.has_variable_width = false;
-        return;
-    }
-
-    compute_arc_and_tangents_into(&scratch.dense, &mut scratch.arc, &mut scratch.tangents);
-
-    scratch.half_widths.clear();
-    scratch.left_off.clear();
-    scratch.right_off.clear();
-    scratch.left_aa_dir.clear();
-    scratch.right_aa_dir.clear();
-    scratch.alphas.clear();
-    scratch.world_feathers.clear();
-    scratch.half_widths.resize(n, hw);
-    scratch.left_off.reserve(n);
-    scratch.right_off.reserve(n);
-    scratch.left_aa_dir.reserve(n);
-    scratch.right_aa_dir.reserve(n);
-    scratch.alphas.resize(n, 1.0);
-    scratch.world_feathers.resize(n, 0.0);
-
-    for i in 0..n {
-        let normal = perp(scratch.tangents[i]);
-        let miter = compute_clamped_miter(&scratch.dense, i, normal);
-        let off = normal * (hw * miter);
-        scratch.left_off.push(off);
-        scratch.right_off.push(-off);
-        scratch.left_aa_dir.push(normal);
-        scratch.right_aa_dir.push(-normal);
-    }
-
-    clamp_swallowtails(&scratch.dense, &mut scratch.left_off, &scratch.half_widths);
-    clamp_swallowtails(&scratch.dense, &mut scratch.right_off, &scratch.half_widths);
-
-    let (_, max_hw) = emit_feathered_ribbon(
-        &scratch.dense,
-        &scratch.left_off,
-        &scratch.right_off,
-        &scratch.left_aa_dir,
-        &scratch.right_aa_dir,
-        &scratch.half_widths,
-        &scratch.half_widths,
-        &scratch.alphas,
-        &scratch.world_feathers,
-        RibbonEmitConfig {
-            round_caps: true,
-            round_joins: true,
-            tessellation_scale,
-            build_outline: false, // WirePen always exports uniform SVG stroke path
-            emit_start_cap: true,
-            emit_end_cap: true,
-            initial_prev_station: None,
-        },
-        &mut scratch.left_outline,
-        &mut scratch.right_outline,
-        out,
-    );
-    out.max_half_width = max_hw;
-    out.bounds = compute_mesh_bounds(&out.vertices);
-    out.has_variable_width = false;
-}
-
 /// Append a ribbon chunk in-place onto `out` (used by `ActiveStrokeMeshBuilder` for O(1) live drawing).
 #[allow(clippy::too_many_arguments)]
 fn append_ribbon_segment_inplace(
-    tool: ToolKind,
+    cfg: &BrushConfig,
     spine_slice: &[StrokePoint],
     prev_ctx: Option<StrokePoint>,
     next_ctx: Option<StrokePoint>,
-    base_width: f32,
-    base_opacity: f32,
-    mapping: &PressureMapping,
-    params: &BrushParams,
     tessellation_scale: f32,
     initial_prev_station: Option<u32>,
+    seed_pressure: Option<f32>,
+    arc_offset: f32,
+    grain_carry: f32,
+    grain_idx: u64,
+    grain_dabs: usize,
     emit_start_cap: bool,
     emit_end_cap: bool,
     scratch: &mut BrushScratchBuffers,
     out: &mut StrokeRenderCache,
 ) -> RibbonSeamResult {
     let vert_start = out.vertices.len();
-    let safe_w = if base_width.is_finite() {
-        base_width.clamp(0.5, 200.0)
-    } else {
-        2.0
-    };
-    let safe_op = if base_opacity.is_finite() {
-        base_opacity.clamp(0.01, 1.0)
-    } else {
-        1.0
-    };
 
     scratch.clean.clear();
     scratch.clean.reserve(spine_slice.len());
@@ -2454,21 +3002,35 @@ fn append_ribbon_segment_inplace(
     if scratch.clean.len() < 2 {
         return RibbonSeamResult {
             last_station: initial_prev_station,
-            max_hw: safe_w * 0.5,
+            last_pressure: seed_pressure,
+            end_arc_len: arc_offset,
+            end_grain_carry: grain_carry,
+            end_grain_idx: grain_idx,
+            end_grain_dabs: grain_dabs,
+            end_airbrush_carry: 0.0,
+            end_airbrush_stamp_idx: 0,
+            end_airbrush_stamps: 0,
+            max_hw: cfg.base_width * 0.5,
             bounds: None,
             has_var_width: false,
         };
     }
 
-    if tool != ToolKind::WirePen {
-        smooth_pressure_channel(&mut scratch.clean, mapping.pressure_smoothing, false);
-    }
+    let last_pressure = if cfg.model != BrushModel::WirePen {
+        smooth_pressure_channel_causal_seeded(
+            &mut scratch.clean,
+            cfg.mapping.pressure_smoothing,
+            seed_pressure,
+        )
+    } else {
+        None
+    };
 
     resample_dense_spine_slice_into(
         &scratch.clean,
         prev_ctx,
         next_ctx,
-        safe_w,
+        cfg.base_width,
         tessellation_scale,
         &mut scratch.dense,
     );
@@ -2477,151 +3039,53 @@ fn append_ribbon_segment_inplace(
     if n < 2 {
         return RibbonSeamResult {
             last_station: initial_prev_station,
-            max_hw: safe_w * 0.5,
+            last_pressure,
+            end_arc_len: arc_offset,
+            end_grain_carry: grain_carry,
+            end_grain_idx: grain_idx,
+            end_grain_dabs: grain_dabs,
+            end_airbrush_carry: 0.0,
+            end_airbrush_stamp_idx: 0,
+            end_airbrush_stamps: 0,
+            max_hw: cfg.base_width * 0.5,
             bounds: None,
             has_var_width: false,
         };
     }
 
-    compute_arc_and_tangents_into(&scratch.dense, &mut scratch.arc, &mut scratch.tangents);
+    compute_arc_and_tangents_with_ctx_into(
+        &scratch.dense,
+        prev_ctx.map(|p| p.pos()),
+        next_ctx.map(|p| p.pos()),
+        &mut scratch.arc,
+        &mut scratch.tangents,
+    );
+    let end_arc_len = arc_offset + *scratch.arc.last().unwrap_or(&0.0);
 
-    scratch.half_widths.clear();
-    scratch.left_off.clear();
-    scratch.right_off.clear();
-    scratch.left_aa_dir.clear();
-    scratch.right_aa_dir.clear();
-    scratch.alphas.clear();
-    scratch.world_feathers.clear();
-    scratch.half_widths.reserve(n);
-    scratch.left_off.reserve(n);
-    scratch.right_off.reserve(n);
-    scratch.left_aa_dir.reserve(n);
-    scratch.right_aa_dir.reserve(n);
-    scratch.alphas.reserve(n);
-    scratch.world_feathers.resize(n, 0.0);
+    let has_center = interpret_ribbon_stations_into(
+        cfg,
+        arc_offset,
+        None,
+        emit_start_cap,
+        emit_end_cap,
+        scratch,
+    );
 
-    let (round_caps, round_joins) = match tool {
-        ToolKind::Pen | ToolKind::WirePen => (true, true),
-        ToolKind::FountainPen | ToolKind::Marker => (false, false),
-        _ => (true, true),
+    let (l_hw, r_hw): (&[f32], &[f32]) = if cfg.model == BrushModel::Pencil {
+        clamp_swallowtails(&scratch.dense, &mut scratch.left_off, &scratch.left_hw);
+        clamp_swallowtails(&scratch.dense, &mut scratch.right_off, &scratch.right_hw);
+        (&scratch.left_hw, &scratch.right_hw)
+    } else {
+        clamp_swallowtails(&scratch.dense, &mut scratch.left_off, &scratch.half_widths);
+        clamp_swallowtails(&scratch.dense, &mut scratch.right_off, &scratch.half_widths);
+        (&scratch.half_widths, &scratch.half_widths)
     };
-
-    match tool {
-        ToolKind::WirePen => {
-            let hw = (safe_w * 0.5).max(0.22);
-            for i in 0..n {
-                let normal = perp(scratch.tangents[i]);
-                let miter = compute_clamped_miter(&scratch.dense, i, normal);
-                let off = normal * (hw * miter);
-                scratch.half_widths.push(hw);
-                scratch.left_off.push(off);
-                scratch.right_off.push(-off);
-                scratch.left_aa_dir.push(normal);
-                scratch.right_aa_dir.push(-normal);
-                scratch.alphas.push(1.0);
-            }
-        }
-        ToolKind::FountainPen => {
-            let base_nib_rad = params.nib_angle_deg.to_radians();
-            let thin_ratio = (1.0 - params.nib_flatness.clamp(0.15, 0.92)).clamp(0.10, 0.85);
-            let nib_vec = Vec2::new(base_nib_rad.cos(), base_nib_rad.sin());
-            for i in 0..n {
-                let mut nib_rad = base_nib_rad;
-                if scratch.dense[i].has_tilt {
-                    let (t_mag, t_az) =
-                        tilt_magnitude_and_angle(scratch.dense[i].tilt_x, scratch.dense[i].tilt_y);
-                    if t_mag > 0.12 {
-                        let diff = wrap_angle_pi(t_az - nib_rad);
-                        nib_rad += diff * (t_mag * 0.35);
-                    }
-                }
-                let stroke_ang = scratch.tangents[i].y.atan2(scratch.tangents[i].x);
-                let delta = stroke_ang - nib_rad;
-                let s = delta.sin();
-                let c = delta.cos();
-                let dir_f = (s * s + (thin_ratio * c) * (thin_ratio * c)).sqrt();
-                let resp = evaluate_sample_response(&scratch.dense[i], safe_w, safe_op, mapping);
-                let hw = (resp.width * 0.5 * dir_f).max(0.22);
-                let normal = perp(scratch.tangents[i]);
-                let miter = compute_clamped_miter(&scratch.dense, i, normal).min(1.50);
-                let is_terminal = (emit_start_cap && i == 0) || (emit_end_cap && i == n - 1);
-                let off = if is_terminal {
-                    let signed_nib = if nib_vec.dot(normal) >= 0.0 {
-                        nib_vec
-                    } else {
-                        -nib_vec
-                    };
-                    (normal * 0.65 + signed_nib * 0.35).normalized() * (hw * 1.05)
-                } else {
-                    normal * (hw * miter)
-                };
-                scratch.half_widths.push(hw);
-                scratch.left_off.push(off);
-                scratch.right_off.push(-off);
-                scratch.left_aa_dir.push(normal);
-                scratch.right_aa_dir.push(-normal);
-                scratch
-                    .alphas
-                    .push((resp.opacity / safe_op.max(0.01)).clamp(0.05, 1.0));
-            }
-        }
-        ToolKind::Marker => {
-            let chisel_rad = params.chisel_angle_deg.to_radians();
-            let thin_ratio = 0.44_f32;
-            let chisel_vec = Vec2::new(chisel_rad.cos(), chisel_rad.sin());
-            for i in 0..n {
-                let resp = evaluate_sample_response(&scratch.dense[i], safe_w, safe_op, mapping);
-                let stroke_ang = scratch.tangents[i].y.atan2(scratch.tangents[i].x);
-                let delta = stroke_ang - chisel_rad;
-                let s = delta.sin();
-                let c = delta.cos();
-                let chisel_factor = (s * s + (thin_ratio * c) * (thin_ratio * c)).sqrt();
-                let hw = (resp.width * 0.5 * chisel_factor).max(0.6);
-                let normal = perp(scratch.tangents[i]);
-                let miter = compute_clamped_miter(&scratch.dense, i, normal).min(1.45);
-                let is_terminal = (emit_start_cap && i == 0) || (emit_end_cap && i == n - 1);
-                let off = if is_terminal {
-                    let signed_chisel = if chisel_vec.dot(normal) >= 0.0 {
-                        chisel_vec
-                    } else {
-                        -chisel_vec
-                    };
-                    (normal * 0.55 + signed_chisel * 0.45).normalized() * hw
-                } else {
-                    normal * (hw * miter)
-                };
-                scratch.half_widths.push(hw);
-                scratch.left_off.push(off);
-                scratch.right_off.push(-off);
-                scratch.left_aa_dir.push(normal);
-                scratch.right_aa_dir.push(-normal);
-                scratch
-                    .alphas
-                    .push((resp.opacity / safe_op.max(0.01)).clamp(0.15, 1.0));
-            }
-        }
-        _ => {
-            // Pen
-            for i in 0..n {
-                let resp = evaluate_sample_response(&scratch.dense[i], safe_w, safe_op, mapping);
-                let hw = (resp.width * 0.5).max(0.22);
-                let normal = perp(scratch.tangents[i]);
-                let miter = compute_clamped_miter(&scratch.dense, i, normal);
-                let off = normal * (hw * miter);
-                scratch.half_widths.push(hw);
-                scratch.left_off.push(off);
-                scratch.right_off.push(-off);
-                scratch.left_aa_dir.push(normal);
-                scratch.right_aa_dir.push(-normal);
-                scratch
-                    .alphas
-                    .push((resp.opacity / safe_op.max(0.01)).clamp(0.05, 1.0));
-            }
-        }
-    }
-
-    clamp_swallowtails(&scratch.dense, &mut scratch.left_off, &scratch.half_widths);
-    clamp_swallowtails(&scratch.dense, &mut scratch.right_off, &scratch.half_widths);
+    let (round_caps, round_joins) = cfg.uses_round_caps_and_joins();
+    let center_opt = if has_center {
+        Some(scratch.center_alphas.as_slice())
+    } else {
+        None
+    };
 
     let (last_station, max_hw) = emit_feathered_ribbon(
         &scratch.dense,
@@ -2629,9 +3093,10 @@ fn append_ribbon_segment_inplace(
         &scratch.right_off,
         &scratch.left_aa_dir,
         &scratch.right_aa_dir,
-        &scratch.half_widths,
-        &scratch.half_widths,
+        l_hw,
+        r_hw,
         &scratch.alphas,
+        center_opt,
         &scratch.world_feathers,
         RibbonEmitConfig {
             round_caps,
@@ -2647,13 +3112,148 @@ fn append_ribbon_segment_inplace(
         out,
     );
 
+    let (end_grain_carry, end_grain_idx, end_grain_dabs) = if cfg.model == BrushModel::Pencil {
+        emit_pencil_grain_dabs_inplace(
+            cfg,
+            &scratch.dense,
+            &scratch.tangents,
+            &scratch.half_widths,
+            &scratch.alphas,
+            grain_carry,
+            grain_idx,
+            grain_dabs,
+            None,
+            out,
+        )
+    } else {
+        (grain_carry, grain_idx, grain_dabs)
+    };
+
     let bounds = compute_mesh_bounds(&out.vertices[vert_start..]);
-    let has_var_width = tool != ToolKind::WirePen && profile_varies(&scratch.half_widths);
+    let has_var_width = cfg.model != BrushModel::WirePen && profile_varies(&scratch.half_widths);
     RibbonSeamResult {
         last_station,
+        last_pressure,
+        end_arc_len,
+        end_grain_carry,
+        end_grain_idx,
+        end_grain_dabs,
+        end_airbrush_carry: 0.0,
+        end_airbrush_stamp_idx: 0,
+        end_airbrush_stamps: 0,
         max_hw,
         bounds,
         has_var_width,
+    }
+}
+
+/// Append an Airbrush spray chunk in-place onto `out` (O(1) incremental live Airbrush drawing!).
+#[allow(clippy::too_many_arguments)]
+fn append_airbrush_segment_inplace(
+    cfg: &BrushConfig,
+    spine_slice: &[StrokePoint],
+    prev_ctx: Option<StrokePoint>,
+    next_ctx: Option<StrokePoint>,
+    tessellation_scale: f32,
+    seed_pressure: Option<f32>,
+    arc_offset: f32,
+    airbrush_carry: f32,
+    airbrush_stamp_idx: u64,
+    airbrush_stamps: usize,
+    emit_initial_stamp: bool,
+    scratch: &mut BrushScratchBuffers,
+    out: &mut StrokeRenderCache,
+) -> RibbonSeamResult {
+    let vert_start = out.vertices.len();
+
+    scratch.clean.clear();
+    scratch.clean.reserve(spine_slice.len());
+    for &p in spine_slice {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            continue;
+        }
+        let mut pt = p;
+        pt.sanitize_in_place();
+        if let Some(last) = scratch.clean.last_mut() {
+            let dx = pt.x - last.x;
+            let dy = pt.y - last.y;
+            if dx * dx + dy * dy < 1e-6 {
+                if pt.pressure > last.pressure {
+                    last.pressure = pt.pressure;
+                }
+                last.timestamp_ms = last.timestamp_ms.max(pt.timestamp_ms);
+                continue;
+            }
+        }
+        scratch.clean.push(pt);
+    }
+
+    if scratch.clean.len() < 2 {
+        return RibbonSeamResult {
+            last_station: None,
+            last_pressure: seed_pressure,
+            end_arc_len: arc_offset,
+            end_grain_carry: 0.0,
+            end_grain_idx: 0,
+            end_grain_dabs: 0,
+            end_airbrush_carry: airbrush_carry,
+            end_airbrush_stamp_idx: airbrush_stamp_idx,
+            end_airbrush_stamps: airbrush_stamps,
+            max_hw: cfg.base_width * 0.6,
+            bounds: None,
+            has_var_width: false,
+        };
+    }
+
+    let last_pressure = smooth_pressure_channel_causal_seeded(
+        &mut scratch.clean,
+        cfg.mapping.pressure_smoothing,
+        seed_pressure,
+    );
+
+    resample_dense_spine_slice_into(
+        &scratch.clean,
+        prev_ctx,
+        next_ctx,
+        cfg.base_width,
+        tessellation_scale,
+        &mut scratch.dense,
+    );
+
+    let mut chunk_len = 0.0_f32;
+    for w in scratch.dense.windows(2) {
+        chunk_len += w[0].pos().distance(w[1].pos());
+    }
+    let end_arc_len = arc_offset + chunk_len;
+
+    let dense = std::mem::take(&mut scratch.dense);
+    let (end_carry, end_idx, end_stamps, max_r) = emit_airbrush_stamps_into(
+        cfg,
+        &dense,
+        airbrush_carry,
+        airbrush_stamp_idx,
+        airbrush_stamps,
+        emit_initial_stamp,
+        0.0,
+        scratch,
+        out,
+    );
+    scratch.dense = dense;
+
+    let bounds = compute_mesh_bounds(&out.vertices[vert_start..]);
+    RibbonSeamResult {
+        last_station: None,
+        last_pressure,
+        end_arc_len,
+        end_grain_carry: 0.0,
+        end_grain_idx: 0,
+        end_grain_dabs: 0,
+        end_airbrush_carry: end_carry,
+        end_airbrush_stamp_idx: end_idx,
+        end_airbrush_stamps: end_stamps,
+        max_hw: max_r,
+        bounds,
+        has_var_width: false,
     }
 }
 
@@ -3073,11 +3673,11 @@ mod tests {
             3,
             &mut cache,
         );
-        // 21 vertices per stamp * MAX_AIRBRUSH_STAMPS (420) = 8820 vertices max
         assert!(
-            cache.vertices.len() <= MAX_AIRBRUSH_STAMPS * 21,
-            "airbrush exceeded vertex budget: {}",
-            cache.vertices.len()
+            cache.vertices.len() <= MAX_AIRBRUSH_STAMPS * AIRBRUSH_VERTS_PER_STAMP,
+            "airbrush exceeded vertex budget: {} > {}",
+            cache.vertices.len(),
+            MAX_AIRBRUSH_STAMPS * AIRBRUSH_VERTS_PER_STAMP
         );
         assert!(!cache.vertices.is_empty());
     }
@@ -3600,5 +4200,668 @@ mod tests {
         );
         assert!(vis_count > 50 && vis_count < 300);
         assert!(!batched.indices.is_empty());
+    }
+
+    #[test]
+    fn active_mesh_builder_handles_all_brushes_sharp_seams_loops_and_midstroke_zoom() {
+        use crate::geometry::{refresh_stroke_cache, ActiveStrokeGeometry};
+
+        // Construct a stroke containing loops, pressure ramps, AND sharp 90° corners near
+        // 16-station boundaries to stress seam freezing, causal pressure seeding, and joins.
+        let mut pts = Vec::new();
+        for i in 0..96u32 {
+            let t = i as f32 / 95.0;
+            let (x, y) = if i < 32 {
+                (i as f32 * 6.0, (i as f32 * 0.45).sin() * 14.0)
+            } else if i == 32 {
+                (32.0 * 6.0, 0.0)
+            } else if i < 64 {
+                // Sharp 90-degree vertical turn right around index 32
+                (32.0 * 6.0, (i - 32) as f32 * 6.0)
+            } else {
+                // Tight cursive loop
+                let a = (i - 64) as f32 / 31.0 * TAU * 1.5;
+                (32.0 * 6.0 + 18.0 * a.cos(), 32.0 * 6.0 + 18.0 * a.sin())
+            };
+            let p = (0.15 + 0.80 * (t * PI * 2.0).sin().abs()).clamp(0.05, 1.0);
+            pts.push(StrokePoint::from_hardware(
+                x,
+                y,
+                p,
+                Some(-18.0 + 36.0 * t),
+                Some(12.0),
+                i * 8,
+            ));
+        }
+
+        // Verify all 6 GPU-mesh brushes (including Pencil & Airbrush live-tail paths)
+        for tool in [
+            ToolKind::Pen,
+            ToolKind::FountainPen,
+            ToolKind::Marker,
+            ToolKind::WirePen,
+            ToolKind::Pencil,
+            ToolKind::Airbrush,
+        ] {
+            let mut live = Stroke {
+                id: 900 + tool as u64,
+                tool,
+                color: [30, 34, 42, 255],
+                width: 7.0,
+                opacity: 0.9,
+                smoothing: 0.22,
+                stabilization: 0.10,
+                pressure_mapping: PressureMapping::for_tool(tool),
+                brush_params: BrushParams::for_tool(tool),
+                input_provenance: PressureProvenance::Hardware,
+                points: Vec::new(),
+                smoothed: Vec::new(),
+                render_cache: StrokeRenderCache::default(),
+            };
+            let mut geom = ActiveStrokeGeometry::default();
+            let mut builder = ActiveStrokeMeshBuilder::default();
+
+            for (idx, &pt) in pts.iter().enumerate() {
+                live.points.push(pt);
+                geom.push_sample(
+                    &live.points,
+                    live.stabilization,
+                    live.smoothing,
+                    &mut live.smoothed,
+                );
+                // Switch zoom tier mid-stroke at sample 55 to test LOD invalidation
+                let zoom = if idx < 55 { 1.0 } else { 3.0 };
+                builder.update_active_stroke(&mut live, geom.committed_prefix_len(), zoom);
+                assert!(live.render_cache.valid);
+                assert_eq!(
+                    live.render_cache.tessellation_scale,
+                    tessellation_tier_for_zoom(zoom)
+                );
+                for v in &live.render_cache.vertices {
+                    assert!(v.pos[0].is_finite() && v.pos[1].is_finite() && v.alpha.is_finite());
+                }
+                for &vi in &live.render_cache.indices {
+                    assert!((vi as usize) < live.render_cache.vertices.len());
+                }
+            }
+
+            // Raw samples must remain 100% immutable
+            assert_eq!(live.points, pts);
+
+            // Lift-off canonical build must match refresh_stroke_cache bit-for-bit at 1.0x
+            geom.finish(
+                &live.points,
+                live.stabilization,
+                live.smoothing,
+                &mut live.smoothed,
+            );
+            builder.finish_active_stroke(&mut live, 1.0);
+
+            let mut canonical = live.clone();
+            canonical.smoothed.clear();
+            canonical.render_cache.clear();
+            refresh_stroke_cache(&mut canonical);
+
+            assert_eq!(
+                live.render_cache.vertices, canonical.render_cache.vertices,
+                "lift-off vertices mismatch for {tool:?}"
+            );
+            assert_eq!(
+                live.render_cache.indices, canonical.render_cache.indices,
+                "lift-off indices mismatch for {tool:?}"
+            );
+            assert_eq!(
+                live.render_cache.outline, canonical.render_cache.outline,
+                "lift-off outline mismatch for {tool:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pencil_incremental_active_mesh_builder_uses_incremental_fast_path_and_matches_full() {
+        use crate::geometry::{refresh_stroke_cache, ActiveStrokeGeometry};
+
+        let mut pts = Vec::with_capacity(240);
+        for i in 0..240usize {
+            let t = i as f32;
+            pts.push(StrokePoint::from_hardware(
+                t * 3.5,
+                (t * 0.12).sin() * 20.0,
+                0.3 + 0.55 * (t * 0.05).sin().abs(),
+                Some(18.0),
+                Some(-10.0),
+                i as u32 * 4,
+            ));
+        }
+
+        let mut live = Stroke {
+            id: 777,
+            tool: ToolKind::Pencil,
+            color: [35, 38, 44, 255],
+            width: 3.6,
+            opacity: 0.9,
+            smoothing: 0.2,
+            stabilization: 0.12,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Pencil),
+            brush_params: BrushParams::for_tool(ToolKind::Pencil),
+            input_provenance: PressureProvenance::Hardware,
+            points: Vec::new(),
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        let mut geom = ActiveStrokeGeometry::default();
+        let mut builder = ActiveStrokeMeshBuilder::default();
+
+        for chunk in pts.chunks(4) {
+            live.points.extend_from_slice(chunk);
+            geom.push_sample(
+                &live.points,
+                live.stabilization,
+                live.smoothing,
+                &mut live.smoothed,
+            );
+            builder.update_active_stroke(&mut live, geom.committed_prefix_len(), 1.0);
+            assert!(live.render_cache.valid);
+            assert!(!live.render_cache.vertices.is_empty());
+            for &vi in &live.render_cache.indices {
+                assert!((vi as usize) < live.render_cache.vertices.len());
+            }
+        }
+        assert!(
+            builder.incremental_rebuilds > 30,
+            "Pencil must take the incremental fast path on long strokes, got {} incremental rebuilds",
+            builder.incremental_rebuilds
+        );
+
+        geom.finish(
+            &live.points,
+            live.stabilization,
+            live.smoothing,
+            &mut live.smoothed,
+        );
+        builder.finish_active_stroke(&mut live, 1.0);
+
+        let mut canonical = live.clone();
+        canonical.smoothed.clear();
+        canonical.render_cache.clear();
+        refresh_stroke_cache(&mut canonical);
+        assert_eq!(live.render_cache.vertices, canonical.render_cache.vertices);
+        assert_eq!(live.render_cache.indices, canonical.render_cache.indices);
+        assert_eq!(live.render_cache.outline, canonical.render_cache.outline);
+    }
+
+    #[test]
+    fn all_six_brushes_comprehensive_stress_matrix() {
+        let all_brushes = [
+            ToolKind::Pen,
+            ToolKind::FountainPen,
+            ToolKind::Pencil,
+            ToolKind::Marker,
+            ToolKind::Airbrush,
+            ToolKind::WirePen,
+        ];
+
+        // 1) Slow dense stroke
+        let slow_dense: Vec<StrokePoint> = (0..160)
+            .map(|i| {
+                let t = i as f32 / 159.0;
+                StrokePoint::from_hardware(
+                    i as f32 * 1.5,
+                    (t * TAU).sin() * 14.0,
+                    0.2 + 0.7 * (t * PI).sin(),
+                    Some(15.0),
+                    Some(-8.0),
+                    i as u32 * 16,
+                )
+            })
+            .collect();
+        // 2) Fast sparse stroke
+        let fast_sparse: Vec<StrokePoint> = (0..6)
+            .map(|i| {
+                StrokePoint::from_hardware(
+                    i as f32 * 60.0,
+                    if i % 2 == 0 { 0.0 } else { 22.0 },
+                    0.35 + 0.55 * (i as f32 / 5.0),
+                    None,
+                    None,
+                    i as u32 * 4,
+                )
+            })
+            .collect();
+        // 3) Sharp turns & hairpin cusps
+        let sharp_turns = vec![
+            StrokePoint::from_hardware(0.0, 0.0, 0.6, None, None, 0),
+            StrokePoint::from_hardware(50.0, 0.0, 0.85, None, None, 80),
+            StrokePoint::from_hardware(50.0, 50.0, 0.5, None, None, 160),
+            StrokePoint::from_hardware(5.0, 12.0, 0.9, None, None, 240),
+            StrokePoint::from_hardware(90.0, 14.0, 0.4, None, None, 320),
+        ];
+        // 4) Tight cursive loops
+        let loops: Vec<StrokePoint> = (0..96)
+            .map(|i| {
+                let t = i as f32 / 95.0;
+                let a = t * 2.0 * TAU;
+                StrokePoint::from_hardware(
+                    t * 160.0 + a.cos() * 18.0,
+                    a.sin() * 24.0,
+                    0.15 + 0.82 * (a * 0.5).sin().abs(),
+                    Some(25.0),
+                    Some(10.0),
+                    i as u32 * 8,
+                )
+            })
+            .collect();
+        // 5) Strong pressure variation
+        let pressure_var: Vec<StrokePoint> = (0..48)
+            .map(|i| {
+                let t = i as f32 / 47.0;
+                let p = 0.05 + 0.95 * (t * 3.0 * PI).sin().abs();
+                StrokePoint::from_hardware(i as f32 * 5.0, 0.0, p, None, None, i as u32 * 8)
+            })
+            .collect();
+        // 6) Short single-point tap
+        let short_tap = vec![StrokePoint::from_hardware(
+            24.0,
+            -18.0,
+            0.72,
+            Some(20.0),
+            Some(5.0),
+            0,
+        )];
+        // 7) Long continuous stroke
+        let long_stroke: Vec<StrokePoint> = (0..500)
+            .map(|i| {
+                let t = i as f32;
+                StrokePoint::from_hardware(
+                    t * 2.8,
+                    (t * 0.08).sin() * 26.0,
+                    0.25 + 0.65 * (t * 0.04).cos().abs(),
+                    Some(30.0 * (t * 0.02).sin()),
+                    Some(12.0),
+                    i as u32 * 4,
+                )
+            })
+            .collect();
+
+        let workloads: &[(&str, &[StrokePoint])] = &[
+            ("slow_dense", &slow_dense),
+            ("fast_sparse", &fast_sparse),
+            ("sharp_turns", &sharp_turns),
+            ("loops", &loops),
+            ("pressure_var", &pressure_var),
+            ("short_tap", &short_tap),
+            ("long_stroke", &long_stroke),
+        ];
+
+        let mut c1 = StrokeRenderCache::default();
+        let mut c2 = StrokeRenderCache::default();
+        let mut scratch = BrushScratchBuffers::default();
+
+        for tool in all_brushes {
+            let slot = tool.default_slot();
+            for &(wname, pts) in workloads {
+                for &zoom in &[0.4_f32, 1.0, 3.2, 6.0] {
+                    let opts = StrokeBuildOptions {
+                        tessellation_scale: tessellation_tier_for_zoom(zoom),
+                        build_outline: true,
+                        bidirectional_pressure: true,
+                    };
+                    build_stroke_render_cache_ex(
+                        tool,
+                        pts,
+                        slot.width.max(2.0),
+                        slot.opacity,
+                        &slot.pressure_mapping,
+                        &slot.brush_params,
+                        99,
+                        opts,
+                        &mut scratch,
+                        &mut c1,
+                    );
+                    build_stroke_render_cache_ex(
+                        tool,
+                        pts,
+                        slot.width.max(2.0),
+                        slot.opacity,
+                        &slot.pressure_mapping,
+                        &slot.brush_params,
+                        99,
+                        opts,
+                        &mut scratch,
+                        &mut c2,
+                    );
+
+                    assert!(c1.valid, "{tool:?}/{wname}@{zoom} invalid");
+                    assert!(
+                        !c1.vertices.is_empty(),
+                        "{tool:?}/{wname}@{zoom} empty verts"
+                    );
+                    assert!(
+                        !c1.indices.is_empty(),
+                        "{tool:?}/{wname}@{zoom} empty indices"
+                    );
+                    assert!(
+                        c1.bounds.is_some(),
+                        "{tool:?}/{wname}@{zoom} missing bounds"
+                    );
+                    // Strict determinism check for identical input samples
+                    assert_eq!(
+                        c1.vertices, c2.vertices,
+                        "non-deterministic verts {tool:?}/{wname}"
+                    );
+                    assert_eq!(
+                        c1.indices, c2.indices,
+                        "non-deterministic indices {tool:?}/{wname}"
+                    );
+                    assert_eq!(
+                        c1.outline, c2.outline,
+                        "non-deterministic outline {tool:?}/{wname}"
+                    );
+                    for v in &c1.vertices {
+                        assert!(
+                            v.pos[0].is_finite()
+                                && v.pos[1].is_finite()
+                                && v.aa_dir[0].is_finite()
+                                && v.aa_dir[1].is_finite()
+                                && v.alpha.is_finite()
+                                && v.alpha >= 0.0
+                                && v.alpha <= 1.001,
+                            "invalid vertex in {tool:?}/{wname}@{zoom}: {v:?}"
+                        );
+                    }
+                    for &idx in &c1.indices {
+                        assert!(
+                            (idx as usize) < c1.vertices.len(),
+                            "OOB index in {tool:?}/{wname}@{zoom}"
+                        );
+                    }
+                }
+            }
+
+            // 8) Dense overlapping strokes stay bounded & valid
+            for k in 0..20usize {
+                let offset_y = (k as f32 - 10.0) * 1.2;
+                let pts: Vec<StrokePoint> = (0..18)
+                    .map(|i| {
+                        StrokePoint::from_hardware(
+                            i as f32 * 8.0,
+                            offset_y + (i as f32 * 0.4).sin() * 4.0,
+                            0.65,
+                            None,
+                            None,
+                            i as u32 * 8,
+                        )
+                    })
+                    .collect();
+                build_stroke_render_cache(
+                    tool,
+                    &pts,
+                    slot.width.max(2.0),
+                    slot.opacity,
+                    &slot.pressure_mapping,
+                    &slot.brush_params,
+                    k as u64 + 1,
+                    &mut c1,
+                );
+                assert!(c1.valid && !c1.vertices.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn airbrush_is_independent_of_input_event_frequency_and_supports_incremental() {
+        use crate::geometry::{refresh_stroke_cache, ActiveStrokeGeometry};
+
+        let make_stream = |count: usize| -> Vec<StrokePoint> {
+            (0..count)
+                .map(|i| {
+                    let t = i as f32 / (count - 1) as f32;
+                    StrokePoint::from_hardware(
+                        t * 320.0,
+                        (t * PI).sin() * 24.0,
+                        0.72,
+                        None,
+                        None,
+                        (t * 400.0) as u32,
+                    )
+                })
+                .collect()
+        };
+
+        let coarse_12 = make_stream(12);
+        let dense_240 = make_stream(240);
+        let mapping = PressureMapping::for_tool(ToolKind::Airbrush);
+        let params = BrushParams::for_tool(ToolKind::Airbrush);
+        let mut c_coarse = StrokeRenderCache::default();
+        let mut c_dense = StrokeRenderCache::default();
+
+        build_stroke_render_cache(
+            ToolKind::Airbrush,
+            &coarse_12,
+            34.0,
+            0.32,
+            &mapping,
+            &params,
+            55,
+            &mut c_coarse,
+        );
+        build_stroke_render_cache(
+            ToolKind::Airbrush,
+            &dense_240,
+            34.0,
+            0.32,
+            &mapping,
+            &params,
+            55,
+            &mut c_dense,
+        );
+
+        let ratio = c_dense.vertices.len() as f32 / c_coarse.vertices.len().max(1) as f32;
+        assert!(
+            (0.90..=1.10).contains(&ratio),
+            "Airbrush stamp distribution must be independent of input frequency (12 vs 240 pts): coarse={} verts, dense={} verts (ratio={ratio:.3})",
+            c_coarse.vertices.len(),
+            c_dense.vertices.len()
+        );
+        let mean_a = |c: &StrokeRenderCache| -> f32 {
+            c.vertices.iter().map(|v| v.alpha).sum::<f32>() / c.vertices.len().max(1) as f32
+        };
+        let a_coarse = mean_a(&c_coarse);
+        let a_dense = mean_a(&c_dense);
+        assert!(
+            (a_coarse - a_dense).abs() < 0.02,
+            "Airbrush mean optical density drifted with input rate: coarse={a_coarse:.4}, dense={a_dense:.4}"
+        );
+
+        // Verify incremental live Airbrush updates in ActiveStrokeMeshBuilder
+        let mut live = Stroke {
+            id: 888,
+            tool: ToolKind::Airbrush,
+            color: [40, 110, 155, 255],
+            width: 34.0,
+            opacity: 0.32,
+            smoothing: 0.2,
+            stabilization: 0.1,
+            pressure_mapping: mapping,
+            brush_params: params,
+            input_provenance: PressureProvenance::Hardware,
+            points: Vec::new(),
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        let mut geom = ActiveStrokeGeometry::default();
+        let mut builder = ActiveStrokeMeshBuilder::default();
+        for chunk in dense_240.chunks(4) {
+            live.points.extend_from_slice(chunk);
+            geom.push_sample(
+                &live.points,
+                live.stabilization,
+                live.smoothing,
+                &mut live.smoothed,
+            );
+            builder.update_active_stroke(&mut live, geom.committed_prefix_len(), 1.0);
+            assert!(live.render_cache.valid && !live.render_cache.vertices.is_empty());
+        }
+        assert!(
+            builder.incremental_rebuilds > 30,
+            "Airbrush must use O(1) incremental live updates, got {}",
+            builder.incremental_rebuilds
+        );
+
+        geom.finish(
+            &live.points,
+            live.stabilization,
+            live.smoothing,
+            &mut live.smoothed,
+        );
+        builder.finish_active_stroke(&mut live, 1.0);
+        let mut canonical = live.clone();
+        canonical.smoothed.clear();
+        canonical.render_cache.clear();
+        refresh_stroke_cache(&mut canonical);
+        assert_eq!(live.render_cache.vertices, canonical.render_cache.vertices);
+        assert_eq!(live.render_cache.indices, canonical.render_cache.indices);
+    }
+
+    #[test]
+    fn pencil_paper_tooth_is_continuous_and_world_anchored() {
+        // World-space paper tooth is strictly continuous (no abrupt bucket jumps)
+        let mut max_step_jump = 0.0_f32;
+        let mut prev = paper_tooth_2d(0.0, 3.2);
+        for i in 1..200 {
+            let cur = paper_tooth_2d(i as f32 * 0.15, 3.2);
+            max_step_jump = max_step_jump.max((cur - prev).abs());
+            prev = cur;
+        }
+        assert!(
+            max_step_jump < 0.15,
+            "paper_tooth_2d must be smoothly continuous, max jump={max_step_jump:.3}"
+        );
+        // Same world coordinate always yields identical paper tooth across overlapping strokes
+        assert_eq!(paper_tooth_2d(-42.5, 19.25), paper_tooth_2d(-42.5, 19.25));
+    }
+
+    #[test]
+    fn marker_has_capillary_wet_edge_and_controlled_pressure_response() {
+        let pts = make_pressure_ramp_points(24, 10.0);
+        let mapping = PressureMapping::for_tool(ToolKind::Marker);
+        let params = BrushParams::for_tool(ToolKind::Marker);
+        let mut cache = StrokeRenderCache::default();
+        build_stroke_render_cache(
+            ToolKind::Marker,
+            &pts,
+            20.0,
+            0.40,
+            &mapping,
+            &params,
+            11,
+            &mut cache,
+        );
+        assert!(cache.valid && !cache.vertices.is_empty());
+        // Station 5 in a 5-vertex cross-section: (ol=0, il=1, center=2, ir=3, or=4)
+        let base = 5 * 5;
+        let il_alpha = cache.vertices[base + 1].alpha;
+        let center_alpha = cache.vertices[base + 2].alpha;
+        let ir_alpha = cache.vertices[base + 3].alpha;
+        assert!(
+            il_alpha > center_alpha && ir_alpha > center_alpha,
+            "Marker should exhibit subtle capillary wet-edge density: il={il_alpha:.3}, center={center_alpha:.3}, ir={ir_alpha:.3}"
+        );
+    }
+
+    #[test]
+    fn benchmark_all_six_brushes_canonical_vs_live_incremental() {
+        use crate::geometry::ActiveStrokeGeometry;
+        use std::time::Instant;
+
+        let raw: Vec<StrokePoint> = (0..400usize)
+            .map(|i| {
+                let t = i as f32;
+                StrokePoint::from_hardware(
+                    t * 3.0,
+                    (t * 0.11).sin() * 26.0,
+                    0.20 + 0.75 * (t * 0.045).sin().abs(),
+                    Some(20.0 * (t * 0.03).cos()),
+                    Some(-10.0),
+                    i as u32 * 4,
+                )
+            })
+            .collect();
+
+        eprintln!("=== BRUSH ENGINE BENCHMARK (400-pt 250Hz stroke, 100 live frames x 4 pkts) ===");
+        for tool in [
+            ToolKind::Pen,
+            ToolKind::FountainPen,
+            ToolKind::Pencil,
+            ToolKind::Marker,
+            ToolKind::Airbrush,
+            ToolKind::WirePen,
+        ] {
+            let slot = tool.default_slot();
+            // 1) Canonical full build (average of 5 runs)
+            let mut full_cache = StrokeRenderCache::default();
+            let mut scratch = BrushScratchBuffers::default();
+            let t_full = Instant::now();
+            for _ in 0..5 {
+                build_stroke_render_cache_ex(
+                    tool,
+                    &raw,
+                    slot.width,
+                    slot.opacity,
+                    &slot.pressure_mapping,
+                    &slot.brush_params,
+                    42,
+                    StrokeBuildOptions::default(),
+                    &mut scratch,
+                    &mut full_cache,
+                );
+            }
+            let full_ms = t_full.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+            // 2) Live incremental updates (100 display frames x 4 packets/frame)
+            let mut live = Stroke {
+                id: 42,
+                tool,
+                color: slot.color,
+                width: slot.width,
+                opacity: slot.opacity,
+                smoothing: slot.smoothing,
+                stabilization: slot.stabilization,
+                pressure_mapping: slot.pressure_mapping,
+                brush_params: slot.brush_params,
+                input_provenance: PressureProvenance::Hardware,
+                points: Vec::with_capacity(400),
+                smoothed: Vec::with_capacity(800),
+                render_cache: StrokeRenderCache::default(),
+            };
+            let mut geom = ActiveStrokeGeometry::default();
+            let mut builder = ActiveStrokeMeshBuilder::default();
+            let mut frame_ms = Vec::with_capacity(100);
+
+            for chunk in raw.chunks(4) {
+                live.points.extend_from_slice(chunk);
+                geom.push_sample(
+                    &live.points,
+                    live.stabilization,
+                    live.smoothing,
+                    &mut live.smoothed,
+                );
+                let tf = Instant::now();
+                builder.update_active_stroke(&mut live, geom.committed_prefix_len(), 1.0);
+                frame_ms.push(tf.elapsed().as_secs_f64() * 1000.0);
+            }
+            let avg_live = frame_ms.iter().sum::<f64>() / frame_ms.len() as f64;
+            frame_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let p95_live = frame_ms[((frame_ms.len() - 1) as f64 * 0.95).round() as usize];
+            let max_live = *frame_ms.last().unwrap_or(&0.0);
+            let inc_count = builder.incremental_rebuild_count();
+
+            eprintln!(
+                "[bench-brush] {tool:<12?} | full={full_ms:.3}ms ({:>5} verts, {:>5} tris) | live_update(avg={avg_live:.3} p95={p95_live:.3} max={max_live:.3}ms, inc={inc_count}/100)",
+                full_cache.vertices.len(),
+                full_cache.indices.len() / 3
+            );
+            assert!(inc_count > 50, "{tool:?} should take incremental path");
+        }
     }
 }

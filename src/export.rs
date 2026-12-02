@@ -1,5 +1,5 @@
 use crate::brush::{build_stroke_render_cache, resample_dense_spine};
-use crate::geometry::{refresh_stroke_cache, stroke_bounds};
+use crate::geometry::refresh_stroke_cache;
 use crate::model::{Document, StrokeRenderCache, ToolKind, ToolSlot};
 use crate::shapes::{
     arrow_head_segments, regular_polygon_vertices, ShapeGeometry, Transform, VectorShape,
@@ -400,6 +400,36 @@ fn write_svg_shape(svg: &mut String, shape: &VectorShape) {
     }
 }
 
+/// Deterministic world bounds for SVG `viewBox` derived strictly from stroke spine points
+/// and nominal width so export never depends on rendering-only `render_cache` state.
+fn svg_stroke_bounds(stroke: &crate::model::Stroke) -> Option<Rect> {
+    let pts = stroke.render_points();
+    if pts.is_empty() {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in pts {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            continue;
+        }
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    if !min_x.is_finite() {
+        return None;
+    }
+    let pad = (stroke.width * 0.75).max(2.0);
+    Some(Rect::from_min_max(
+        Pos2::new(min_x - pad, min_y - pad),
+        Pos2::new(max_x + pad, max_y + pad),
+    ))
+}
+
 /// Render the active document to a standards-compliant SVG string (pure, testable, zero rasterization).
 pub fn render_svg_string(doc: &Document) -> String {
     // Compute world bounding box across all visible strokes and vector shapes
@@ -409,7 +439,7 @@ pub fn render_svg_string(doc: &Document) -> String {
             continue;
         }
         for stroke in &layer.strokes {
-            if let Some(sb) = stroke_bounds(stroke) {
+            if let Some(sb) = svg_stroke_bounds(stroke) {
                 bounds = Some(match bounds {
                     Some(b) => b.union(sb),
                     None => sb,
@@ -516,9 +546,14 @@ pub fn render_svg_string(doc: &Document) -> String {
                 stroke.tool,
                 ToolKind::Pen | ToolKind::FountainPen | ToolKind::Pencil | ToolKind::Marker
             ) {
-                // Export true closed variable-width vector outline when width varies dynamically
+                // Export true closed variable-width vector outline when width varies dynamically.
+                // Only reuse cached outline at canonical 1.0x tessellation so SVG output never
+                // varies based on viewport zoom-LOD cache state.
                 let mut temp_cache = StrokeRenderCache::default();
-                let cache = if stroke.render_cache.valid && stroke.render_cache.outline_valid {
+                let cache = if stroke.render_cache.valid
+                    && stroke.render_cache.outline_valid
+                    && (stroke.render_cache.tessellation_scale - 1.0).abs() < 0.01
+                {
                     &stroke.render_cache
                 } else {
                     build_stroke_render_cache(
@@ -601,6 +636,14 @@ pub fn render_svg_string(doc: &Document) -> String {
                 svg.push_str(&format!(
                     "    <path d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-opacity=\"{:.3}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n",
                     d, col, stroke.opacity, stroke.width
+                ));
+            } else if pts.len() == 1
+                && matches!(stroke.tool, ToolKind::WirePen | ToolKind::Airbrush)
+            {
+                let r = (stroke.width * 0.5).max(0.5);
+                svg.push_str(&format!(
+                    "    <circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"{}\" fill-opacity=\"{:.3}\"/>\n",
+                    pts[0].x, pts[0].y, r, col, stroke.opacity
                 ));
             }
         }
@@ -1023,5 +1066,80 @@ mod tests {
             "expected smooth Catmull-Rom resampled SVG path for fast mouse stroke, got only {l_count} segments"
         );
         assert!(!svg.contains("NaN") && !svg.contains("inf"));
+    }
+
+    #[test]
+    fn svg_export_is_independent_of_zoom_lod_and_missing_caches_and_handles_single_dots() {
+        let mut doc = Document::new_blank("svg-lod-indep", "SVG Cache Independence");
+        doc.layers.clear();
+        let mut layer = Layer::new(1, "Strokes");
+
+        let pts: Vec<StrokePoint> = (0..18)
+            .map(|i| {
+                let t = i as f32 / 17.0;
+                StrokePoint::from_hardware(
+                    t * 140.0,
+                    (t * std::f32::consts::TAU).sin() * 26.0,
+                    0.2 + 0.75 * t,
+                    None,
+                    None,
+                    i * 8,
+                )
+            })
+            .collect();
+        let mut pen = Stroke {
+            id: 1,
+            tool: ToolKind::FountainPen,
+            color: [28, 34, 42, 255],
+            width: 5.0,
+            opacity: 1.0,
+            smoothing: 0.25,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::FountainPen),
+            brush_params: crate::model::BrushParams::for_tool(ToolKind::FountainPen),
+            input_provenance: PressureProvenance::Hardware,
+            points: pts,
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut pen);
+
+        let mut wire_dot = Stroke {
+            id: 2,
+            tool: ToolKind::WirePen,
+            color: [40, 110, 150, 255],
+            width: 2.0,
+            opacity: 0.95,
+            smoothing: 0.0,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::WirePen),
+            brush_params: crate::model::BrushParams::for_tool(ToolKind::WirePen),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: vec![StrokePoint::from_mouse(10.0, 10.0, 0)],
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut wire_dot);
+        layer.strokes.extend([pen, wire_dot]);
+        doc.layers.push(layer);
+
+        let svg_canonical = render_svg_string(&doc);
+        assert!(
+            svg_canonical.contains("<circle "),
+            "expected single-point WirePen tap to export as circle"
+        );
+
+        // Upgrade stroke render cache to 8.0x zoom LOD -> SVG export must stay bit-for-bit identical!
+        assert!(crate::brush::ensure_stroke_zoom_lod(
+            &mut doc.layers[0].strokes[0],
+            8.0
+        ));
+        let svg_after_lod = render_svg_string(&doc);
+        assert_eq!(svg_canonical, svg_after_lod);
+
+        // Clearing render_cache completely -> SVG export must STILL stay bit-for-bit identical!
+        doc.layers[0].strokes[0].render_cache.clear();
+        let svg_uncached = render_svg_string(&doc);
+        assert_eq!(svg_canonical, svg_uncached);
     }
 }

@@ -1,8 +1,12 @@
-use crate::brush::rebuild_stroke_render_cache;
+use crate::brush::{
+    build_stroke_render_cache_ex, rebuild_stroke_render_cache, BrushScratchBuffers,
+    StrokeBuildOptions,
+};
 use crate::model::{
-    Camera, GridType, GuideKind, PressureProvenance, ShapeGuide, Stroke, StrokePoint,
+    Camera, GridType, GuideKind, Layer, PressureProvenance, ShapeGuide, Stroke, StrokePoint,
 };
 use egui::{Pos2, Rect, Vec2};
+use std::collections::HashMap;
 
 pub fn world_to_screen(world: Pos2, camera: &Camera, viewport: Rect) -> Pos2 {
     let center = viewport.center();
@@ -58,12 +62,65 @@ pub fn interpolate_point(a: &StrokePoint, b: &StrokePoint, t: f32) -> StrokePoin
     }
 }
 
+/// Estimate local pointer speed (world units / second) at interior vertex `i` using real
+/// sample timestamps and arc spacing. Returns `None` when timestamps do not advance.
+#[inline]
+pub fn sample_velocity_at(pts: &[StrokePoint], i: usize) -> Option<f32> {
+    if i == 0 || i + 1 >= pts.len() {
+        return None;
+    }
+    let dt_ms = pts[i + 1]
+        .timestamp_ms
+        .saturating_sub(pts[i - 1].timestamp_ms);
+    if dt_ms == 0 {
+        return None;
+    }
+    let dist = pts[i - 1].pos().distance(pts[i].pos()) + pts[i].pos().distance(pts[i + 1].pos());
+    Some(dist * 1000.0 / (dt_ms as f32))
+}
+
+/// Velocity- and angle-aware sharp corner classifier.
+///
+/// - Acute/right bends (`dot < 0.15`, turn > ~81°, e.g., 90° architectural corners and `'v'`/`'w'` cusps)
+///   are preserved as crisp corners.
+/// - Moderate bends (`0.15 <= dot < 0.45`) with long straight arms (`> 22` world units) are only
+///   treated as deliberate corners when pointer speed is low/deliberate (`<= 1200` units/sec or no
+///   timestamps); sparse high-speed flick curves remain smooth Catmull-Rom curves.
+#[inline]
+pub fn is_intentional_sharp_corner_pts(
+    p0: &StrokePoint,
+    p1: &StrokePoint,
+    p2: &StrokePoint,
+) -> bool {
+    let v0 = p1.pos() - p0.pos();
+    let v1 = p2.pos() - p1.pos();
+    let l0 = v0.length();
+    let l1 = v1.length();
+    if l0 < 1e-4 || l1 < 1e-4 {
+        return false;
+    }
+    let dot = (v0 / l0).dot(v1 / l1).clamp(-1.0, 1.0);
+    if dot < 0.15 && l0.min(l1) > 3.0 {
+        return true;
+    }
+    if dot < 0.45 && l0 > 22.0 && l1 > 22.0 {
+        let dt_ms = p2.timestamp_ms.saturating_sub(p0.timestamp_ms);
+        if dt_ms == 0 {
+            return true;
+        }
+        let speed = (l0 + l1) * 1000.0 / (dt_ms as f32);
+        return speed <= 1200.0;
+    }
+    false
+}
+
 /// Pure, deterministic stroke stabilization pass (low-pass positional tremor filter).
 ///
 /// - Leaves `raw` strictly untouched.
 /// - Reuses `out`'s existing heap capacity.
-/// - Smooths `(x, y)` hand tremor proportionally to `stabilization` in `[0.0, 1.0]` while
-///   preserving raw pressure, tilt, timestamp, provenance, and exact start/end anchors.
+/// - Smooths `(x, y)` hand tremor proportionally to `stabilization` in `[0.0, 1.0]` using
+///   timestamp-normalized exponential decay (frame-rate independent across 60–266 Hz devices)
+///   while preserving raw pressure, tilt, timestamp, provenance, and exact start/end anchors.
 pub fn stabilize_points(raw: &[StrokePoint], stabilization: f32, out: &mut Vec<StrokePoint>) {
     out.clear();
     if raw.is_empty() {
@@ -75,15 +132,24 @@ pub fn stabilize_points(raw: &[StrokePoint], stabilization: f32, out: &mut Vec<S
         return;
     }
 
-    // Forward exponential moving average in (x, y); higher stabilization => lower alpha => stronger damping.
-    // alpha ranges from 0.92 (light stabilization) down to 0.16 (heavy studio stabilizer).
-    let alpha = 0.92 - st * 0.76;
+    // Forward exponential moving average in (x, y) normalized to an 8 ms reference period;
+    // higher stabilization => lower base_alpha => stronger tremor damping.
+    let base_alpha = 0.92 - st * 0.76;
     out.reserve(raw.len());
     out.push(raw[0]);
 
     let mut fx = raw[0].x;
     let mut fy = raw[0].y;
+    let mut prev_t = raw[0].timestamp_ms;
     for pt in &raw[1..raw.len() - 1] {
+        let dt_ms = pt.timestamp_ms.saturating_sub(prev_t);
+        let alpha = if dt_ms > 0 {
+            let ratio = (dt_ms as f32 / 8.0).clamp(0.25, 3.0);
+            (1.0 - (1.0 - base_alpha).powf(ratio)).clamp(0.05, 0.995)
+        } else {
+            base_alpha
+        };
+        prev_t = pt.timestamp_ms;
         fx += (pt.x - fx) * alpha;
         fy += (pt.y - fy) * alpha;
         let mut filtered = *pt;
@@ -135,12 +201,19 @@ fn vertex_corner_and_spacing_weight(pts: &[StrokePoint], i: usize) -> (f32, f32,
     let avg_l = 0.5 * (l0 + l1);
 
     // Sparse/fast pointer samples carry macro-shape, not micro-tremor: attenuate relaxation
-    // progressively when sample spacing exceeds ~12 world units so fast flicks never flatten.
+    // progressively when sample spacing exceeds ~12 world units OR when velocity is high so
+    // fast flicks never flatten.
     let excess = (avg_l - 12.0).max(0.0);
-    let spacing_w = 1.0 / (1.0 + (excess / 14.0) * (excess / 14.0));
+    let mut spacing_w = 1.0 / (1.0 + (excess / 14.0) * (excess / 14.0));
+    if let Some(speed) = sample_velocity_at(pts, i) {
+        if speed > 900.0 {
+            let v_excess = (speed - 900.0) / 1400.0;
+            spacing_w *= 1.0 / (1.0 + v_excess * v_excess);
+        }
+    }
 
-    // Intentional sharp corners with non-trivial arm lengths stay anchored instead of rounding.
-    let is_sharp = dot < 0.25 && min_l > 8.0;
+    // Intentional sharp corners stay anchored instead of rounding; sparse fast curves do not.
+    let is_sharp = is_intentional_sharp_corner_pts(&pts[i - 1], &pts[i], &pts[i + 1]);
     let corner_w = if min_l > 8.0 {
         smoothstep(0.18, 0.72, dot)
     } else {
@@ -381,9 +454,10 @@ impl ActiveStrokeGeometry {
             return;
         }
 
-        // 1) O(1) incremental online stabilization for newly added raw points
+        // 1) O(1) incremental online stabilization using the exact same timestamp-normalized
+        //    continuous-time alpha as `stabilize_points`, preventing 4x lag on 250 Hz tablets.
         let st = stabilization.clamp(0.0, 1.0);
-        let alpha = 0.92 - st * 0.76;
+        let base_alpha = 0.92 - st * 0.76;
         while self.stabilized.len() < raw.len() {
             let idx = self.stabilized.len();
             let pt = raw[idx];
@@ -391,6 +465,13 @@ impl ActiveStrokeGeometry {
                 self.stabilized.push(pt);
             } else {
                 let prev = self.stabilized[idx - 1];
+                let dt_ms = pt.timestamp_ms.saturating_sub(prev.timestamp_ms);
+                let alpha = if dt_ms > 0 {
+                    let ratio = (dt_ms as f32 / 8.0).clamp(0.25, 3.0);
+                    (1.0 - (1.0 - base_alpha).powf(ratio)).clamp(0.05, 0.995)
+                } else {
+                    base_alpha
+                };
                 let mut filtered = pt;
                 filtered.x = prev.x + (pt.x - prev.x) * alpha;
                 filtered.y = prev.y + (pt.y - prev.y) * alpha;
@@ -404,6 +485,7 @@ impl ActiveStrokeGeometry {
             smooth_points_into(&self.stabilized, smoothing, &mut self.scratch, out);
             self.committed_stab_idx = 0;
             self.committed_out_len = 0;
+            Self::anchor_live_tip(raw, st, 0, out);
             return;
         }
 
@@ -411,7 +493,6 @@ impl ActiveStrokeGeometry {
         let tail_start = self.committed_stab_idx;
         if n - tail_start > Self::TAIL_WINDOW * 2 {
             let advance_to = n - Self::TAIL_WINDOW;
-            // Smooth the chunk that is moving from active tail into immutable prefix
             let chunk_start = tail_start;
             let chunk_end = (advance_to + 2).min(n);
             smooth_points_into(
@@ -420,11 +501,9 @@ impl ActiveStrokeGeometry {
                 &mut self.scratch,
                 &mut self.tail_out,
             );
-            // Keep all but the last few overlap points in the committed prefix
             let keep = self.tail_out.len().saturating_sub(3);
             out.truncate(self.committed_out_len);
             if self.committed_out_len > 0 && keep > 0 {
-                // Skip duplicate seam vertex
                 out.extend_from_slice(&self.tail_out[1..keep]);
             } else {
                 out.extend_from_slice(&self.tail_out[..keep]);
@@ -441,6 +520,36 @@ impl ActiveStrokeGeometry {
             out.extend_from_slice(&self.tail_out[1..]);
         } else {
             out.extend_from_slice(&self.tail_out);
+        }
+        Self::anchor_live_tip(raw, st, self.committed_out_len, out);
+    }
+
+    /// Smoothly catch up ONLY the live un-committed visual tip toward `raw.last()` so visible ink
+    /// tracks the pointer/stylus with zero trailing rubber-band gap while keeping tremor damped.
+    fn anchor_live_tip(
+        raw: &[StrokePoint],
+        stabilization: f32,
+        committed_out_len: usize,
+        out: &mut [StrokePoint],
+    ) {
+        if stabilization < 0.01 || raw.len() < 2 || out.len() <= committed_out_len + 1 {
+            return;
+        }
+        let target = *raw.last().unwrap();
+        let last_out = *out.last().unwrap();
+        let lag_x = target.x - last_out.x;
+        let lag_y = target.y - last_out.y;
+        if lag_x * lag_x + lag_y * lag_y < 1e-4 {
+            return;
+        }
+        let editable = out.len() - committed_out_len;
+        let blend_n = editable.min(5);
+        let start = out.len() - blend_n;
+        for k in 0..blend_n {
+            let t = (k + 1) as f32 / blend_n as f32;
+            let w = t * t * (3.0 - 2.0 * t);
+            out[start + k].x += lag_x * w;
+            out[start + k].y += lag_y * w;
         }
     }
 
@@ -784,15 +893,207 @@ fn polyline_arc_len(pts: &[StrokePoint]) -> f32 {
         .sum()
 }
 
-/// Geometrically erase portions of `stroke` intersecting the swept capsule `(cap_a -> cap_b, radius)`.
+/// Reusable scratch buffers for zero-churn live erasing.
+#[derive(Debug, Default)]
+pub struct EraserScratch {
+    pub stab_buf: Vec<StrokePoint>,
+    pub smooth_scratch: Vec<StrokePoint>,
+    pub brush_scratch: BrushScratchBuffers,
+}
+
+/// Uniform 2D spatial hash grid accelerating eraser hit-testing from O(N) full-layer scans
+/// down to O(k) local cell lookups (typically 2–15 strokes out of 3,000+).
+#[derive(Debug, Default)]
+pub struct LayerSpatialIndex {
+    cell_size: f32,
+    stroke_cells: HashMap<(i32, i32), Vec<usize>>,
+    shape_cells: HashMap<(i32, i32), Vec<usize>>,
+    stroke_bounds_cache: Vec<Option<Rect>>,
+    shape_bounds_cache: Vec<Rect>,
+    visit_gen: u32,
+    stroke_visit: Vec<u32>,
+    shape_visit: Vec<u32>,
+}
+
+impl LayerSpatialIndex {
+    const DEFAULT_CELL_SIZE: f32 = 128.0;
+
+    pub fn build(layer: &Layer) -> Self {
+        let cell_size = Self::DEFAULT_CELL_SIZE;
+        let mut stroke_cells: HashMap<(i32, i32), Vec<usize>> =
+            HashMap::with_capacity(layer.strokes.len().min(4096));
+        let mut shape_cells: HashMap<(i32, i32), Vec<usize>> =
+            HashMap::with_capacity(layer.shapes.len().min(1024));
+        let mut stroke_bounds_cache = Vec::with_capacity(layer.strokes.len());
+        let mut shape_bounds_cache = Vec::with_capacity(layer.shapes.len());
+
+        let inv = 1.0 / cell_size;
+        for (idx, s) in layer.strokes.iter().enumerate() {
+            let b = stroke_bounds(s);
+            stroke_bounds_cache.push(b);
+            if let Some(r) = b {
+                let cx0 = (r.min.x * inv).floor() as i32;
+                let cy0 = (r.min.y * inv).floor() as i32;
+                let cx1 = (r.max.x * inv).floor() as i32;
+                let cy1 = (r.max.y * inv).floor() as i32;
+                let span =
+                    (cx1 as i64 - cx0 as i64 + 1).max(1) * (cy1 as i64 - cy0 as i64 + 1).max(1);
+                if span <= 4096 {
+                    for cy in cy0..=cy1 {
+                        for cx in cx0..=cx1 {
+                            stroke_cells.entry((cx, cy)).or_default().push(idx);
+                        }
+                    }
+                } else {
+                    stroke_cells
+                        .entry((i32::MIN, i32::MIN))
+                        .or_default()
+                        .push(idx);
+                }
+            }
+        }
+        for (idx, sh) in layer.shapes.iter().enumerate() {
+            let r = sh.world_bounds();
+            shape_bounds_cache.push(r);
+            let cx0 = (r.min.x * inv).floor() as i32;
+            let cy0 = (r.min.y * inv).floor() as i32;
+            let cx1 = (r.max.x * inv).floor() as i32;
+            let cy1 = (r.max.y * inv).floor() as i32;
+            let span = (cx1 as i64 - cx0 as i64 + 1).max(1) * (cy1 as i64 - cy0 as i64 + 1).max(1);
+            if span <= 4096 {
+                for cy in cy0..=cy1 {
+                    for cx in cx0..=cx1 {
+                        shape_cells.entry((cx, cy)).or_default().push(idx);
+                    }
+                }
+            } else {
+                shape_cells
+                    .entry((i32::MIN, i32::MIN))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+
+        Self {
+            cell_size,
+            stroke_cells,
+            shape_cells,
+            stroke_bounds_cache,
+            shape_bounds_cache,
+            visit_gen: 0,
+            stroke_visit: vec![0; layer.strokes.len()],
+            shape_visit: vec![0; layer.shapes.len()],
+        }
+    }
+
+    fn next_gen(&mut self) -> u32 {
+        self.visit_gen = self.visit_gen.wrapping_add(1);
+        if self.visit_gen == 0 {
+            self.stroke_visit.fill(0);
+            self.shape_visit.fill(0);
+            self.visit_gen = 1;
+        }
+        self.visit_gen
+    }
+
+    /// Query deduplicated candidate stroke indices whose world AABBs intersect `query_rect`.
+    pub fn query_strokes(&mut self, query_rect: Rect, out: &mut Vec<usize>) {
+        out.clear();
+        if self.stroke_bounds_cache.is_empty() {
+            return;
+        }
+        let gen = self.next_gen();
+        let inv = 1.0 / self.cell_size;
+        let cx0 = (query_rect.min.x * inv).floor() as i32;
+        let cy0 = (query_rect.min.y * inv).floor() as i32;
+        let cx1 = (query_rect.max.x * inv).floor() as i32;
+        let cy1 = (query_rect.max.y * inv).floor() as i32;
+
+        if let Some(huge) = self.stroke_cells.get(&(i32::MIN, i32::MIN)) {
+            for &idx in huge {
+                if self.stroke_visit[idx] != gen {
+                    self.stroke_visit[idx] = gen;
+                    if self.stroke_bounds_cache[idx]
+                        .map(|b| b.intersects(query_rect))
+                        .unwrap_or(false)
+                    {
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                if let Some(bucket) = self.stroke_cells.get(&(cx, cy)) {
+                    for &idx in bucket {
+                        if self.stroke_visit[idx] != gen {
+                            self.stroke_visit[idx] = gen;
+                            if self.stroke_bounds_cache[idx]
+                                .map(|b| b.intersects(query_rect))
+                                .unwrap_or(false)
+                            {
+                                out.push(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Query deduplicated candidate shape indices whose world AABBs intersect `query_rect`.
+    pub fn query_shapes(&mut self, query_rect: Rect, out: &mut Vec<usize>) {
+        out.clear();
+        if self.shape_bounds_cache.is_empty() {
+            return;
+        }
+        let gen = self.next_gen();
+        let inv = 1.0 / self.cell_size;
+        let cx0 = (query_rect.min.x * inv).floor() as i32;
+        let cy0 = (query_rect.min.y * inv).floor() as i32;
+        let cx1 = (query_rect.max.x * inv).floor() as i32;
+        let cy1 = (query_rect.max.y * inv).floor() as i32;
+
+        if let Some(huge) = self.shape_cells.get(&(i32::MIN, i32::MIN)) {
+            for &idx in huge {
+                if self.shape_visit[idx] != gen {
+                    self.shape_visit[idx] = gen;
+                    if self.shape_bounds_cache[idx].intersects(query_rect) {
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                if let Some(bucket) = self.shape_cells.get(&(cx, cy)) {
+                    for &idx in bucket {
+                        if self.shape_visit[idx] != gen {
+                            self.shape_visit[idx] = gen;
+                            if self.shape_bounds_cache[idx].intersects(query_rect) {
+                                out.push(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fast, zero-miss-allocation geometric stroke eraser reusing `EraserScratch`.
 ///
-/// Returns `None` if the stroke is untouched, or `Some(fragments)` containing `0`, `1`, or `2+`
-/// surviving strokes with interpolated stylus metadata and refreshed render caches.
-pub fn erase_stroke_with_capsule(
+/// - When `build_outline == false` (live interactive erasing), skips SVG outline construction and
+///   bidirectional pressure smoothing for minimal per-frame CPU latency.
+/// - Returns `None` with ZERO heap allocations when the stroke is untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn erase_stroke_with_capsule_ex(
     stroke: &Stroke,
     cap_a: Pos2,
     cap_b: Pos2,
     radius: f32,
+    build_outline: bool,
+    scratch: &mut EraserScratch,
     alloc_id: &mut impl FnMut() -> u64,
 ) -> Option<Vec<Stroke>> {
     let safe_r = radius.max(0.5);
@@ -846,22 +1147,35 @@ pub fn erase_stroke_with_capsule(
         };
     }
 
-    // For straight-line mode (smoothing >= 0.96), work on the true rendered endpoints
-    let source_pts: Vec<StrokePoint> = if stroke.smoothing >= 0.96 && stroke.points.len() >= 2 {
-        vec![stroke.points[0], *stroke.points.last().unwrap()]
+    // Borrow points with zero cloning (stack 2-element array for straight-line mode)
+    let straight_pair: [StrokePoint; 2];
+    let source_pts: &[StrokePoint] = if stroke.smoothing >= 0.96 && stroke.points.len() >= 2 {
+        straight_pair = [stroke.points[0], *stroke.points.last().unwrap()];
+        &straight_pair
     } else {
-        stroke.points.clone()
+        &stroke.points
     };
 
-    let mut pieces: Vec<Vec<StrokePoint>> = Vec::new();
-    let mut current: Vec<StrokePoint> = Vec::new();
-    let mut any_hit = false;
+    // Fast zero-allocation pre-check: avoid allocating `pieces` / `current` when AABB overlaps
+    // the capsule but no segment actually intersects!
+    let mut any_seg_hit = false;
+    for w in source_pts.windows(2) {
+        if segment_capsule_interval(w[0].pos(), w[1].pos(), cap_a, cap_b, eff_r).is_some() {
+            any_seg_hit = true;
+            break;
+        }
+    }
+    if !any_seg_hit {
+        return None;
+    }
+
+    let mut pieces: Vec<Vec<StrokePoint>> = Vec::with_capacity(2);
+    let mut current: Vec<StrokePoint> = Vec::with_capacity(source_pts.len());
 
     for w in source_pts.windows(2) {
         let p0 = w[0];
         let p1 = w[1];
         if let Some((t0, t1)) = segment_capsule_interval(p0.pos(), p1.pos(), cap_a, cap_b, eff_r) {
-            any_hit = true;
             if t0 > 1e-4 {
                 if current.is_empty() {
                     current.push(p0);
@@ -899,10 +1213,6 @@ pub fn erase_stroke_with_capsule(
         pieces.push(current);
     }
 
-    if !any_hit {
-        return None;
-    }
-
     let mut out = Vec::with_capacity(pieces.len());
     for pts in pieces {
         let mut frag = Stroke {
@@ -920,11 +1230,55 @@ pub fn erase_stroke_with_capsule(
             smoothed: Vec::new(),
             render_cache: crate::model::StrokeRenderCache::default(),
         };
-        refresh_stroke_cache(&mut frag);
+        build_stroke_geometry(
+            &frag.points,
+            frag.stabilization,
+            frag.smoothing,
+            &mut scratch.stab_buf,
+            &mut scratch.smooth_scratch,
+            &mut frag.smoothed,
+        );
+        let spine = if frag.smoothed.is_empty() {
+            &frag.points
+        } else {
+            &frag.smoothed
+        };
+        build_stroke_render_cache_ex(
+            frag.tool,
+            spine,
+            frag.width,
+            frag.opacity,
+            &frag.pressure_mapping,
+            &frag.brush_params,
+            frag.id,
+            StrokeBuildOptions {
+                tessellation_scale: 1.0,
+                build_outline,
+                bidirectional_pressure: build_outline,
+            },
+            &mut scratch.brush_scratch,
+            &mut frag.render_cache,
+        );
         out.push(frag);
     }
 
     Some(out)
+}
+
+/// Geometrically erase portions of `stroke` intersecting the swept capsule `(cap_a -> cap_b, radius)`.
+///
+/// Returns `None` if the stroke is untouched, or `Some(fragments)` containing `0`, `1`, or `2+`
+/// surviving strokes with interpolated stylus metadata and refreshed render caches.
+#[allow(dead_code)]
+pub fn erase_stroke_with_capsule(
+    stroke: &Stroke,
+    cap_a: Pos2,
+    cap_b: Pos2,
+    radius: f32,
+    alloc_id: &mut impl FnMut() -> u64,
+) -> Option<Vec<Stroke>> {
+    let mut scratch = EraserScratch::default();
+    erase_stroke_with_capsule_ex(stroke, cap_a, cap_b, radius, true, &mut scratch, alloc_id)
 }
 
 #[cfg(test)]
@@ -1309,5 +1663,157 @@ mod tests {
             avg_r > 12.8 && avg_r < 14.5,
             "cursive loop shrank or inflated unexpectedly: avg_r={avg_r}"
         );
+    }
+
+    #[test]
+    fn sparse_high_speed_curved_flick_is_not_classified_as_sharp_corner() {
+        // Fast sparse curve: 45-unit spacing, ~63° bend (dot ≈ 0.45 -> < 0.50), 8ms per step (~5600 u/s)
+        let p0 = StrokePoint::from_hardware(0.0, 0.0, 0.6, None, None, 0);
+        let p1 = StrokePoint::from_hardware(45.0, 0.0, 0.6, None, None, 8);
+        // Turn 66 degrees -> dot ≈ 0.406 (< 0.45, >= 0.15)
+        let ang = 66.0_f32.to_radians();
+        let p2 = StrokePoint::from_hardware(
+            45.0 + 45.0 * ang.cos(),
+            45.0 * ang.sin(),
+            0.6,
+            None,
+            None,
+            16,
+        );
+        assert!(
+            !is_intentional_sharp_corner_pts(&p0, &p1, &p2),
+            "high-speed sparse curve must not be misclassified as an intentional sharp corner"
+        );
+
+        // Same geometry drawn slowly/deliberately (120 ms per step -> ~375 u/s) IS an intentional corner
+        let slow0 = StrokePoint::from_hardware(0.0, 0.0, 0.6, None, None, 0);
+        let slow1 = StrokePoint::from_hardware(45.0, 0.0, 0.6, None, None, 120);
+        let slow2 = StrokePoint::from_hardware(
+            45.0 + 45.0 * ang.cos(),
+            45.0 * ang.sin(),
+            0.6,
+            None,
+            None,
+            240,
+        );
+        assert!(
+            is_intentional_sharp_corner_pts(&slow0, &slow1, &slow2),
+            "slow deliberate polygonal corner should stay crisp"
+        );
+
+        // Crisp 90° architectural corner stays sharp regardless of speed
+        let r0 = StrokePoint::from_mouse(0.0, 0.0, 0);
+        let r1 = StrokePoint::from_mouse(80.0, 0.0, 10);
+        let r2 = StrokePoint::from_mouse(80.0, 80.0, 20);
+        assert!(is_intentional_sharp_corner_pts(&r0, &r1, &r2));
+    }
+
+    #[test]
+    fn spatial_index_matches_brute_force_across_negative_coords_and_huge_strokes() {
+        let mut layer = Layer::new(1, "SpatialTest");
+        // Mix of small strokes in negative & positive quadrants plus one huge spanning stroke
+        for i in 0..80usize {
+            let x = ((i % 10) as f32 - 5.0) * 140.0;
+            let y = ((i / 10) as f32 - 4.0) * 140.0;
+            let mut s = Stroke {
+                id: i as u64 + 1,
+                tool: crate::model::ToolKind::Pen,
+                color: [20, 20, 20, 255],
+                width: 3.0,
+                opacity: 1.0,
+                smoothing: 0.0,
+                stabilization: 0.0,
+                pressure_mapping: crate::model::PressureMapping::default(),
+                brush_params: crate::model::BrushParams::default(),
+                input_provenance: crate::model::PressureProvenance::MouseDefault,
+                points: vec![
+                    StrokePoint::from_mouse(x, y, 0),
+                    StrokePoint::from_mouse(x + 48.0, y + 32.0, 16),
+                ],
+                smoothed: Vec::new(),
+                render_cache: crate::model::StrokeRenderCache::default(),
+            };
+            refresh_stroke_cache(&mut s);
+            layer.strokes.push(s);
+        }
+        // Huge stroke spanning >4096 spatial grid cells (triggers overflow bucket)
+        let mut huge = Stroke {
+            id: 999,
+            tool: crate::model::ToolKind::Pen,
+            color: [20, 20, 20, 255],
+            width: 3.0,
+            opacity: 1.0,
+            smoothing: 0.0,
+            stabilization: 0.0,
+            pressure_mapping: crate::model::PressureMapping::default(),
+            brush_params: crate::model::BrushParams::default(),
+            input_provenance: crate::model::PressureProvenance::MouseDefault,
+            points: vec![
+                StrokePoint::from_mouse(-12_000.0, -12_000.0, 0),
+                StrokePoint::from_mouse(12_000.0, 12_000.0, 16),
+            ],
+            smoothed: Vec::new(),
+            render_cache: crate::model::StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut huge);
+        layer.strokes.push(huge);
+
+        let mut index = LayerSpatialIndex::build(&layer);
+        let queries = [
+            Rect::from_center_size(Pos2::new(-400.0, -300.0), egui::vec2(60.0, 60.0)),
+            Rect::from_center_size(Pos2::new(0.0, 0.0), egui::vec2(200.0, 200.0)),
+            Rect::from_center_size(Pos2::new(450.0, 320.0), egui::vec2(90.0, 90.0)),
+            Rect::from_center_size(Pos2::new(9000.0, 9000.0), egui::vec2(50.0, 50.0)),
+        ];
+        let mut got = Vec::new();
+        for q in queries {
+            index.query_strokes(q, &mut got);
+            got.sort_unstable();
+            let mut expected: Vec<usize> = layer
+                .strokes
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, s)| stroke_bounds(s).filter(|b| b.intersects(q)).map(|_| idx))
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(got, expected, "spatial query mismatch for rect {q:?}");
+        }
+    }
+
+    #[test]
+    fn active_stroke_geometry_anchors_live_tip_and_matches_full_on_finish() {
+        let raw: Vec<StrokePoint> = (0..120)
+            .map(|i| {
+                let t = i as f32;
+                StrokePoint::from_hardware(
+                    t * 5.0,
+                    (t * 0.14).sin() * 22.0,
+                    0.35 + 0.5 * (t * 0.07).sin().abs(),
+                    None,
+                    None,
+                    i as u32 * 4, // 250 Hz tablet stream
+                )
+            })
+            .collect();
+
+        let mut geom = ActiveStrokeGeometry::default();
+        let mut out = Vec::new();
+        let mut max_live_tip_lag = 0.0_f32;
+        for end in (4..=raw.len()).step_by(4) {
+            geom.push_sample(&raw[..end], 0.35, 0.30, &mut out);
+            let lag = raw[end - 1].pos().distance(out.last().unwrap().pos());
+            max_live_tip_lag = max_live_tip_lag.max(lag);
+        }
+        assert!(
+            max_live_tip_lag < 0.05,
+            "live ink tip should track stylus with <0.05px lag, got {max_live_tip_lag:.3}px"
+        );
+
+        geom.finish(&raw, 0.35, 0.30, &mut out);
+        let mut stab = Vec::new();
+        let mut scratch = Vec::new();
+        let mut canonical = Vec::new();
+        build_stroke_geometry(&raw, 0.35, 0.30, &mut stab, &mut scratch, &mut canonical);
+        assert_eq!(out, canonical);
     }
 }

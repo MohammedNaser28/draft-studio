@@ -1,6 +1,7 @@
 use crate::shapes::VectorShape;
 use egui::{Color32, Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 fn default_true() -> bool {
     true
@@ -195,10 +196,9 @@ impl StrokeMeshVertex {
     }
 }
 
-/// Cached world-space vector stroke geometry regenerated only when points or brush settings change.
-/// Excluded from JSON serialization so documents stay lean and raw samples remain canonical.
+/// Inner world-space vector stroke geometry stored behind `Arc` for O(1) Copy-on-Write clones.
 #[derive(Debug, Clone, Default)]
-pub struct StrokeRenderCache {
+pub struct StrokeRenderCacheData {
     pub vertices: Vec<StrokeMeshVertex>,
     pub indices: Vec<u32>,
     /// Closed outer polygon boundary in world space for variable-width SVG export.
@@ -213,29 +213,58 @@ pub struct StrokeRenderCache {
     pub valid: bool,
 }
 
+/// Cached world-space vector stroke geometry regenerated only when points or brush settings change.
+/// Excluded from JSON serialization so documents stay lean and raw samples remain canonical.
+///
+/// Backed by `Arc<StrokeRenderCacheData>` so undo snapshots and layer clones are O(1) pointer
+/// refcount increments (zero megabytes copied), while unique live mutations reuse existing capacity.
+#[derive(Debug, Clone, Default)]
+pub struct StrokeRenderCache(Arc<StrokeRenderCacheData>);
+
+impl std::ops::Deref for StrokeRenderCache {
+    type Target = StrokeRenderCacheData;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for StrokeRenderCache {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 impl StrokeRenderCache {
     pub fn clear(&mut self) {
-        self.vertices.clear();
-        self.indices.clear();
-        self.outline.clear();
-        self.bounds = None;
-        self.max_half_width = 0.0;
-        self.has_variable_width = false;
-        self.tessellation_scale = 0.0;
-        self.outline_valid = false;
-        self.valid = false;
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.vertices.clear();
+            inner.indices.clear();
+            inner.outline.clear();
+            inner.bounds = None;
+            inner.max_half_width = 0.0;
+            inner.has_variable_width = false;
+            inner.tessellation_scale = 0.0;
+            inner.outline_valid = false;
+            inner.valid = false;
+        } else {
+            self.0 = Arc::new(StrokeRenderCacheData::default());
+        }
     }
 
     pub fn translate(&mut self, delta: Vec2) {
-        for v in &mut self.vertices {
+        let inner = Arc::make_mut(&mut self.0);
+        for v in &mut inner.vertices {
             v.pos[0] += delta.x;
             v.pos[1] += delta.y;
         }
-        for p in &mut self.outline {
+        for p in &mut inner.outline {
             p[0] += delta.x;
             p[1] += delta.y;
         }
-        if let Some(ref mut b) = self.bounds {
+        if let Some(ref mut b) = inner.bounds {
             *b = b.translate(delta);
         }
     }
@@ -422,13 +451,13 @@ impl PressureMapping {
             },
             ToolKind::Marker => Self {
                 width_enabled: true,
-                width_min_scale: 0.65,
-                width_max_scale: 1.20,
-                opacity_enabled: false,
-                opacity_min_scale: 0.60,
+                width_min_scale: 0.78,
+                width_max_scale: 1.14,
+                opacity_enabled: true,
+                opacity_min_scale: 0.72,
                 opacity_max_scale: 1.0,
-                sensitivity: 0.85,
-                pressure_smoothing: 0.30,
+                sensitivity: 0.80,
+                pressure_smoothing: 0.34,
                 simulate_mouse_velocity: false,
                 curve: PressureCurve::from_preset(PressureCurvePreset::Linear),
             },

@@ -14,14 +14,15 @@ use crate::export::{
     write_color_image_png,
 };
 use crate::geometry::{
-    erase_stroke_with_capsule, hit_test_stroke, project_onto_guide, refresh_stroke_cache,
+    erase_stroke_with_capsule_ex, hit_test_stroke, project_onto_guide, refresh_stroke_cache,
     rotate_stroke_around, scale_stroke_around, screen_to_world, snap_to_grid_point, stroke_bounds,
-    stroke_intersects_rect, translate_stroke, world_to_screen, ActiveStrokeGeometry,
+    stroke_intersects_rect, translate_stroke, world_to_screen, ActiveStrokeGeometry, EraserScratch,
+    LayerSpatialIndex,
 };
 use crate::gpu_canvas::{is_gpu_mesh_stroke, GpuCanvasRenderer};
-use crate::input::InputCollector;
 #[cfg(target_os = "linux")]
 use crate::input::TabletEvent;
+use crate::input::{BackendKind, InputCollector, StylusTool, TabletDeviceId};
 #[cfg(target_os = "linux")]
 use crate::input_linux::{create_linux_input_collector, monotonic_ms};
 #[cfg(target_os = "linux")]
@@ -107,6 +108,42 @@ enum SelectDrag {
     },
 }
 
+/// Atomic per-packet hardware stylus sample buffered during `raw_input_hook` so high-rate
+/// Wayland tablet frames never lose per-packet timestamps, pressure, or tilt before drawing.
+#[derive(Debug, Clone)]
+struct FrameStylusPacket {
+    pos: Pos2,
+    timestamp_ms: u64,
+    pressure: Option<f32>,
+    tilt_x: Option<f32>,
+    tilt_y: Option<f32>,
+    tool: StylusTool,
+    device_id: TabletDeviceId,
+    tip_down: bool,
+}
+
+/// Active interactive eraser gesture state.
+///
+/// Avoids O(N) layer clones, undo snapshots, and static GPU VBO/EBO rebuilds during drag:
+/// - `spatial_index` accelerates candidate lookup from O(N) to O(k_local) per capsule segment.
+/// - Hit static strokes are tombstoned and hidden in the static GPU batch in O(log N).
+/// - Split fragments live in `live_fragments` (parallel `live_fragment_sources` preserves exact
+///   original z-order) and render via the dynamic `STREAM_DRAW` GPU path (or batched CPU fallback).
+/// - On pointer release, `commit_eraser_session()` performs one O(1)-Arc `push_undo()`, one
+///   move-only z-order-preserving splice into `layer.strokes`, and one static GPU sync.
+struct LiveEraserSession {
+    layer_idx: usize,
+    spatial_index: LayerSpatialIndex,
+    tombstoned_strokes: Vec<bool>,
+    tombstoned_shapes: Vec<bool>,
+    live_fragments: Vec<Stroke>,
+    live_fragment_sources: Vec<usize>,
+    next_id: u64,
+    candidate_strokes: Vec<usize>,
+    candidate_shapes: Vec<usize>,
+    modified: bool,
+}
+
 const TOOL_IDX_SELECT: usize = 7;
 const TOOL_IDX_SLICE: usize = 8;
 const TOOL_IDX_ERASER: usize = 9;
@@ -169,12 +206,23 @@ pub struct DraftStudioApp {
     active_stroke_geom: ActiveStrokeGeometry,
     active_stroke_mesh: ActiveStrokeMeshBuilder,
     last_draw_frame_ms: u64,
+    /// Reusable per-frame input sample buffers (zero heap allocations during live drawing/erasing).
+    frame_stylus_packets: Vec<FrameStylusPacket>,
+    frame_pointer_moves: Vec<(Pos2, Option<f32>, Option<u64>)>,
+    frame_eraser_moves: Vec<Pos2>,
 
     // Retained GPU stroke batch renderer + cached grid mesh + scene revision counter
     gl: Option<Arc<eframe::glow::Context>>,
     gpu_canvas: Option<Arc<Mutex<GpuCanvasRenderer>>>,
     grid_cache: CanvasGridCache,
     scene_revision: u64,
+    /// Cached `(scene_revision, zoom_tier_bits, cam_bucket_x, cam_bucket_y)` to skip full-doc LOD scans
+    /// during static-camera frames and live drawing.
+    last_lod_scan_key: (u64, u32, i32, i32),
+    /// Per-layer cached flag indicating whether the layer contains any non-GPU strokes (`FilledStroke`).
+    /// When false and no selection overlays are active, the entire layer submits in O(1) without scanning strokes.
+    layer_has_non_gpu: Vec<bool>,
+    layer_run_cache_rev: u64,
 
     // Unified mixed selection (strokes + vector shapes)
     selected_objects: HashSet<SceneObjectRef>,
@@ -186,6 +234,8 @@ pub struct DraftStudioApp {
     slice_pushed_undo: bool,
     eraser_pushed_undo: bool,
     eraser_prev_world: Option<Pos2>,
+    eraser_session: Option<LiveEraserSession>,
+    eraser_scratch: EraserScratch,
 
     // Camera & cursor state
     panning: bool,
@@ -437,10 +487,16 @@ impl DraftStudioApp {
             active_stroke_geom: ActiveStrokeGeometry::default(),
             active_stroke_mesh: ActiveStrokeMeshBuilder::default(),
             last_draw_frame_ms: 0,
+            frame_stylus_packets: Vec::with_capacity(32),
+            frame_pointer_moves: Vec::with_capacity(32),
+            frame_eraser_moves: Vec::with_capacity(32),
             gl,
             gpu_canvas,
             grid_cache: CanvasGridCache::default(),
             scene_revision: 1,
+            last_lod_scan_key: (0, 0, i32::MIN, i32::MIN),
+            layer_has_non_gpu: Vec::new(),
+            layer_run_cache_rev: 0,
             selected_objects,
             selected_vertex,
             select_drag: SelectDrag::None,
@@ -450,6 +506,8 @@ impl DraftStudioApp {
             slice_pushed_undo: false,
             eraser_pushed_undo: false,
             eraser_prev_world: None,
+            eraser_session: None,
+            eraser_scratch: EraserScratch::default(),
             panning: false,
             cursor_world: Pos2::ZERO,
             undo_stack: Vec::new(),
@@ -491,6 +549,7 @@ impl DraftStudioApp {
     }
 
     fn undo(&mut self) {
+        self.commit_eraser_session();
         if let Some(prev) = self.undo_stack.pop() {
             self.mark_scene_dirty();
             let cur = std::mem::replace(&mut self.doc_mut().layers, prev);
@@ -508,6 +567,7 @@ impl DraftStudioApp {
     }
 
     fn redo(&mut self) {
+        self.commit_eraser_session();
         if let Some(next) = self.redo_stack.pop() {
             self.mark_scene_dirty();
             let cur = std::mem::replace(&mut self.doc_mut().layers, next);
@@ -1120,6 +1180,7 @@ impl DraftStudioApp {
                 }
                 UiAction::FitCanvas => self.fit_canvas(viewport),
                 UiAction::OpenGallery => {
+                    self.commit_eraser_session();
                     self.show_gallery = true;
                     self.show_color_wheel = false;
                     self.show_brush_dynamics = false;
@@ -1131,6 +1192,7 @@ impl DraftStudioApp {
                 }
                 UiAction::SwitchDocument(idx) => {
                     if idx < self.docs.len() {
+                        self.commit_eraser_session();
                         self.active_doc = idx;
                         self.mark_scene_dirty();
                         self.undo_stack.clear();
@@ -1142,6 +1204,7 @@ impl DraftStudioApp {
                     }
                 }
                 UiAction::NewDocument => {
+                    self.commit_eraser_session();
                     let num = self.docs.len() + 1;
                     let doc = Document::new_blank(
                         format!("sketch-{num}"),
@@ -1159,6 +1222,7 @@ impl DraftStudioApp {
                     self.set_toast("Created new infinite canvas");
                 }
                 UiAction::DuplicateDocument(idx) => {
+                    self.commit_eraser_session();
                     if let Some(orig) = self.docs.get(idx).cloned() {
                         let mut copy = orig;
                         copy.id = format!("{}-copy-{}", copy.id, self.docs.len() + 1);
@@ -1168,17 +1232,20 @@ impl DraftStudioApp {
                     }
                 }
                 UiAction::DeleteDocument(idx) => {
+                    self.commit_eraser_session();
                     if self.docs.len() > 1 && idx < self.docs.len() {
                         self.docs.remove(idx);
                         if self.active_doc >= self.docs.len() {
                             self.active_doc = self.docs.len() - 1;
                         }
+                        self.mark_scene_dirty();
                         self.undo_stack.clear();
                         self.redo_stack.clear();
                         self.selected_objects.clear();
                     }
                 }
                 UiAction::SelectTool(i) => {
+                    self.commit_eraser_session();
                     self.shapes_active = false;
                     self.show_shape_picker = false;
                     self.active_polyline.clear();
@@ -1198,6 +1265,7 @@ impl DraftStudioApp {
                     }
                 }
                 UiAction::ActivateShapes => {
+                    self.commit_eraser_session();
                     self.shapes_active = true;
                     self.show_shape_picker = true;
                     self.show_color_wheel = false;
@@ -1349,6 +1417,7 @@ impl DraftStudioApp {
                     self.guide.enabled = true;
                 }
                 UiAction::AddLayer => {
+                    self.commit_eraser_session();
                     self.push_undo();
                     let next = self.doc_mut().alloc_id();
                     let n = self.doc().layers.len() + 1;
@@ -1358,6 +1427,7 @@ impl DraftStudioApp {
                     self.doc_mut().active_layer = self.doc().layers.len() - 1;
                 }
                 UiAction::DeleteActiveLayer => {
+                    self.commit_eraser_session();
                     if self.doc().layers.len() > 1 {
                         self.push_undo();
                         let idx = self.doc().active_layer;
@@ -1368,6 +1438,7 @@ impl DraftStudioApp {
                     }
                 }
                 UiAction::ClearActiveLayer => {
+                    self.commit_eraser_session();
                     self.push_undo();
                     let idx = self.doc().active_layer;
                     if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
@@ -1990,12 +2061,20 @@ impl DraftStudioApp {
         self.input_collector
             .poll(now_ms, window_focused, response.hovered());
 
-        // Forward any egui Touch force events cleanly
+        // Forward any egui Touch events cleanly (preserving touch ID, phase, and genuine force)
         ctx.input(|i| {
             for ev in &i.events {
-                if let egui::Event::Touch { force: Some(f), .. } = ev {
-                    self.input_collector
-                        .ingest_egui_touch_force(*f, now_ms, window_focused);
+                if let egui::Event::Touch {
+                    id, phase, force, ..
+                } = ev
+                {
+                    self.input_collector.ingest_egui_touch_event(
+                        id.0,
+                        *phase,
+                        *force,
+                        now_ms,
+                        window_focused,
+                    );
                 }
             }
         });
@@ -2092,11 +2171,15 @@ impl DraftStudioApp {
         }
 
         if self.shapes_active {
+            self.commit_eraser_session();
             self.handle_shapes_tool(ctx, response, viewport);
             return;
         }
 
         let active_slot = self.tools[self.active_tool];
+        if active_slot.kind != ToolKind::Eraser && self.eraser_session.is_some() {
+            self.commit_eraser_session();
+        }
         match active_slot.kind {
             ToolKind::Select => {
                 self.handle_select_tool(ctx, response, viewport);
@@ -2226,18 +2309,51 @@ impl DraftStudioApp {
             .map(|l| l.is_editable())
             .unwrap_or(false);
 
-        if response.drag_started_by(PointerButton::Primary) {
+        // Zero-frame-lag stroke start: start immediately on primary press inside canvas
+        // (avoids egui's drag threshold swallowing quick taps/dots or delaying stroke start).
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
+        let primary_pressed_on_canvas = self.active_stroke.is_none()
+            && (response.drag_started_by(PointerButton::Primary)
+                || (response.is_pointer_button_down_on() && primary_down)
+                || (response.hovered() && ctx.input(|i| i.pointer.primary_pressed())));
+
+        if primary_pressed_on_canvas {
             if !can_draw {
                 self.set_toast("Active layer is locked or hidden");
+                self.frame_stylus_packets.clear();
                 return;
             }
-            if let Some(sp) = response.interact_pointer_pos() {
+            let start_pkt = self
+                .frame_stylus_packets
+                .iter()
+                .find(|p| p.tip_down)
+                .cloned();
+            let start_pos = start_pkt
+                .as_ref()
+                .map(|p| p.pos)
+                .or_else(|| response.interact_pointer_pos())
+                .or_else(|| ctx.input(|i| i.pointer.press_origin()));
+            if let Some(sp) = start_pos {
                 let wp = self.transform_draw_point(sp, viewport);
-                self.input_collector.begin_stroke(sp, now_ms);
-                self.last_draw_frame_ms = now_ms;
-                let sample =
+                let start_ms = start_pkt.as_ref().map(|p| p.timestamp_ms).unwrap_or(now_ms);
+                self.input_collector.begin_stroke(sp, start_ms);
+                self.last_draw_frame_ms = start_ms;
+                let sample = if let Some(pkt) = start_pkt {
+                    self.input_collector.collect_direct_hardware_sample(
+                        wp,
+                        pkt.timestamp_ms,
+                        pkt.pressure,
+                        pkt.tilt_x,
+                        pkt.tilt_y,
+                        pkt.tool,
+                        BackendKind::LinuxWaylandTablet,
+                        pkt.device_id,
+                        None,
+                    )
+                } else {
                     self.input_collector
-                        .collect_sample(sp, wp, now_ms, &slot.pressure_mapping);
+                        .collect_sample(sp, wp, start_ms, &slot.pressure_mapping)
+                };
                 let id = self.doc_mut().alloc_id();
                 let mut stroke = Stroke {
                     id,
@@ -2270,73 +2386,185 @@ impl DraftStudioApp {
         }
 
         if self.active_stroke.is_some() {
-            if ctx.input(|i| i.pointer.primary_down()) {
-                // Collect ALL PointerMoved events delivered during this frame so fast tablet/mouse
-                // motion preserves every intermediate sample instead of collapsing to 1/frame.
-                let mut frame_moves: Vec<Pos2> = Vec::new();
-                ctx.input(|i| {
-                    for ev in &i.events {
-                        if let egui::Event::PointerMoved(p) = ev {
-                            frame_moves.push(*p);
-                        }
-                    }
-                });
-                if frame_moves.is_empty() {
-                    if let Some(sp) = response.interact_pointer_pos() {
-                        frame_moves.push(sp);
-                    }
-                }
-
-                let min_step = (0.85 / self.doc().camera.zoom).clamp(0.25, 2.0);
-                let prev_ms = self.last_draw_frame_ms.min(now_ms);
-                let count = frame_moves.len().max(1);
+            let min_step = (0.85 / self.doc().camera.zoom).clamp(0.25, 2.0);
+            if primary_down {
                 let mut added_any = false;
+                let mut used_direct_stylus = false;
 
-                for (idx, sp) in frame_moves.into_iter().enumerate() {
-                    let wp = self.transform_draw_point(sp, viewport);
-                    let should_push = self
-                        .active_stroke
-                        .as_ref()
-                        .and_then(|s| s.points.last())
-                        .map(|last| last.pos().distance(wp) >= min_step)
-                        .unwrap_or(true);
-                    if should_push {
-                        let frac = (idx + 1) as f32 / count as f32;
-                        let sample_ms = prev_ms
-                            + ((now_ms.saturating_sub(prev_ms) as f32) * frac).round() as u64;
-                        let sample = self.input_collector.collect_sample(
-                            sp,
-                            wp,
-                            sample_ms,
-                            &slot.pressure_mapping,
-                        );
-                        if let Some(ref mut stroke) = self.active_stroke {
-                            if sample.point.provenance == PressureProvenance::Hardware {
-                                stroke.input_provenance = PressureProvenance::Hardware;
-                            }
-                            stroke.points.push(sample.point);
-                            self.active_stroke_geom.push_sample(
-                                &stroke.points,
-                                stroke.stabilization,
-                                stroke.smoothing,
-                                &mut stroke.smoothed,
+                // 1) Prefer atomic hardware-bundled Wayland tablet packets when present
+                //    (preserves exact per-packet hardware timestamps, pressure, and tilt!)
+                if !self.frame_stylus_packets.is_empty() {
+                    let packets = std::mem::take(&mut self.frame_stylus_packets);
+                    for pkt in &packets {
+                        if !pkt.tip_down {
+                            continue;
+                        }
+                        used_direct_stylus = true;
+                        let wp = self.transform_draw_point(pkt.pos, viewport);
+                        let should_push = self
+                            .active_stroke
+                            .as_ref()
+                            .and_then(|s| s.points.last())
+                            .map(|last| {
+                                let dist_ok = last.pos().distance(wp) >= min_step;
+                                let pressure_jump = pkt
+                                    .pressure
+                                    .map(|p| (p - last.pressure).abs() >= 0.08)
+                                    .unwrap_or(false);
+                                dist_ok || pressure_jump
+                            })
+                            .unwrap_or(true);
+                        if should_push {
+                            let sample = self.input_collector.collect_direct_hardware_sample(
+                                wp,
+                                pkt.timestamp_ms,
+                                pkt.pressure,
+                                pkt.tilt_x,
+                                pkt.tilt_y,
+                                pkt.tool,
+                                BackendKind::LinuxWaylandTablet,
+                                pkt.device_id.clone(),
+                                None,
                             );
-                            added_any = true;
+                            if let Some(ref mut stroke) = self.active_stroke {
+                                if sample.point.provenance == PressureProvenance::Hardware {
+                                    stroke.input_provenance = PressureProvenance::Hardware;
+                                }
+                                stroke.points.push(sample.point);
+                                added_any = true;
+                            }
+                            self.last_draw_frame_ms = self.last_draw_frame_ms.max(pkt.timestamp_ms);
                         }
                     }
+                    self.frame_stylus_packets = packets;
+                    self.frame_stylus_packets.clear();
                 }
-                self.last_draw_frame_ms = now_ms;
+
+                // 2) Mouse / Touch / X11 XI2 / evdev / macOS / Windows pointer path (zero-alloc)
+                if !used_direct_stylus {
+                    self.frame_pointer_moves.clear();
+                    let active_tid = self.input_collector.active_touch_id();
+                    ctx.input(|i| {
+                        for ev in &i.events {
+                            match ev {
+                                egui::Event::Touch {
+                                    id,
+                                    phase: egui::TouchPhase::Move,
+                                    pos,
+                                    force,
+                                    ..
+                                } if active_tid.is_none() || active_tid == Some(id.0) => {
+                                    self.frame_pointer_moves.push((*pos, *force, Some(id.0)));
+                                }
+                                egui::Event::PointerMoved(p) => {
+                                    self.frame_pointer_moves.push((*p, None, None));
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                    if self.frame_pointer_moves.is_empty() {
+                        if let Some(sp) = response.interact_pointer_pos() {
+                            self.frame_pointer_moves.push((sp, None, None));
+                        }
+                    }
+
+                    let prev_ms = self.last_draw_frame_ms.min(now_ms);
+                    let count = self.frame_pointer_moves.len().max(1);
+                    let moves = std::mem::take(&mut self.frame_pointer_moves);
+
+                    for (idx, &(sp, touch_force, touch_id)) in moves.iter().enumerate() {
+                        let wp = self.transform_draw_point(sp, viewport);
+                        let should_push = self
+                            .active_stroke
+                            .as_ref()
+                            .and_then(|s| s.points.last())
+                            .map(|last| last.pos().distance(wp) >= min_step)
+                            .unwrap_or(true);
+                        if should_push {
+                            let frac = (idx + 1) as f32 / count as f32;
+                            let sample_ms = prev_ms
+                                + ((now_ms.saturating_sub(prev_ms) as f32) * frac).round() as u64;
+                            let sample = if let (Some(f), Some(tid)) = (touch_force, touch_id) {
+                                self.input_collector.collect_direct_hardware_sample(
+                                    wp,
+                                    sample_ms,
+                                    Some(f),
+                                    None,
+                                    None,
+                                    StylusTool::Pen,
+                                    BackendKind::EguiTouch,
+                                    TabletDeviceId("egui:touch".to_string()),
+                                    Some(tid),
+                                )
+                            } else {
+                                self.input_collector.collect_sample(
+                                    sp,
+                                    wp,
+                                    sample_ms,
+                                    &slot.pressure_mapping,
+                                )
+                            };
+                            if let Some(ref mut stroke) = self.active_stroke {
+                                if sample.point.provenance == PressureProvenance::Hardware {
+                                    stroke.input_provenance = PressureProvenance::Hardware;
+                                }
+                                stroke.points.push(sample.point);
+                                added_any = true;
+                            }
+                        }
+                    }
+                    self.frame_pointer_moves = moves;
+                    self.frame_pointer_moves.clear();
+                    self.last_draw_frame_ms = now_ms;
+                }
 
                 if added_any {
                     let zoom = self.doc().camera.zoom;
-                    let committed = self.active_stroke_geom.committed_prefix_len();
                     if let Some(ref mut stroke) = self.active_stroke {
+                        // Batch all frame packets into ONE incremental geometry + mesh update per frame
+                        self.active_stroke_geom.push_sample(
+                            &stroke.points,
+                            stroke.stabilization,
+                            stroke.smoothing,
+                            &mut stroke.smoothed,
+                        );
+                        let committed = self.active_stroke_geom.committed_prefix_len();
                         self.active_stroke_mesh
                             .update_active_stroke(stroke, committed, zoom);
                     }
                     ctx.request_repaint();
                 }
             } else {
+                // Capture exact final lift-off position before committing stroke
+                let release_pos = self
+                    .frame_stylus_packets
+                    .last()
+                    .map(|p| p.pos)
+                    .or_else(|| response.interact_pointer_pos())
+                    .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+                if let Some(sp) = release_pos {
+                    let wp = self.transform_draw_point(sp, viewport);
+                    let far_enough = self
+                        .active_stroke
+                        .as_ref()
+                        .and_then(|s| s.points.last())
+                        .map(|last| last.pos().distance(wp) >= (min_step * 0.5))
+                        .unwrap_or(false);
+                    if far_enough {
+                        let sample = self.input_collector.collect_sample(
+                            sp,
+                            wp,
+                            now_ms,
+                            &slot.pressure_mapping,
+                        );
+                        if let Some(ref mut stroke) = self.active_stroke {
+                            stroke.points.push(sample.point);
+                        }
+                    }
+                }
+                self.frame_stylus_packets.clear();
+
                 if let Some(mut finished) = self.active_stroke.take() {
                     let zoom = self.doc().camera.zoom;
                     self.active_stroke_geom.finish(
@@ -2356,6 +2584,8 @@ impl DraftStudioApp {
                 }
                 self.input_collector.end_stroke();
             }
+        } else {
+            self.frame_stylus_packets.clear();
         }
     }
 
@@ -2969,6 +3199,264 @@ impl DraftStudioApp {
         }
     }
 
+    fn begin_eraser_session(&mut self) -> bool {
+        let idx = self.doc().active_layer;
+        if let Some(ref session) = self.eraser_session {
+            if session.layer_idx == idx {
+                return true;
+            }
+            self.commit_eraser_session();
+        }
+        let Some(layer) = self.doc().layers.get(idx) else {
+            return false;
+        };
+        if !layer.is_editable() {
+            return false;
+        }
+        let spatial_index = LayerSpatialIndex::build(layer);
+        let n_strokes = layer.strokes.len();
+        let n_shapes = layer.shapes.len();
+        let next_id = self.doc().next_id;
+        self.eraser_session = Some(LiveEraserSession {
+            layer_idx: idx,
+            spatial_index,
+            tombstoned_strokes: vec![false; n_strokes],
+            tombstoned_shapes: vec![false; n_shapes],
+            live_fragments: Vec::new(),
+            live_fragment_sources: Vec::new(),
+            next_id,
+            candidate_strokes: Vec::with_capacity(32),
+            candidate_shapes: Vec::with_capacity(8),
+            modified: false,
+        });
+        true
+    }
+
+    /// Erase along a capsule segment `(from_world -> to_world, world_radius)` inside the active
+    /// `LiveEraserSession`. Strictly localized: zero full-layer clones, zero `push_undo()`, and
+    /// zero static GPU VBO/EBO rebuilds during interactive pointer movement.
+    fn erase_live_segment(&mut self, from_world: Pos2, to_world: Pos2, world_radius: f32) -> bool {
+        if !self.begin_eraser_session() {
+            return false;
+        }
+        let safe_r = world_radius.max(0.5);
+        let capsule_rect = Rect::from_two_pos(from_world, to_world).expand(safe_r + 1.0);
+
+        let Some(mut session) = self.eraser_session.take() else {
+            return false;
+        };
+        let layer_idx = session.layer_idx;
+        let mut any_hit = false;
+
+        let mut next_id = session.next_id;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+
+        // 1) Re-test ONLY pre-existing live fragments (supports sweeping back over split strokes
+        //    on later segments without ever re-testing fragments created by this same capsule!)
+        let mut pending_frags: Vec<(usize, Stroke)> = Vec::new();
+        if !session.live_fragments.is_empty() {
+            let mut i = 0usize;
+            while i < session.live_fragments.len() {
+                let hit_res = erase_stroke_with_capsule_ex(
+                    &session.live_fragments[i],
+                    from_world,
+                    to_world,
+                    safe_r,
+                    false,
+                    &mut self.eraser_scratch,
+                    &mut alloc,
+                );
+                if let Some(sub_frags) = hit_res {
+                    let src_idx = session.live_fragment_sources[i];
+                    session.live_fragments.swap_remove(i);
+                    session.live_fragment_sources.swap_remove(i);
+                    for sf in sub_frags {
+                        pending_frags.push((src_idx, sf));
+                    }
+                    any_hit = true;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        // 2) Query local static strokes & shapes via the uniform 2D spatial hash grid
+        session
+            .spatial_index
+            .query_strokes(capsule_rect, &mut session.candidate_strokes);
+        session
+            .spatial_index
+            .query_shapes(capsule_rect, &mut session.candidate_shapes);
+
+        let mut newly_hidden_strokes: Vec<usize> = Vec::new();
+        let active_doc = self.active_doc;
+        if let Some(layer) = self.docs[active_doc].layers.get(layer_idx) {
+            for &s_idx in &session.candidate_strokes {
+                if s_idx >= session.tombstoned_strokes.len() || session.tombstoned_strokes[s_idx] {
+                    continue;
+                }
+                let s = &layer.strokes[s_idx];
+                if let Some(frags) = erase_stroke_with_capsule_ex(
+                    s,
+                    from_world,
+                    to_world,
+                    safe_r,
+                    false,
+                    &mut self.eraser_scratch,
+                    &mut alloc,
+                ) {
+                    session.tombstoned_strokes[s_idx] = true;
+                    newly_hidden_strokes.push(s_idx);
+                    for frag in frags {
+                        pending_frags.push((s_idx, frag));
+                    }
+                    any_hit = true;
+                }
+            }
+
+            if !session.candidate_shapes.is_empty() {
+                let dist = from_world.distance(to_world);
+                let steps = ((dist / (safe_r * 0.5).max(1.0)).ceil() as usize).clamp(1, 64);
+                for &sh_idx in &session.candidate_shapes {
+                    if sh_idx >= session.tombstoned_shapes.len()
+                        || session.tombstoned_shapes[sh_idx]
+                    {
+                        continue;
+                    }
+                    let sh = &layer.shapes[sh_idx];
+                    let mut hit = false;
+                    for step in 0..=steps {
+                        let t = step as f32 / steps as f32;
+                        let pt = from_world.lerp(to_world, t);
+                        if sh.hit_test(pt, safe_r) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if hit {
+                        session.tombstoned_shapes[sh_idx] = true;
+                        any_hit = true;
+                    }
+                }
+            }
+        }
+
+        // Append newly created fragments AFTER testing so they are never re-tested against the same capsule
+        for (src_idx, frag) in pending_frags {
+            session.live_fragments.push(frag);
+            session.live_fragment_sources.push(src_idx);
+        }
+
+        // 3) Hide newly erased static strokes in O(log N) on the GPU static batch (no VBO rebuild!)
+        if !newly_hidden_strokes.is_empty() {
+            if let Some(ref gpu) = self.gpu_canvas {
+                if let Ok(mut guard) = gpu.lock() {
+                    for s_idx in newly_hidden_strokes {
+                        guard.set_stroke_hidden(layer_idx, s_idx, true);
+                    }
+                }
+            }
+        }
+
+        session.next_id = next_id;
+        if any_hit {
+            session.modified = true;
+        }
+        self.eraser_session = Some(session);
+        any_hit
+    }
+
+    /// Commit any active `LiveEraserSession` into the document with ONE O(1)-Arc `push_undo()`,
+    /// ONE move-only z-order-preserving splice, and ONE static GPU sync.
+    fn commit_eraser_session(&mut self) -> bool {
+        let Some(mut session) = self.eraser_session.take() else {
+            return false;
+        };
+        if let Some(ref gpu) = self.gpu_canvas {
+            if let Ok(mut guard) = gpu.lock() {
+                guard.clear_all_hidden();
+            }
+        }
+        if !session.modified {
+            return false;
+        }
+
+        // Finalize surviving live fragments with full-quality SVG outlines & bidirectional pressure
+        let zoom = self.doc().camera.zoom;
+        for frag in &mut session.live_fragments {
+            rebuild_stroke_render_cache(frag);
+            let _ = ensure_stroke_zoom_lod(frag, zoom);
+        }
+
+        // Single undo snapshot for the entire eraser gesture (O(1) per untouched stroke via Arc!)
+        self.push_undo();
+        self.doc_mut().next_id = session.next_id;
+
+        let layer_idx = session.layer_idx;
+        if let Some(layer) = self.doc_mut().layers.get_mut(layer_idx) {
+            // Pair each surviving fragment with its original stroke index and preserve z-order
+            let mut frag_pairs: Vec<(usize, Stroke)> = session
+                .live_fragment_sources
+                .into_iter()
+                .zip(session.live_fragments.into_iter())
+                .collect();
+            frag_pairs.sort_by_key(|(src_idx, _)| *src_idx);
+            let mut frag_iter = frag_pairs.into_iter().peekable();
+
+            let old_strokes = std::mem::take(&mut layer.strokes);
+            let mut new_strokes = Vec::with_capacity(old_strokes.len() + frag_iter.len());
+            for (orig_idx, stroke) in old_strokes.into_iter().enumerate() {
+                let is_tombstoned = session
+                    .tombstoned_strokes
+                    .get(orig_idx)
+                    .copied()
+                    .unwrap_or(false);
+                if is_tombstoned {
+                    while let Some(&(src, _)) = frag_iter.peek() {
+                        if src == orig_idx {
+                            if let Some((_, f)) = frag_iter.next() {
+                                new_strokes.push(f);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    // Move untouched stroke (zero clone!)
+                    new_strokes.push(stroke);
+                }
+            }
+            for (_, f) in frag_iter {
+                new_strokes.push(f);
+            }
+            layer.strokes = new_strokes;
+
+            if session.tombstoned_shapes.iter().any(|&t| t) {
+                let old_shapes = std::mem::take(&mut layer.shapes);
+                let mut new_shapes = Vec::with_capacity(old_shapes.len());
+                for (orig_idx, sh) in old_shapes.into_iter().enumerate() {
+                    if !session
+                        .tombstoned_shapes
+                        .get(orig_idx)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        new_shapes.push(sh);
+                    }
+                }
+                layer.shapes = new_shapes;
+            }
+        }
+
+        self.prune_invalid_selection();
+        self.mark_scene_dirty();
+        true
+    }
+
     fn handle_eraser_tool(
         &mut self,
         ctx: &Context,
@@ -2976,6 +3464,12 @@ impl DraftStudioApp {
         viewport: Rect,
         width: f32,
     ) {
+        // Ensure drawing and erasing are strictly mutually exclusive
+        if self.active_stroke.is_some() {
+            self.active_stroke = None;
+            self.input_collector.end_stroke();
+        }
+
         let active_layer_idx = self.doc().active_layer;
         let can_edit = self
             .doc()
@@ -2985,59 +3479,112 @@ impl DraftStudioApp {
             .unwrap_or(false);
 
         let world_radius = (width * 0.5).max(3.0 / self.doc().camera.zoom);
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
+        let primary_pressed_on_canvas = self.eraser_session.is_none()
+            && (response.drag_started_by(PointerButton::Primary)
+                || (response.is_pointer_button_down_on() && primary_down)
+                || (response.hovered() && ctx.input(|i| i.pointer.primary_pressed())));
 
-        if response.drag_started_by(PointerButton::Primary) {
+        if primary_pressed_on_canvas {
             if !can_edit {
                 self.set_toast("Active layer is locked or hidden");
+                self.frame_stylus_packets.clear();
                 return;
             }
-            self.eraser_pushed_undo = false;
             self.eraser_prev_world = None;
+            self.begin_eraser_session();
         }
 
-        if ctx.input(|i| i.pointer.primary_down())
-            && (response.dragged() || response.is_pointer_button_down_on())
-        {
+        if primary_down && self.eraser_session.is_some() {
             if !can_edit {
+                self.commit_eraser_session();
+                self.frame_stylus_packets.clear();
                 return;
             }
-            let mut frame_moves: Vec<Pos2> = Vec::new();
-            ctx.input(|i| {
-                for ev in &i.events {
-                    if let egui::Event::PointerMoved(p) = ev {
-                        frame_moves.push(*p);
+            let mut erased_any = false;
+            let mut used_direct_stylus = false;
+
+            if !self.frame_stylus_packets.is_empty() {
+                let packets = std::mem::take(&mut self.frame_stylus_packets);
+                for pkt in &packets {
+                    if !pkt.tip_down {
+                        continue;
+                    }
+                    used_direct_stylus = true;
+                    let wp = screen_to_world(pkt.pos, &self.doc().camera, viewport);
+                    let from = self.eraser_prev_world.unwrap_or(wp);
+                    if self.erase_live_segment(from, wp, world_radius) {
+                        erased_any = true;
+                    }
+                    self.eraser_prev_world = Some(wp);
+                }
+                self.frame_stylus_packets = packets;
+                self.frame_stylus_packets.clear();
+            }
+
+            if !used_direct_stylus {
+                self.frame_eraser_moves.clear();
+                ctx.input(|i| {
+                    for ev in &i.events {
+                        match ev {
+                            egui::Event::PointerMoved(p) => self.frame_eraser_moves.push(*p),
+                            egui::Event::Touch {
+                                phase: egui::TouchPhase::Move,
+                                pos,
+                                ..
+                            } => self.frame_eraser_moves.push(*pos),
+                            _ => {}
+                        }
+                    }
+                });
+                if self.frame_eraser_moves.is_empty() {
+                    if let Some(sp) = response.interact_pointer_pos() {
+                        self.frame_eraser_moves.push(sp);
                     }
                 }
-            });
-            if frame_moves.is_empty() {
-                if let Some(sp) = response.interact_pointer_pos() {
-                    frame_moves.push(sp);
+                let moves = std::mem::take(&mut self.frame_eraser_moves);
+                for &sp in &moves {
+                    let wp = screen_to_world(sp, &self.doc().camera, viewport);
+                    let from = self.eraser_prev_world.unwrap_or(wp);
+                    if self.erase_live_segment(from, wp, world_radius) {
+                        erased_any = true;
+                    }
+                    self.eraser_prev_world = Some(wp);
                 }
+                self.frame_eraser_moves = moves;
+                self.frame_eraser_moves.clear();
             }
-            for sp in frame_moves {
-                let wp = screen_to_world(sp, &self.doc().camera, viewport);
-                let from = self.eraser_prev_world.unwrap_or(wp);
-                self.erase_at_segment(from, wp, world_radius);
-                self.eraser_prev_world = Some(wp);
+
+            if erased_any {
+                ctx.request_repaint();
             }
         } else if response.clicked_by(PointerButton::Primary) {
             if !can_edit {
                 self.set_toast("Active layer is locked or hidden");
                 return;
             }
-            self.eraser_pushed_undo = false;
             if let Some(sp) = response.interact_pointer_pos() {
                 let wp = screen_to_world(sp, &self.doc().camera, viewport);
-                self.erase_at_segment(wp, wp, world_radius);
+                if self.erase_live_segment(wp, wp, world_radius) {
+                    ctx.request_repaint();
+                }
+            }
+            self.commit_eraser_session();
+            self.eraser_prev_world = None;
+            self.frame_stylus_packets.clear();
+        } else {
+            if self.eraser_session.is_some() {
+                if self.commit_eraser_session() {
+                    ctx.request_repaint();
+                }
             }
             self.eraser_pushed_undo = false;
             self.eraser_prev_world = None;
-        } else {
-            self.eraser_pushed_undo = false;
-            self.eraser_prev_world = None;
+            self.frame_stylus_packets.clear();
         }
     }
 
+    #[allow(dead_code)]
     fn erase_at_segment(&mut self, from_world: Pos2, to_world: Pos2, world_radius: f32) -> bool {
         let idx = self.doc().active_layer;
         let is_editable = self
@@ -3058,22 +3605,22 @@ impl DraftStudioApp {
             id
         };
 
-        let mut new_strokes: Option<Vec<Stroke>> = None;
+        let mut hit_stroke_replacements: Vec<(usize, Vec<Stroke>)> = Vec::new();
         let mut hit_shape_ids: Vec<u64> = Vec::new();
 
-        if let Some(layer) = self.doc().layers.get(idx) {
+        let active_doc = self.active_doc;
+        if let Some(layer) = self.docs[active_doc].layers.get(idx) {
             for (i, s) in layer.strokes.iter().enumerate() {
-                if let Some(frags) =
-                    erase_stroke_with_capsule(s, from_world, to_world, safe_r, &mut alloc)
-                {
-                    let vec = new_strokes.get_or_insert_with(|| {
-                        let mut v = Vec::with_capacity(layer.strokes.len() + 2);
-                        v.extend_from_slice(&layer.strokes[..i]);
-                        v
-                    });
-                    vec.extend(frags);
-                } else if let Some(ref mut vec) = new_strokes {
-                    vec.push(s.clone());
+                if let Some(frags) = erase_stroke_with_capsule_ex(
+                    s,
+                    from_world,
+                    to_world,
+                    safe_r,
+                    true,
+                    &mut self.eraser_scratch,
+                    &mut alloc,
+                ) {
+                    hit_stroke_replacements.push((i, frags));
                 }
             }
 
@@ -3095,7 +3642,7 @@ impl DraftStudioApp {
             }
         }
 
-        if new_strokes.is_none() && hit_shape_ids.is_empty() {
+        if hit_stroke_replacements.is_empty() && hit_shape_ids.is_empty() {
             return false;
         }
 
@@ -3106,8 +3653,22 @@ impl DraftStudioApp {
 
         self.doc_mut().next_id = next_id;
         if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
-            if let Some(strokes) = new_strokes {
-                layer.strokes = strokes;
+            if !hit_stroke_replacements.is_empty() {
+                // Move-only z-order-preserving splice (zero clones of untouched strokes!)
+                let old_strokes = std::mem::take(&mut layer.strokes);
+                let mut new_strokes =
+                    Vec::with_capacity(old_strokes.len() + hit_stroke_replacements.len());
+                let mut rep_iter = hit_stroke_replacements.into_iter().peekable();
+                for (i, s) in old_strokes.into_iter().enumerate() {
+                    if rep_iter.peek().map(|(ri, _)| *ri == i).unwrap_or(false) {
+                        if let Some((_, frags)) = rep_iter.next() {
+                            new_strokes.extend(frags);
+                        }
+                    } else {
+                        new_strokes.push(s);
+                    }
+                }
+                layer.strokes = new_strokes;
             }
             if !hit_shape_ids.is_empty() {
                 layer.shapes.retain(|sh| !hit_shape_ids.contains(&sh.id));
@@ -3192,14 +3753,38 @@ impl eframe::App for DraftStudioApp {
 
             if !self.wl_pointer_actions.is_empty() {
                 let modifiers = raw_input.modifiers;
+                if self.frame_stylus_packets.len() > 256 {
+                    self.frame_stylus_packets.clear();
+                }
                 for act in self.wl_pointer_actions.drain(..) {
                     match act {
-                        WaylandPointerAction::Move { pos, .. } => {
+                        WaylandPointerAction::Move {
+                            pos,
+                            timestamp_ms,
+                            pressure,
+                            tilt_x,
+                            tilt_y,
+                            tool,
+                            device_id,
+                            tip_down,
+                        } => {
                             self.wayland_stylus_pos = Some(pos);
-                            let already_moved = raw_input.events.iter().any(|ev| {
-                                matches!(ev, egui::Event::PointerMoved(p) if p.distance(pos) <= 2.0)
+                            // Preserve EVERY atomic tablet packet with exact hardware timestamp/pressure/tilt
+                            self.frame_stylus_packets.push(FrameStylusPacket {
+                                pos,
+                                timestamp_ms,
+                                pressure,
+                                tilt_x,
+                                tilt_y,
+                                tool,
+                                device_id,
+                                tip_down,
                             });
-                            if !already_moved {
+                            let dup_tail = matches!(
+                                raw_input.events.last(),
+                                Some(egui::Event::PointerMoved(p)) if p.distance_sq(pos) < 0.01
+                            );
+                            if !dup_tail {
                                 raw_input.events.push(egui::Event::PointerMoved(pos));
                             }
                         }
@@ -3207,9 +3792,26 @@ impl eframe::App for DraftStudioApp {
                             pos,
                             button,
                             pressed,
-                            ..
+                            timestamp_ms,
+                            pressure,
+                            tilt_x,
+                            tilt_y,
+                            tool,
+                            device_id,
                         } => {
                             self.wayland_stylus_pos = Some(pos);
+                            if button == PointerButton::Primary {
+                                self.frame_stylus_packets.push(FrameStylusPacket {
+                                    pos,
+                                    timestamp_ms,
+                                    pressure,
+                                    tilt_x,
+                                    tilt_y,
+                                    tool,
+                                    device_id,
+                                    tip_down: pressed,
+                                });
+                            }
                             let already_btn = raw_input.events.iter().any(|ev| {
                                 matches!(
                                     ev,
@@ -3272,11 +3874,23 @@ impl eframe::App for DraftStudioApp {
                 self.grid_cache
                     .draw(&painter, rect, &self.docs[self.active_doc]);
 
-                // Frustum-scoped lazy zoom-LOD upgrade: when zoomed in past 1.75x, upgrade ONLY
-                // visible strokes whose cached curve/cap tessellation tier is below the target tier.
+                // Ensure every visible GPU-mesh stroke has a valid cache (at any zoom) and lazily
+                // upgrade visible strokes' curve/cap tessellation tier when zoomed in past 1.75x.
+                // Skipped during live drawing when camera & committed scene are unchanged so heavy
+                // multi-thousand-stroke documents stay strictly O(1) per pointer frame.
                 let cam = self.doc().camera;
                 let target_tier = tessellation_tier_for_zoom(cam.zoom);
-                if target_tier > 1.01 {
+                let bucket_step = (rect.width().max(256.0) * 0.25 / cam.zoom.max(0.05)).max(16.0);
+                let lod_key = (
+                    self.scene_revision,
+                    target_tier.to_bits(),
+                    (cam.center[0] / bucket_step).floor() as i32,
+                    (cam.center[1] / bucket_step).floor() as i32,
+                );
+                if self.active_stroke.is_none()
+                    && self.eraser_session.is_none()
+                    && self.last_lod_scan_key != lod_key
+                {
                     let pad_w = 48.0 / cam.zoom.max(0.05);
                     let world_view = Rect::from_center_size(
                         Pos2::new(cam.center[0], cam.center[1]),
@@ -3294,9 +3908,17 @@ impl eframe::App for DraftStudioApp {
                             if !is_gpu_mesh_stroke(stroke.tool) {
                                 continue;
                             }
-                            if let Some(wb) = stroke_bounds(stroke) {
-                                if !world_view.intersects(wb) {
-                                    continue;
+                            let needs_build = !stroke.render_cache.valid
+                                || (target_tier > 1.01
+                                    && stroke.render_cache.tessellation_scale + 0.01 < target_tier);
+                            if !needs_build {
+                                continue;
+                            }
+                            if stroke.render_cache.valid {
+                                if let Some(wb) = stroke_bounds(stroke) {
+                                    if !world_view.intersects(wb) {
+                                        continue;
+                                    }
                                 }
                             }
                             if ensure_stroke_zoom_lod(stroke, cam.zoom) {
@@ -3306,6 +3928,10 @@ impl eframe::App for DraftStudioApp {
                     }
                     if upgraded_any {
                         self.mark_scene_dirty();
+                        self.last_lod_scan_key =
+                            (self.scene_revision, lod_key.1, lod_key.2, lod_key.3);
+                    } else {
+                        self.last_lod_scan_key = lod_key;
                     }
                 }
 
@@ -3317,59 +3943,182 @@ impl eframe::App for DraftStudioApp {
                     }
                 }
 
+                // Refresh O(1) per-layer non-GPU flag cache only when committed document changed
+                if self.layer_run_cache_rev != self.scene_revision {
+                    self.layer_has_non_gpu.clear();
+                    for layer in &self.docs[self.active_doc].layers {
+                        self.layer_has_non_gpu
+                            .push(layer.strokes.iter().any(|s| !is_gpu_mesh_stroke(s.tool)));
+                    }
+                    self.layer_run_cache_rev = self.scene_revision;
+                }
+
                 // Draw all visible layers bottom-to-top, preserving exact stroke/shape z-order
+                let check_overlays =
+                    self.hovered_object.is_some() || !self.selected_objects.is_empty();
+                let active_eraser_layer = self.eraser_session.as_ref().map(|s| s.layer_idx);
                 for (layer_idx, layer) in self.doc().layers.iter().enumerate() {
                     if !layer.visible {
                         continue;
                     }
-                    let mut i = 0usize;
+                    let eraser_on_layer = active_eraser_layer == Some(layer_idx);
                     let n_strokes = layer.strokes.len();
-                    while i < n_strokes {
-                        if is_gpu_mesh_stroke(layer.strokes[i].tool) {
-                            let run_start = i;
-                            while i < n_strokes && is_gpu_mesh_stroke(layer.strokes[i].tool) {
-                                let stroke = &layer.strokes[i];
-                                let r = SceneObjectRef::Stroke(stroke.id);
-                                if self.hovered_object == Some(r) {
-                                    draw_stroke_hover_outline(&painter, stroke, &cam, rect);
+                    let has_non_gpu = self
+                        .layer_has_non_gpu
+                        .get(layer_idx)
+                        .copied()
+                        .unwrap_or(true);
+
+                    // Fast O(1) path: pure GPU-mesh layer without selection overlays submits in a
+                    // single call (zero per-stroke loop in app.rs during drawing & erasing!).
+                    if !has_non_gpu && !check_overlays && self.gpu_canvas.is_some() {
+                        if let Some(ref gpu) = self.gpu_canvas {
+                            if let Some(cb) = GpuCanvasRenderer::build_layer_run_paint_callback(
+                                gpu,
+                                layer_idx,
+                                0..n_strokes,
+                                cam,
+                                rect,
+                            ) {
+                                painter.add(cb);
+                            }
+                        }
+                    } else {
+                        let mut i = 0usize;
+                        while i < n_strokes {
+                            if is_gpu_mesh_stroke(layer.strokes[i].tool) {
+                                let run_start = i;
+                                if check_overlays {
+                                    while i < n_strokes && is_gpu_mesh_stroke(layer.strokes[i].tool)
+                                    {
+                                        let stroke = &layer.strokes[i];
+                                        let r = SceneObjectRef::Stroke(stroke.id);
+                                        if self.hovered_object == Some(r) {
+                                            draw_stroke_hover_outline(&painter, stroke, &cam, rect);
+                                        }
+                                        if self.selected_objects.contains(&r) {
+                                            draw_stroke_selection_halo(
+                                                &painter, stroke, &cam, rect,
+                                            );
+                                        }
+                                        i += 1;
+                                    }
+                                } else {
+                                    while i < n_strokes && is_gpu_mesh_stroke(layer.strokes[i].tool)
+                                    {
+                                        i += 1;
+                                    }
                                 }
-                                if self.selected_objects.contains(&r) {
-                                    draw_stroke_selection_halo(&painter, stroke, &cam, rect);
+                                let run_end = i;
+                                if let Some(ref gpu) = self.gpu_canvas {
+                                    if let Some(cb) =
+                                        GpuCanvasRenderer::build_layer_run_paint_callback(
+                                            gpu,
+                                            layer_idx,
+                                            run_start..run_end,
+                                            cam,
+                                            rect,
+                                        )
+                                    {
+                                        painter.add(cb);
+                                    }
+                                } else if eraser_on_layer {
+                                    if let Some(ref session) = self.eraser_session {
+                                        for s_idx in run_start..run_end {
+                                            if !session
+                                                .tombstoned_strokes
+                                                .get(s_idx)
+                                                .copied()
+                                                .unwrap_or(false)
+                                            {
+                                                draw_stroke(
+                                                    &painter,
+                                                    &layer.strokes[s_idx],
+                                                    layer.opacity,
+                                                    &cam,
+                                                    rect,
+                                                    false,
+                                                );
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    draw_stroke_run_batched(
+                                        &painter,
+                                        &layer.strokes[run_start..run_end],
+                                        layer.opacity,
+                                        &cam,
+                                        rect,
+                                    );
+                                }
+                            } else {
+                                let is_tombstoned = eraser_on_layer
+                                    && self
+                                        .eraser_session
+                                        .as_ref()
+                                        .and_then(|s| s.tombstoned_strokes.get(i).copied())
+                                        .unwrap_or(false);
+                                if !is_tombstoned {
+                                    let stroke = &layer.strokes[i];
+                                    let r = SceneObjectRef::Stroke(stroke.id);
+                                    if self.hovered_object == Some(r) {
+                                        draw_stroke_hover_outline(&painter, stroke, &cam, rect);
+                                    }
+                                    let is_sel = self.selected_objects.contains(&r);
+                                    draw_stroke(
+                                        &painter,
+                                        stroke,
+                                        layer.opacity,
+                                        &cam,
+                                        rect,
+                                        is_sel,
+                                    );
                                 }
                                 i += 1;
                             }
-                            let run_end = i;
-                            if let Some(ref gpu) = self.gpu_canvas {
-                                if let Some(cb) = GpuCanvasRenderer::build_layer_run_paint_callback(
-                                    gpu,
-                                    layer_idx,
-                                    run_start..run_end,
-                                    cam,
-                                    rect,
-                                ) {
-                                    painter.add(cb);
-                                }
-                            } else {
-                                draw_stroke_run_batched(
-                                    &painter,
-                                    &layer.strokes[run_start..run_end],
-                                    layer.opacity,
-                                    &cam,
-                                    rect,
-                                );
-                            }
-                        } else {
-                            let stroke = &layer.strokes[i];
-                            let r = SceneObjectRef::Stroke(stroke.id);
-                            if self.hovered_object == Some(r) {
-                                draw_stroke_hover_outline(&painter, stroke, &cam, rect);
-                            }
-                            let is_sel = self.selected_objects.contains(&r);
-                            draw_stroke(&painter, stroke, layer.opacity, &cam, rect, is_sel);
-                            i += 1;
                         }
                     }
-                    for shape in &layer.shapes {
+
+                    // Render live split eraser fragments via dynamic STREAM_DRAW GPU draw call
+                    // (or batched CPU fallback) without rebuilding static document VBOs.
+                    if eraser_on_layer && self.active_stroke.is_none() {
+                        if let Some(ref session) = self.eraser_session {
+                            if !session.live_fragments.is_empty() {
+                                if let Some(ref gpu) = self.gpu_canvas {
+                                    if let Some(cb) =
+                                        GpuCanvasRenderer::build_dynamic_strokes_callback(
+                                            gpu,
+                                            &session.live_fragments,
+                                            layer.opacity,
+                                            cam,
+                                            rect,
+                                        )
+                                    {
+                                        painter.add(cb);
+                                    }
+                                } else {
+                                    draw_stroke_run_batched(
+                                        &painter,
+                                        &session.live_fragments,
+                                        layer.opacity,
+                                        &cam,
+                                        rect,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    for (sh_idx, shape) in layer.shapes.iter().enumerate() {
+                        let is_tombstoned = eraser_on_layer
+                            && self
+                                .eraser_session
+                                .as_ref()
+                                .and_then(|s| s.tombstoned_shapes.get(sh_idx).copied())
+                                .unwrap_or(false);
+                        if is_tombstoned {
+                            continue;
+                        }
                         let r = SceneObjectRef::Shape(shape.id);
                         if self.hovered_object == Some(r) {
                             draw_shape_hover_outline(&painter, shape, &cam, rect);
@@ -3756,10 +4505,13 @@ impl eframe::App for DraftStudioApp {
         self.apply_actions(actions, canvas_viewport);
 
         // 3) Keep native Wayland zwp_tablet_v2 polling responsive while focused (0% CPU when unfocused)
+        // Immediate repaint while drawing/erasing eliminates artificial 4 ms polling latency.
         #[cfg(target_os = "linux")]
         if let Some(ref wl) = self.wayland_tablet {
             if self.screenshot_path.is_none() && ctx.input(|i| i.focused) {
-                if wl.tip_down() || wl.in_proximity() {
+                if wl.tip_down() || self.active_stroke.is_some() || self.eraser_session.is_some() {
+                    ctx.request_repaint();
+                } else if wl.in_proximity() {
                     ctx.request_repaint_after(Duration::from_millis(4));
                 } else if wl.has_tablets() {
                     ctx.request_repaint_after(Duration::from_millis(16));
@@ -3772,7 +4524,8 @@ impl eframe::App for DraftStudioApp {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        if let (Some(ref gpu), Some(gl_ctx)) = (&self.gpu_canvas, gl) {
+        self.commit_eraser_session();
+        if let (Some(gpu), Some(gl_ctx)) = (self.gpu_canvas.take(), gl) {
             if let Ok(mut guard) = gpu.lock() {
                 guard.destroy(gl_ctx);
             }
@@ -4616,5 +5369,460 @@ mod tests {
         // Switching back to Pen works cleanly
         app.apply_actions(vec![UiAction::SelectTool(0)], vp);
         assert_eq!(app.tools[app.active_tool].kind, ToolKind::Pen);
+    }
+
+    #[test]
+    fn scene_revision_tracks_delete_document_edits_and_undo_redo() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+        assert!(app.docs.len() >= 2);
+        let r0 = app.scene_revision;
+
+        // Deleting active document must bump scene revision so GPU VBO invalidates
+        app.apply_actions(vec![UiAction::DeleteDocument(0)], vp);
+        assert_ne!(app.scene_revision, r0);
+        let r1 = app.scene_revision;
+
+        // Adding a new document and switching back must bump scene revision
+        app.apply_actions(vec![UiAction::NewDocument], vp);
+        assert_ne!(app.scene_revision, r1);
+        let r2 = app.scene_revision;
+        app.apply_actions(vec![UiAction::SwitchDocument(0)], vp);
+        assert_ne!(app.scene_revision, r2);
+    }
+
+    fn percentile_ms(samples: &[f64], p: f64) -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    }
+
+    fn build_benchmark_doc(stroke_count: usize, pts_per_stroke: usize, overlap: bool) -> Document {
+        let mut doc = Document::new_blank("perf-doc", "Perf Benchmark");
+        doc.layers.clear();
+        let mut layer = Layer::new(1, "Ink");
+        for s_idx in 0..stroke_count {
+            let (ox, oy) = if overlap {
+                (
+                    ((s_idx % 10) as f32 - 5.0) * 8.0,
+                    ((s_idx / 10) as f32 % 10.0 - 5.0) * 8.0,
+                )
+            } else {
+                let cols = 50usize;
+                let row = (s_idx / cols) as f32;
+                let col = (s_idx % cols) as f32;
+                (-1600.0 + col * 64.0, -1600.0 + row * 54.0)
+            };
+            let pts: Vec<StrokePoint> = (0..pts_per_stroke)
+                .map(|i| {
+                    let t = i as f32 / (pts_per_stroke - 1).max(1) as f32;
+                    StrokePoint::from_hardware(
+                        ox + t * 56.0,
+                        oy + (t * std::f32::consts::TAU).sin() * 14.0,
+                        0.25 + 0.70 * (t * PI).sin(),
+                        None,
+                        None,
+                        i as u32 * 8,
+                    )
+                })
+                .collect();
+            let tool = match s_idx % 4 {
+                0 => ToolKind::Pen,
+                1 => ToolKind::FountainPen,
+                2 => ToolKind::Pencil,
+                _ => ToolKind::Marker,
+            };
+            let mut st = Stroke {
+                id: doc.alloc_id(),
+                tool,
+                color: [28, 34, 42, 255],
+                width: 2.8,
+                opacity: 1.0,
+                smoothing: 0.25,
+                stabilization: 0.14,
+                pressure_mapping: PressureMapping::for_tool(tool),
+                brush_params: BrushParams::for_tool(tool),
+                input_provenance: PressureProvenance::Hardware,
+                points: pts,
+                smoothed: Vec::new(),
+                render_cache: StrokeRenderCache::default(),
+            };
+            refresh_stroke_cache(&mut st);
+            layer.strokes.push(st);
+        }
+        doc.layers.push(layer);
+        doc.active_layer = 0;
+        doc
+    }
+
+    #[test]
+    fn profile_eraser_and_drawing_pipeline_latency() {
+        use crate::gpu_canvas::GpuStrokeVertex;
+
+        let workloads: &[(&str, usize, usize, bool)] = &[
+            ("empty(0)", 0, 12, false),
+            ("medium(300)", 300, 16, false),
+            ("heavy(3000)", 3000, 14, false),
+            ("dense_handwriting(1000)", 1000, 24, false),
+            ("overlapping(200)", 200, 20, true),
+            ("long_strokes(40x300pt)", 40, 300, true),
+        ];
+
+        eprintln!("=== ERASER PIPELINE PROFILE ===");
+        for &(name, count, pts, overlap) in workloads {
+            let mut app = DraftStudioApp::new(
+                Some(PathBuf::from("dummy.png")),
+                false,
+                ShowcasePreset::Default,
+                None,
+                #[cfg(target_os = "linux")]
+                None,
+                None,
+                None,
+            );
+            app.docs[0] = build_benchmark_doc(count, pts, overlap);
+            app.active_doc = 0;
+
+            let mut frame_erase_ms = Vec::with_capacity(48);
+            let mut frame_gpu_pack_ms = Vec::with_capacity(48);
+            let mut total_hits = 0usize;
+            // Measure first undo snapshot cost independently (now O(1) per stroke via Arc!)
+            let t_undo = Instant::now();
+            let _snap = app.doc().layers.clone();
+            let undo_clone_ms = t_undo.elapsed().as_secs_f64() * 1000.0;
+
+            // Measure one-time spatial hash index build at gesture start
+            let t_idx = Instant::now();
+            app.begin_eraser_session();
+            let index_build_ms = t_idx.elapsed().as_secs_f64() * 1000.0;
+
+            // Simulate 48 frames x 4 rapid pointer packets/frame sweeping across actual stroke regions
+            let mut prev = if overlap {
+                Pos2::new(-50.0, -40.0)
+            } else {
+                Pos2::new(-1600.0, -1550.0)
+            };
+            let mut staging_verts: Vec<GpuStrokeVertex> = Vec::new();
+            let mut staging_indices: Vec<u32> = Vec::new();
+            let rev_start = app.scene_revision;
+            for frame in 0..48usize {
+                let tf = Instant::now();
+                for sub in 0..4usize {
+                    let step = (frame * 4 + sub) as f32;
+                    let cur = if overlap {
+                        Pos2::new(-45.0 + (step % 48.0) * 2.5, -40.0 + (step / 48.0) * 20.0)
+                    } else {
+                        Pos2::new(-1600.0 + step * 14.0, -1550.0 + (step * 0.25).sin() * 160.0)
+                    };
+                    if app.erase_live_segment(prev, cur, 14.0) {
+                        total_hits += 1;
+                    }
+                    prev = cur;
+                }
+                let erase_dt = tf.elapsed().as_secs_f64() * 1000.0;
+                frame_erase_ms.push(erase_dt);
+                assert_eq!(
+                    app.scene_revision, rev_start,
+                    "live erasing must never trigger static GPU VBO rebuilds"
+                );
+
+                // Measure dynamic GPU buffer packing (ONLY live replacement fragments!)
+                let tg = Instant::now();
+                staging_verts.clear();
+                staging_indices.clear();
+                if let Some(ref session) = app.eraser_session {
+                    for st in &session.live_fragments {
+                        let c = &st.render_cache;
+                        if !c.valid || c.vertices.is_empty() {
+                            continue;
+                        }
+                        let bv = staging_verts.len() as u32;
+                        let col = [st.color[0], st.color[1], st.color[2], 255];
+                        for v in &c.vertices {
+                            staging_verts.push(GpuStrokeVertex {
+                                pos: v.pos,
+                                aa_dir: v.aa_dir,
+                                aa_offset: v.aa_offset,
+                                half_width: v.half_width,
+                                vertex_alpha: v.alpha,
+                                color_rgba: col,
+                            });
+                        }
+                        for &idx in &c.indices {
+                            staging_indices.push(bv + idx);
+                        }
+                    }
+                }
+                frame_gpu_pack_ms.push(tg.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            let t_commit = Instant::now();
+            app.commit_eraser_session();
+            let commit_ms = t_commit.elapsed().as_secs_f64() * 1000.0;
+
+            let avg_e = frame_erase_ms.iter().sum::<f64>() / frame_erase_ms.len() as f64;
+            let p95_e = percentile_ms(&frame_erase_ms, 0.95);
+            let p99_e = percentile_ms(&frame_erase_ms, 0.99);
+            let max_e = percentile_ms(&frame_erase_ms, 1.0);
+            let avg_g = frame_gpu_pack_ms.iter().sum::<f64>() / frame_gpu_pack_ms.len() as f64;
+            let max_g = percentile_ms(&frame_gpu_pack_ms, 1.0);
+            eprintln!(
+                "[profile-eraser] {name:<24} hits={total_hits:>3} | idx={index_build_ms:.2}ms | undo_clone={undo_clone_ms:.2}ms | commit={commit_ms:.2}ms | erase_cpu(avg={avg_e:.3} p95={p95_e:.3} p99={p99_e:.3} max={max_e:.3}ms) | dyn_gpu_pack(avg={avg_g:.3} max={max_g:.3}ms)"
+            );
+        }
+
+        eprintln!("=== DRAWING PIPELINE PROFILE (3000-stroke heavy doc, 250Hz 4pkts/frame) ===");
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        app.docs[0] = build_benchmark_doc(3000, 14, false);
+        app.active_doc = 0;
+
+        for tool in [ToolKind::Pen, ToolKind::FountainPen, ToolKind::Pencil] {
+            let slot = tool.default_slot();
+            let mut stroke = Stroke {
+                id: app.doc_mut().alloc_id(),
+                tool,
+                color: slot.color,
+                width: slot.width,
+                opacity: slot.opacity,
+                smoothing: slot.smoothing,
+                stabilization: slot.stabilization,
+                pressure_mapping: slot.pressure_mapping,
+                brush_params: slot.brush_params,
+                input_provenance: PressureProvenance::Hardware,
+                points: Vec::with_capacity(512),
+                smoothed: Vec::with_capacity(1024),
+                render_cache: StrokeRenderCache::default(),
+            };
+            let mut geom = ActiveStrokeGeometry::default();
+            let mut mesh = ActiveStrokeMeshBuilder::default();
+            let dev = TabletDeviceId("wayland:bench".to_string());
+            app.input_collector.begin_stroke(Pos2::ZERO, 10_000);
+
+            let mut ingest_ms = Vec::with_capacity(100);
+            let mut geom_ms = Vec::with_capacity(100);
+            let mut mesh_ms = Vec::with_capacity(100);
+            let mut max_tip_lag = 0.0_f32;
+
+            for frame in 0..100usize {
+                let ti = Instant::now();
+                let mut frame_pts = Vec::with_capacity(4);
+                for sub in 0..4usize {
+                    let i = (frame * 4 + sub) as u64;
+                    let ts = 10_000 + i * 4;
+                    let pos = Pos2::new(i as f32 * 4.0, (i as f32 * 0.16).sin() * 24.0);
+                    let p = (0.2 + 0.75 * (i as f32 * 0.05).sin().abs()).clamp(0.05, 1.0);
+                    let s = app.input_collector.collect_direct_hardware_sample(
+                        pos,
+                        ts,
+                        Some(p),
+                        Some(12.0),
+                        Some(-8.0),
+                        StylusTool::Pen,
+                        BackendKind::LinuxWaylandTablet,
+                        dev.clone(),
+                        None,
+                    );
+                    frame_pts.push(s.point);
+                }
+                ingest_ms.push(ti.elapsed().as_secs_f64() * 1000.0);
+
+                // Batch all 4 hardware packets into ONE incremental geometry update per frame
+                let tg = Instant::now();
+                stroke.points.extend(frame_pts);
+                geom.push_sample(
+                    &stroke.points,
+                    stroke.stabilization,
+                    stroke.smoothing,
+                    &mut stroke.smoothed,
+                );
+                geom_ms.push(tg.elapsed().as_secs_f64() * 1000.0);
+
+                if let (Some(raw_last), Some(sm_last)) =
+                    (stroke.points.last(), stroke.smoothed.last())
+                {
+                    max_tip_lag = max_tip_lag.max(raw_last.pos().distance(sm_last.pos()));
+                }
+
+                let tm = Instant::now();
+                mesh.update_active_stroke(&mut stroke, geom.committed_prefix_len(), 1.0);
+                mesh_ms.push(tm.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            let t_commit = Instant::now();
+            geom.finish(
+                &stroke.points,
+                stroke.stabilization,
+                stroke.smoothing,
+                &mut stroke.smoothed,
+            );
+            mesh.finish_active_stroke(&mut stroke, 1.0);
+            app.push_undo();
+            let commit_ms = t_commit.elapsed().as_secs_f64() * 1000.0;
+
+            eprintln!(
+                "[profile-draw]   {tool:?} | ingest_avg={:.4}ms | geom(avg={:.3} p95={:.3} max={:.3}ms) | mesh(avg={:.3} p95={:.3} max={:.3}ms) | commit+undo={:.2}ms | max_tip_lag={:.2}px",
+                ingest_ms.iter().sum::<f64>() / ingest_ms.len() as f64,
+                geom_ms.iter().sum::<f64>() / geom_ms.len() as f64,
+                percentile_ms(&geom_ms, 0.95),
+                percentile_ms(&geom_ms, 1.0),
+                mesh_ms.iter().sum::<f64>() / mesh_ms.len() as f64,
+                percentile_ms(&mesh_ms, 0.95),
+                percentile_ms(&mesh_ms, 1.0),
+                commit_ms,
+                max_tip_lag,
+            );
+        }
+    }
+
+    #[test]
+    fn live_eraser_session_preserves_z_order_multipass_splits_shapes_undo_and_zero_static_dirty() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        app.docs[0] = Document::new_blank("live-eraser-e2e", "Live Eraser E2E");
+        app.active_doc = 0;
+        let layer_idx = app.doc().active_layer;
+
+        // Add 3 strokes in known z-order: bottom (id1), middle long stroke (id2), top (id3)
+        let make_stroke = |id: u64, y: f32, col: [u8; 4]| {
+            let mut s = Stroke {
+                id,
+                tool: ToolKind::Pen,
+                color: col,
+                width: 3.0,
+                opacity: 1.0,
+                smoothing: 0.2,
+                stabilization: 0.0,
+                pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+                brush_params: BrushParams::for_tool(ToolKind::Pen),
+                input_provenance: PressureProvenance::MouseDefault,
+                points: (0..=12)
+                    .map(|i| StrokePoint::from_mouse(-120.0 + i as f32 * 20.0, y, i * 8))
+                    .collect(),
+                smoothed: Vec::new(),
+                render_cache: StrokeRenderCache::default(),
+            };
+            refresh_stroke_cache(&mut s);
+            s
+        };
+        let id_bottom = app.doc_mut().alloc_id();
+        let id_middle = app.doc_mut().alloc_id();
+        let id_top = app.doc_mut().alloc_id();
+        app.doc_mut().layers[layer_idx].strokes.push(make_stroke(
+            id_bottom,
+            -100.0,
+            [10, 10, 10, 255],
+        ));
+        app.doc_mut().layers[layer_idx].strokes.push(make_stroke(
+            id_middle,
+            0.0,
+            [200, 30, 30, 255],
+        ));
+        app.doc_mut().layers[layer_idx].strokes.push(make_stroke(
+            id_top,
+            100.0,
+            [20, 80, 200, 255],
+        ));
+
+        let sh_id = app.doc_mut().alloc_id();
+        let shape = build_shape_from_drag(
+            sh_id,
+            Pos2::new(140.0, -30.0),
+            Pos2::new(200.0, 30.0),
+            false,
+            false,
+            &app.shape_cfg,
+        );
+        app.doc_mut().layers[layer_idx].shapes.push(shape);
+
+        let rev_before = app.scene_revision;
+        assert!(app.begin_eraser_session());
+
+        // Pass 1: cut middle stroke at x = 0 -> splits into 2 live fragments
+        assert!(app.erase_live_segment(Pos2::new(0.0, -25.0), Pos2::new(0.0, 25.0), 10.0));
+        assert_eq!(
+            app.scene_revision, rev_before,
+            "no static rebuild during live erase"
+        );
+        assert_eq!(app.eraser_session.as_ref().unwrap().live_fragments.len(), 2);
+
+        // Pass 2: sweep back over the RIGHT live fragment at x = 60 in the SAME drag -> now 3 fragments!
+        assert!(app.erase_live_segment(Pos2::new(60.0, -25.0), Pos2::new(60.0, 25.0), 10.0));
+        assert_eq!(app.scene_revision, rev_before);
+        assert_eq!(app.eraser_session.as_ref().unwrap().live_fragments.len(), 3);
+
+        // Pass 3: erase the vector shape in the same drag
+        assert!(app.erase_live_segment(Pos2::new(140.0, 0.0), Pos2::new(170.0, 0.0), 10.0));
+        assert_eq!(app.scene_revision, rev_before);
+
+        // Commit on release: single scene_revision bump, single undo entry, exact z-order!
+        assert!(app.commit_eraser_session());
+        assert_ne!(app.scene_revision, rev_before);
+        assert_eq!(app.undo_stack.len(), 1);
+
+        let strokes = &app.doc().layers[layer_idx].strokes;
+        assert_eq!(strokes.len(), 5, "bottom + 3 middle fragments + top");
+        assert_eq!(
+            strokes[0].id, id_bottom,
+            "bottom stroke must stay at index 0"
+        );
+        assert_eq!(strokes[1].color, [200, 30, 30, 255]);
+        assert_eq!(strokes[2].color, [200, 30, 30, 255]);
+        assert_eq!(strokes[3].color, [200, 30, 30, 255]);
+        assert_eq!(strokes[4].id, id_top, "top stroke must stay at the end");
+        assert!(app.doc().layers[layer_idx].shapes.is_empty());
+
+        // Every committed fragment must have a valid finalized render cache & SVG outline
+        for s in strokes {
+            assert!(s.render_cache.valid);
+            assert!(!s.render_cache.outline.is_empty());
+        }
+
+        // Single undo restores original 3 strokes + 1 shape cleanly; redo re-applies cleanly
+        app.undo();
+        assert_eq!(app.doc().layers[layer_idx].strokes.len(), 3);
+        assert_eq!(app.doc().layers[layer_idx].shapes.len(), 1);
+        app.redo();
+        assert_eq!(app.doc().layers[layer_idx].strokes.len(), 5);
+        assert!(app.doc().layers[layer_idx].shapes.is_empty());
+
+        // Locked layer protection
+        app.doc_mut().layers[layer_idx].locked = true;
+        assert!(!app.erase_live_segment(Pos2::new(0.0, -100.0), Pos2::new(0.0, 100.0), 30.0));
+        assert_eq!(app.doc().layers[layer_idx].strokes.len(), 5);
+
+        // SVG export stays valid and NaN-free
+        let svg = render_svg_string(app.doc());
+        assert!(svg.contains("<svg "));
+        assert!(!svg.contains("NaN"));
     }
 }

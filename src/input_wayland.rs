@@ -65,19 +65,65 @@ where
     Some(WaylandHandles { display, surface })
 }
 
-/// Pointer/button events synthesized from native `zwp_tablet_tool_v2` frames for `raw_input_hook`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Pointer/button events synthesized from native `zwp_tablet_tool_v2` frames for `raw_input_hook`,
+/// carrying the atomic hardware pressure, tilt, tool type, device ID, and compositor timestamp
+/// emitted in the same `zwp_tablet_tool_v2::Event::Frame`.
+#[derive(Debug, Clone, PartialEq)]
 pub enum WaylandPointerAction {
     Move {
         pos: Pos2,
         timestamp_ms: u64,
+        pressure: Option<f32>,
+        tilt_x: Option<f32>,
+        tilt_y: Option<f32>,
+        tool: StylusTool,
+        device_id: TabletDeviceId,
+        tip_down: bool,
     },
     Button {
         pos: Pos2,
         button: PointerButton,
         pressed: bool,
         timestamp_ms: u64,
+        pressure: Option<f32>,
+        tilt_x: Option<f32>,
+        tilt_y: Option<f32>,
+        tool: StylusTool,
+        device_id: TabletDeviceId,
     },
+}
+
+/// Maps 32-bit Wayland compositor millisecond timestamps onto our `monotonic_ms()` clock
+/// while preserving exact millisecond spacing between high-frequency packets arriving in one frame.
+#[derive(Debug, Default)]
+struct WaylandClockSync {
+    anchor_hw_ms: Option<u32>,
+    anchor_mono_ms: u64,
+    last_mapped_ms: u64,
+}
+
+impl WaylandClockSync {
+    fn map_time(&mut self, hw_time_ms: u32, wall_mono_ms: u64) -> u64 {
+        if let Some(prev_hw) = self.anchor_hw_ms {
+            let delta = hw_time_ms.wrapping_sub(prev_hw);
+            // Re-anchor if compositor clock jumped backwards or idled > 5 seconds
+            if delta <= 5_000 {
+                let mapped = self.anchor_mono_ms.saturating_add(delta as u64);
+                // Keep within +/- 80 ms of wall monotonic clock so correlation windows stay aligned
+                if mapped.abs_diff(wall_mono_ms) <= 80 {
+                    self.anchor_hw_ms = Some(hw_time_ms);
+                    self.anchor_mono_ms = mapped;
+                    self.last_mapped_ms = mapped.max(self.last_mapped_ms);
+                    return self.last_mapped_ms;
+                }
+            }
+        }
+        let anchored = wall_mono_ms.max(self.last_mapped_ms);
+        self.anchor_hw_ms = Some(hw_time_ms);
+        self.anchor_mono_ms = anchored;
+        self.last_mapped_ms = anchored;
+        anchored
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +191,7 @@ struct WaylandTabletState {
     tools: HashMap<u32, ToolState>,
     out_tablet_events: Vec<TabletEvent>,
     out_pointer_actions: Vec<WaylandPointerAction>,
+    clock_sync: WaylandClockSync,
     any_in_proximity: bool,
     any_tip_down: bool,
 }
@@ -160,6 +207,7 @@ impl WaylandTabletState {
             tools: HashMap::new(),
             out_tablet_events: Vec::with_capacity(32),
             out_pointer_actions: Vec::with_capacity(32),
+            clock_sync: WaylandClockSync::default(),
             any_in_proximity: false,
             any_tip_down: false,
         }
@@ -513,6 +561,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandTabletState {
                 if let Some(tool) = state.tools.remove(&obj_id) {
                     if tool.on_our_surface && tool.tip_down {
                         if let Some(pos) = tool.pos {
+                            let device_id = state.tool_device_id(&tool);
                             state
                                 .out_pointer_actions
                                 .push(WaylandPointerAction::Button {
@@ -520,6 +569,15 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandTabletState {
                                     button: PointerButton::Primary,
                                     pressed: false,
                                     timestamp_ms: monotonic_ms(),
+                                    pressure: if tool.supports_pressure {
+                                        Some(0.0)
+                                    } else {
+                                        None
+                                    },
+                                    tilt_x: tool.tilt_x,
+                                    tilt_y: tool.tilt_y,
+                                    tool: tool.tool_kind,
+                                    device_id,
                                 });
                         }
                     }
@@ -629,8 +687,8 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandTabletState {
                     }
                 }
             }
-            zwp_tablet_tool_v2::Event::Frame { .. } => {
-                let now_ms = monotonic_ms();
+            zwp_tablet_tool_v2::Event::Frame { time } => {
+                let now_ms = state.clock_sync.map_time(time, monotonic_ms());
                 let Some(tool_snapshot) = state.tools.get_mut(&obj_id).map(|t| {
                     let snap = t.clone();
                     t.pending_proximity_in = false;
@@ -662,6 +720,12 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandTabletState {
                     state.out_pointer_actions.push(WaylandPointerAction::Move {
                         pos,
                         timestamp_ms: now_ms,
+                        pressure: tool_snapshot.pressure,
+                        tilt_x: tool_snapshot.tilt_x,
+                        tilt_y: tool_snapshot.tilt_y,
+                        tool: tool_snapshot.tool_kind,
+                        device_id: device_id.clone(),
+                        tip_down: tool_snapshot.tip_down,
                     });
                 }
 
@@ -674,6 +738,11 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandTabletState {
                                 button: PointerButton::Primary,
                                 pressed: true,
                                 timestamp_ms: now_ms,
+                                pressure: tool_snapshot.pressure,
+                                tilt_x: tool_snapshot.tilt_x,
+                                tilt_y: tool_snapshot.tilt_y,
+                                tool: tool_snapshot.tool_kind,
+                                device_id: device_id.clone(),
                             });
                     }
                     for &(button, pressed) in &tool_snapshot.pending_buttons {
@@ -684,6 +753,11 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandTabletState {
                                 button,
                                 pressed,
                                 timestamp_ms: now_ms,
+                                pressure: tool_snapshot.pressure,
+                                tilt_x: tool_snapshot.tilt_x,
+                                tilt_y: tool_snapshot.tilt_y,
+                                tool: tool_snapshot.tool_kind,
+                                device_id: device_id.clone(),
                             });
                     }
                     if tool_snapshot.pending_up {
@@ -694,6 +768,11 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandTabletState {
                                 button: PointerButton::Primary,
                                 pressed: false,
                                 timestamp_ms: now_ms,
+                                pressure: tool_snapshot.pressure,
+                                tilt_x: tool_snapshot.tilt_x,
+                                tilt_y: tool_snapshot.tilt_y,
+                                tool: tool_snapshot.tool_kind,
+                                device_id: device_id.clone(),
                             });
                     }
                 }
@@ -823,5 +902,26 @@ mod tests {
                 eprintln!("[wayland-tablet-v2] event: {ev:?}");
             }
         }
+    }
+
+    #[test]
+    fn wayland_clock_sync_preserves_intra_frame_deltas_and_u32_wrap() {
+        let mut sync = WaylandClockSync::default();
+        let wall = 50_000_u64;
+
+        // 6 packets arriving in the same display frame (wall clock unchanged) with 4 ms hardware spacing
+        let hw_times = [10_000_u32, 10_004, 10_008, 10_012, 10_016, 10_020];
+        let mapped: Vec<u64> = hw_times.iter().map(|&t| sync.map_time(t, wall)).collect();
+        for w in mapped.windows(2) {
+            assert_eq!(w[1] - w[0], 4, "expected exact 4ms intra-frame delta");
+        }
+
+        // Verify 32-bit wrap-around across u32::MAX stays strictly monotonic
+        let mut wrap_sync = WaylandClockSync::default();
+        let t0 = wrap_sync.map_time(u32::MAX - 4, 80_000);
+        let t1 = wrap_sync.map_time(u32::MAX, 80_004);
+        let t2 = wrap_sync.map_time(4, 80_008);
+        assert_eq!(t1 - t0, 4);
+        assert_eq!(t2 - t1, 5);
     }
 }

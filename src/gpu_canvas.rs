@@ -46,6 +46,8 @@ pub struct GpuStrokeEntry {
     pub bounds: Rect,
     pub first_index: u32,
     pub index_count: u32,
+    /// Temporarily hidden during an active live-eraser session (O(1) tombstoning without VBO rebuild).
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -326,7 +328,7 @@ pub fn cull_and_coalesce_ranges(
     let mut rendered_tris = 0usize;
 
     for e in entries {
-        if e.index_count == 0 {
+        if e.hidden || e.index_count == 0 {
             continue;
         }
         if !world_view.intersects(e.bounds) {
@@ -349,26 +351,80 @@ pub fn cull_and_coalesce_ranges(
 impl GpuCanvasRenderer {
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         let program = build_shader_program(gl)?;
-        unsafe {
-            let vao_static = gl
-                .create_vertex_array()
-                .map_err(|e| format!("create_vertex_array failed: {e}"))?;
-            let vbo_static = gl
-                .create_buffer()
-                .map_err(|e| format!("create_buffer failed: {e}"))?;
-            let ebo_static = gl
-                .create_buffer()
-                .map_err(|e| format!("create_buffer failed: {e}"))?;
+        let mut created_vaos: Vec<glow::VertexArray> = Vec::with_capacity(2);
+        let mut created_bufs: Vec<glow::Buffer> = Vec::with_capacity(4);
+        let cleanup = |vaos: &[glow::VertexArray], bufs: &[glow::Buffer]| unsafe {
+            for &v in vaos {
+                gl.delete_vertex_array(v);
+            }
+            for &b in bufs {
+                gl.delete_buffer(b);
+            }
+            gl.delete_program(program);
+        };
 
-            let vao_dynamic = gl
-                .create_vertex_array()
-                .map_err(|e| format!("create_vertex_array failed: {e}"))?;
-            let vbo_dynamic = gl
-                .create_buffer()
-                .map_err(|e| format!("create_buffer failed: {e}"))?;
-            let ebo_dynamic = gl
-                .create_buffer()
-                .map_err(|e| format!("create_buffer failed: {e}"))?;
+        unsafe {
+            let vao_static = match gl.create_vertex_array() {
+                Ok(v) => {
+                    created_vaos.push(v);
+                    v
+                }
+                Err(e) => {
+                    cleanup(&created_vaos, &created_bufs);
+                    return Err(format!("create_vertex_array failed: {e}"));
+                }
+            };
+            let vbo_static = match gl.create_buffer() {
+                Ok(b) => {
+                    created_bufs.push(b);
+                    b
+                }
+                Err(e) => {
+                    cleanup(&created_vaos, &created_bufs);
+                    return Err(format!("create_buffer failed: {e}"));
+                }
+            };
+            let ebo_static = match gl.create_buffer() {
+                Ok(b) => {
+                    created_bufs.push(b);
+                    b
+                }
+                Err(e) => {
+                    cleanup(&created_vaos, &created_bufs);
+                    return Err(format!("create_buffer failed: {e}"));
+                }
+            };
+
+            let vao_dynamic = match gl.create_vertex_array() {
+                Ok(v) => {
+                    created_vaos.push(v);
+                    v
+                }
+                Err(e) => {
+                    cleanup(&created_vaos, &created_bufs);
+                    return Err(format!("create_vertex_array failed: {e}"));
+                }
+            };
+            let vbo_dynamic = match gl.create_buffer() {
+                Ok(b) => {
+                    created_bufs.push(b);
+                    b
+                }
+                Err(e) => {
+                    cleanup(&created_vaos, &created_bufs);
+                    return Err(format!("create_buffer failed: {e}"));
+                }
+            };
+            let ebo_dynamic = match gl.create_buffer() {
+                Ok(b) => {
+                    created_bufs.push(b);
+                    b
+                }
+                Err(e) => {
+                    cleanup(&created_vaos, &created_bufs);
+                    return Err(format!("create_buffer failed: {e}"));
+                }
+            };
 
             configure_vao(gl, vao_static, vbo_static, ebo_static);
             configure_vao(gl, vao_dynamic, vbo_dynamic, ebo_dynamic);
@@ -465,6 +521,20 @@ impl GpuCanvasRenderer {
                 if !cache.valid || cache.vertices.is_empty() || cache.indices.is_empty() {
                     continue;
                 }
+                // Guard against u32 index overflow on extreme documents
+                if self
+                    .staging_verts
+                    .len()
+                    .saturating_add(cache.vertices.len())
+                    >= u32::MAX as usize
+                    || self
+                        .staging_indices
+                        .len()
+                        .saturating_add(cache.indices.len())
+                        >= (i32::MAX as usize / std::mem::size_of::<u32>())
+                {
+                    break;
+                }
                 let base_vertex = self.staging_verts.len() as u32;
                 let first_index = self.staging_indices.len() as u32;
                 let combined_op =
@@ -498,6 +568,7 @@ impl GpuCanvasRenderer {
                     bounds,
                     first_index,
                     index_count: cache.indices.len() as u32,
+                    hidden: false,
                 });
             }
             self.layers.push(batch);
@@ -535,6 +606,27 @@ impl GpuCanvasRenderer {
         self.stats.active_stroke_tris = 0;
     }
 
+    /// Hide or unhide a single committed static stroke in O(log N) without rebuilding static VBOs.
+    pub fn set_stroke_hidden(&mut self, layer_idx: usize, stroke_idx: usize, hidden: bool) {
+        if let Some(batch) = self.layers.iter_mut().find(|b| b.layer_idx == layer_idx) {
+            if let Ok(pos) = batch
+                .entries
+                .binary_search_by_key(&stroke_idx, |e| e.stroke_idx)
+            {
+                batch.entries[pos].hidden = hidden;
+            }
+        }
+    }
+
+    /// Unhide all static stroke entries across every layer (called when a live eraser drag commits).
+    pub fn clear_all_hidden(&mut self) {
+        for batch in &mut self.layers {
+            for e in &mut batch.entries {
+                e.hidden = false;
+            }
+        }
+    }
+
     /// Build a `PaintCallback` to draw all frustum-visible static strokes of `layer_idx`
     /// whose `stroke_idx` lies in `stroke_range`, preserving exact z-order with `FilledStroke`s.
     pub fn build_layer_run_paint_callback(
@@ -558,6 +650,9 @@ impl GpuCanvasRenderer {
 
         let ranges: Vec<DrawRange> = {
             let mut guard = renderer.lock().ok()?;
+            if guard.destroyed {
+                return None;
+            }
             let batch = guard.layers.iter().find(|b| b.layer_idx == layer_idx)?;
             // Binary search slice of entries matching stroke_range (entries are ordered by stroke_idx)
             let start = batch
@@ -600,6 +695,107 @@ impl GpuCanvasRenderer {
         })
     }
 
+    /// Upload and draw a small batch of dynamic GPU-mesh strokes (e.g., live split eraser fragments)
+    /// using the dedicated dynamic `STREAM_DRAW` VBO/EBO, avoiding static document VBO rebuilds.
+    pub fn build_dynamic_strokes_callback(
+        renderer: &Arc<Mutex<Self>>,
+        strokes: &[Stroke],
+        layer_opacity: f32,
+        camera: Camera,
+        viewport: Rect,
+    ) -> Option<PaintCallback> {
+        if strokes.is_empty() {
+            return None;
+        }
+        let total_indices: usize;
+        {
+            let mut guard = renderer.lock().ok()?;
+            if guard.destroyed {
+                return None;
+            }
+            guard.dynamic_verts.clear();
+            guard.dynamic_indices.clear();
+            for stroke in strokes {
+                if !is_gpu_mesh_stroke(stroke.tool)
+                    || !stroke.render_cache.valid
+                    || stroke.render_cache.vertices.is_empty()
+                    || stroke.render_cache.indices.is_empty()
+                {
+                    continue;
+                }
+                let base_vertex = guard.dynamic_verts.len() as u32;
+                let combined_op =
+                    ((stroke.opacity * layer_opacity).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let color_rgba = [
+                    stroke.color[0],
+                    stroke.color[1],
+                    stroke.color[2],
+                    combined_op,
+                ];
+                guard
+                    .dynamic_verts
+                    .reserve(stroke.render_cache.vertices.len());
+                for v in &stroke.render_cache.vertices {
+                    guard.dynamic_verts.push(GpuStrokeVertex {
+                        pos: v.pos,
+                        aa_dir: v.aa_dir,
+                        aa_offset: v.aa_offset,
+                        half_width: v.half_width,
+                        vertex_alpha: v.alpha,
+                        color_rgba,
+                    });
+                }
+                guard
+                    .dynamic_indices
+                    .reserve(stroke.render_cache.indices.len());
+                for &idx in &stroke.render_cache.indices {
+                    guard.dynamic_indices.push(base_vertex + idx);
+                }
+            }
+            total_indices = guard.dynamic_indices.len();
+            if total_indices == 0 {
+                return None;
+            }
+            guard.stats.active_stroke_tris += total_indices / 3;
+            guard.stats.last_frame_draw_calls += 1;
+        }
+
+        let renderer_arc = Arc::clone(renderer);
+        let vp_center = viewport.center();
+        let cb = egui_glow::CallbackFn::new(move |info, painter| {
+            let gl = painter.gl();
+            if let Ok(guard) = renderer_arc.lock() {
+                if guard.destroyed || guard.dynamic_indices.is_empty() {
+                    return;
+                }
+                unsafe {
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(guard.vbo_dynamic));
+                    gl.buffer_data_u8_slice(
+                        glow::ARRAY_BUFFER,
+                        slice_as_bytes(&guard.dynamic_verts),
+                        glow::STREAM_DRAW,
+                    );
+                    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(guard.ebo_dynamic));
+                    gl.buffer_data_u8_slice(
+                        glow::ELEMENT_ARRAY_BUFFER,
+                        slice_as_bytes(&guard.dynamic_indices),
+                        glow::STREAM_DRAW,
+                    );
+                }
+                let ranges = [DrawRange {
+                    first_index: 0,
+                    index_count: total_indices.min(guard.dynamic_indices.len()) as u32,
+                }];
+                guard.draw_ranges(gl, info, camera, vp_center, false, &ranges);
+            }
+        });
+
+        Some(PaintCallback {
+            rect: viewport,
+            callback: Arc::new(cb),
+        })
+    }
+
     /// Upload and draw ONLY the live `active_stroke` using the dedicated dynamic VBO/EBO.
     pub fn build_active_stroke_callback(
         renderer: &Arc<Mutex<Self>>,
@@ -627,6 +823,9 @@ impl GpuCanvasRenderer {
 
         {
             let mut guard = renderer.lock().ok()?;
+            if guard.destroyed {
+                return None;
+            }
             guard.dynamic_verts.clear();
             guard
                 .dynamic_verts
@@ -745,7 +944,17 @@ impl GpuCanvasRenderer {
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
 
+            let max_indices = if use_static {
+                self.stats.static_index_count
+            } else {
+                self.dynamic_indices.len()
+            };
+
             for r in ranges {
+                let end = (r.first_index as usize).saturating_add(r.index_count as usize);
+                if r.index_count == 0 || end > max_indices {
+                    continue;
+                }
                 let byte_offset = (r.first_index as usize * std::mem::size_of::<u32>()) as i32;
                 gl.draw_elements(
                     glow::TRIANGLES,
@@ -757,6 +966,7 @@ impl GpuCanvasRenderer {
 
             gl.bind_vertex_array(None);
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+            gl.use_program(None);
         }
     }
 }
@@ -816,6 +1026,7 @@ mod tests {
                     bounds: Rect::from_min_size(Pos2::new(x, y), egui::vec2(90.0, 90.0)),
                     first_index: idx_cursor,
                     index_count,
+                    hidden: false,
                 });
                 idx_cursor += index_count;
             }
@@ -860,5 +1071,52 @@ mod tests {
             tris_zoom,
             cull_zoom_ms
         );
+    }
+
+    #[test]
+    fn hidden_entries_are_skipped_and_split_coalesced_draw_ranges() {
+        let mut entries = vec![
+            GpuStrokeEntry {
+                stroke_idx: 0,
+                bounds: Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(20.0, 20.0)),
+                first_index: 0,
+                index_count: 30,
+                hidden: false,
+            },
+            GpuStrokeEntry {
+                stroke_idx: 1,
+                bounds: Rect::from_min_size(Pos2::new(25.0, 0.0), egui::vec2(20.0, 20.0)),
+                first_index: 30,
+                index_count: 30,
+                hidden: true, // erased live!
+            },
+            GpuStrokeEntry {
+                stroke_idx: 2,
+                bounds: Rect::from_min_size(Pos2::new(50.0, 0.0), egui::vec2(20.0, 20.0)),
+                first_index: 60,
+                index_count: 30,
+                hidden: false,
+            },
+            GpuStrokeEntry {
+                stroke_idx: 3,
+                bounds: Rect::from_min_size(Pos2::new(75.0, 0.0), egui::vec2(20.0, 20.0)),
+                first_index: 90,
+                index_count: 30,
+                hidden: false,
+            },
+        ];
+        let view = Rect::from_min_size(Pos2::new(-10.0, -10.0), egui::vec2(200.0, 200.0));
+        let (ranges, rendered, culled, tris) = cull_and_coalesce_ranges(&entries, view);
+        assert_eq!(rendered, 3);
+        assert_eq!(culled, 0);
+        assert_eq!(tris, 30);
+        assert_eq!(ranges, vec![(0, 30), (60, 60)]);
+
+        // Unhiding restores single coalesced draw call
+        entries[1].hidden = false;
+        let (ranges2, rendered2, culled2, _) = cull_and_coalesce_ranges(&entries, view);
+        assert_eq!(rendered2, 4);
+        assert_eq!(culled2, 0);
+        assert_eq!(ranges2, vec![(0, 120)]);
     }
 }

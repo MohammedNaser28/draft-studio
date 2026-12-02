@@ -201,9 +201,40 @@ pub fn evaluate_sample_response(
     }
 }
 
+/// Reference sample period (ms) at which `alpha = 0.90 - s * 0.68` applies verbatim.
+/// Other sample rates scale continuously via `1 - (1 - alpha)^(dt_ms / 8.0)` so 60 Hz and
+/// 266 Hz devices share identical physical time-constant smoothing.
+const PRESSURE_REF_DT_MS: f32 = 8.0;
+
+#[inline]
+fn dt_scaled_alpha(base_alpha: f32, dt_ms: u32) -> f32 {
+    if dt_ms == 0 {
+        return base_alpha;
+    }
+    let ratio = (dt_ms as f32 / PRESSURE_REF_DT_MS).clamp(0.15, 4.0);
+    (1.0 - (1.0 - base_alpha).powf(ratio)).clamp(0.05, 0.995)
+}
+
+/// Detect and reject isolated single-sample pressure glitches (e.g. a 1-packet hardware drop to 0
+/// or spike > 0.35 that immediately returns within 0.16 of the preceding reading) without altering
+/// intentional rapid ramps.
+#[inline]
+fn suppress_single_spike(prev_p: f32, cur_p: f32, next_p: f32) -> f32 {
+    let jump_prev = (cur_p - prev_p).abs();
+    let jump_next = (cur_p - next_p).abs();
+    let neighbor_span = (next_p - prev_p).abs();
+    if jump_prev > 0.35 && jump_next > 0.35 && neighbor_span < 0.16 {
+        0.5 * (prev_p + next_p)
+    } else {
+        cur_p
+    }
+}
+
 /// Dedicated pressure-channel low-pass smoothing (independent of spatial position smoothing).
 ///
 /// - Preserves exact `(x, y)` coordinates, tilt, timestamps, and provenance.
+/// - Timestamp-aware (`dt_scaled_alpha`) so smoothing is deterministic and frame-rate independent.
+/// - Rejects isolated single-packet hardware pressure glitches before filtering.
 /// - `bidirectional == false`: causal low-latency forward EMA suitable for live drawing.
 /// - `bidirectional == true`: zero-phase forward+backward EMA for committed strokes (no phase shift).
 pub fn smooth_pressure_channel(points: &mut [StrokePoint], amount: f32, bidirectional: bool) {
@@ -216,26 +247,157 @@ pub fn smooth_pressure_channel(points: &mut [StrokePoint], amount: f32, bidirect
         return;
     }
 
-    // alpha in [0.22, 0.90]: lower alpha = smoother pressure without deadening intentional ramps.
-    let alpha = 0.90 - s * 0.68;
+    // Reject isolated 1-sample hardware spikes/dropouts before EMA filtering
+    if s >= 0.05 && points.len() >= 3 {
+        let mut prev_raw = sanitize_pressure(points[0].pressure);
+        for i in 1..(points.len() - 1) {
+            let cur_raw = sanitize_pressure(points[i].pressure);
+            let next_raw = sanitize_pressure(points[i + 1].pressure);
+            let cleaned = suppress_single_spike(prev_raw, cur_raw, next_raw);
+            points[i].pressure = cleaned;
+            prev_raw = cur_raw;
+        }
+    }
+
+    // base_alpha in [0.22, 0.90]: lower alpha = smoother pressure without deadening intentional ramps.
+    let base_alpha = 0.90 - s * 0.68;
 
     // Forward pass (preserving endpoint 0)
     let mut p_ema = sanitize_pressure(points[0].pressure);
+    let mut prev_t = points[0].timestamp_ms;
     points[0].pressure = p_ema;
     for pt in points.iter_mut().skip(1) {
         let raw = sanitize_pressure(pt.pressure);
+        let dt = pt.timestamp_ms.saturating_sub(prev_t);
+        let alpha = dt_scaled_alpha(base_alpha, dt);
         p_ema += (raw - p_ema) * alpha;
         pt.pressure = p_ema.clamp(0.0, 1.0);
+        prev_t = pt.timestamp_ms;
     }
 
     if bidirectional {
         // Backward pass removes phase lag while anchoring the final lift-off sample cleanly.
         let last_idx = points.len() - 1;
         let mut b_ema = points[last_idx].pressure;
+        let mut next_t = points[last_idx].timestamp_ms;
         for pt in points[..last_idx].iter_mut().rev() {
+            let dt = next_t.saturating_sub(pt.timestamp_ms);
+            let alpha = dt_scaled_alpha(base_alpha, dt);
             b_ema += (pt.pressure - b_ema) * alpha;
             pt.pressure = b_ema.clamp(0.0, 1.0);
+            next_t = pt.timestamp_ms;
         }
+    }
+}
+
+/// Seeded causal forward EMA pressure smoothing for incremental active-stroke chunks.
+///
+/// When `seed_pressure` is `Some(prev)`, `points[0]` is anchored to `prev` (the exact smoothed
+/// pressure at the previous chunk's final station) so chunk seams have zero width discontinuity.
+/// Returns the smoothed pressure of the final point in `points`.
+pub fn smooth_pressure_channel_causal_seeded(
+    points: &mut [StrokePoint],
+    amount: f32,
+    seed_pressure: Option<f32>,
+) -> Option<f32> {
+    if points.is_empty() {
+        return seed_pressure;
+    }
+    let s = if amount.is_finite() {
+        amount.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if s < 0.01 {
+        let last = sanitize_pressure(points.last().unwrap().pressure);
+        return Some(last);
+    }
+
+    if s >= 0.05 && points.len() >= 3 {
+        let mut prev_raw = seed_pressure
+            .map(sanitize_pressure)
+            .unwrap_or_else(|| sanitize_pressure(points[0].pressure));
+        for i in 1..(points.len() - 1) {
+            let cur_raw = sanitize_pressure(points[i].pressure);
+            let next_raw = sanitize_pressure(points[i + 1].pressure);
+            points[i].pressure = suppress_single_spike(prev_raw, cur_raw, next_raw);
+            prev_raw = cur_raw;
+        }
+    }
+
+    let base_alpha = 0.90 - s * 0.68;
+    let mut p_ema = match seed_pressure {
+        Some(prev) => sanitize_pressure(prev),
+        None => sanitize_pressure(points[0].pressure),
+    };
+    let mut prev_t = points[0].timestamp_ms;
+    points[0].pressure = p_ema;
+    for pt in points.iter_mut().skip(1) {
+        let raw = sanitize_pressure(pt.pressure);
+        let dt = pt.timestamp_ms.saturating_sub(prev_t);
+        let alpha = dt_scaled_alpha(base_alpha, dt);
+        p_ema += (raw - p_ema) * alpha;
+        pt.pressure = p_ema.clamp(0.0, 1.0);
+        prev_t = pt.timestamp_ms;
+    }
+    Some(p_ema.clamp(0.0, 1.0))
+}
+
+/// Deterministic, frame-rate-independent pointer velocity estimator (screen px / sec).
+/// Uses a continuous-time exponential filter (`tau = 24 ms`) over real sample timestamps so
+/// 60 Hz, 120 Hz, and 266 Hz inputs yield smooth, consistent speed curves without zero-dt spikes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VelocityEstimator {
+    last_pos: Option<egui::Pos2>,
+    last_ms: u64,
+    accum_dist: f32,
+    filtered_speed: f32,
+    initialized: bool,
+}
+
+impl VelocityEstimator {
+    const TAU_MS: f32 = 24.0;
+
+    pub fn reset(&mut self, start_pos: egui::Pos2, now_ms: u64) {
+        self.last_pos = Some(start_pos);
+        self.last_ms = now_ms;
+        self.accum_dist = 0.0;
+        self.filtered_speed = 0.0;
+        self.initialized = false;
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Update with a new `(screen_pos, timestamp_ms)` sample and return smoothed speed in px/s.
+    pub fn push(&mut self, pos: egui::Pos2, now_ms: u64) -> f32 {
+        let Some(prev) = self.last_pos else {
+            self.reset(pos, now_ms);
+            return 0.0;
+        };
+        let step_dist = pos.distance(prev);
+        self.last_pos = Some(pos);
+        let dt_ms = now_ms.saturating_sub(self.last_ms);
+        if dt_ms == 0 {
+            // Multiple packets in the same millisecond: accumulate distance without dividing by 0
+            self.accum_dist += step_dist;
+            return self.filtered_speed;
+        }
+        let total_dist = self.accum_dist + step_dist;
+        self.accum_dist = 0.0;
+        self.last_ms = now_ms;
+
+        let dt_s = (dt_ms as f32) / 1000.0;
+        let inst_speed = (total_dist / dt_s).clamp(0.0, 12000.0);
+        if !self.initialized {
+            self.filtered_speed = inst_speed;
+            self.initialized = true;
+        } else {
+            let alpha = 1.0 - (-(dt_ms as f32) / Self::TAU_MS).exp();
+            self.filtered_speed += (inst_speed - self.filtered_speed) * alpha;
+        }
+        self.filtered_speed
     }
 }
 
@@ -482,5 +644,79 @@ mod tests {
             smooth_swing < raw_swing * 0.45,
             "expected strong spike damping: raw={raw_swing}, smooth={smooth_swing}"
         );
+    }
+
+    #[test]
+    fn pressure_smoothing_rejects_isolated_glitch_and_is_framerate_independent() {
+        // 1) Isolated single-sample dropout glitch (0.75 -> 0.0 -> 0.75) must be cleanly suppressed
+        let mut glitch: Vec<StrokePoint> = (0..9)
+            .map(|i| {
+                let p = if i == 4 { 0.0 } else { 0.75 };
+                StrokePoint::from_hardware(i as f32 * 5.0, 0.0, p, None, None, i * 8)
+            })
+            .collect();
+        smooth_pressure_channel(&mut glitch, 0.30, false);
+        assert!(
+            glitch[4].pressure > 0.70,
+            "isolated 1-packet dropout should be suppressed, got {}",
+            glitch[4].pressure
+        );
+
+        // 2) Step response at 60 Hz (dt=16ms) vs 250 Hz (dt=4ms) must converge to identical
+        //    pressure after equal physical time (64ms)
+        let mut pts_60hz: Vec<StrokePoint> = (0..=4)
+            .map(|i| {
+                let p = if i == 0 { 0.1 } else { 0.9 };
+                StrokePoint::from_hardware(i as f32 * 16.0, 0.0, p, None, None, i * 16)
+            })
+            .collect();
+        let mut pts_250hz: Vec<StrokePoint> = (0..=16)
+            .map(|i| {
+                let p = if i == 0 { 0.1 } else { 0.9 };
+                StrokePoint::from_hardware(i as f32 * 4.0, 0.0, p, None, None, i * 4)
+            })
+            .collect();
+
+        smooth_pressure_channel(&mut pts_60hz, 0.60, false);
+        smooth_pressure_channel(&mut pts_250hz, 0.60, false);
+        let p60 = pts_60hz.last().unwrap().pressure;
+        let p250 = pts_250hz.last().unwrap().pressure;
+        assert!(
+            (p60 - p250).abs() < 0.015,
+            "timestamp-aware pressure smoothing must be framerate-independent: 60Hz={p60}, 250Hz={p250}"
+        );
+    }
+
+    #[test]
+    fn velocity_estimator_is_framerate_independent_and_handles_zero_dt_bursts() {
+        let mut v60 = VelocityEstimator::default();
+        let mut v250 = VelocityEstimator::default();
+        v60.reset(egui::Pos2::ZERO, 1000);
+        v250.reset(egui::Pos2::ZERO, 1000);
+
+        // Constant physical speed = 1000 px/s over 160 ms
+        let mut s60 = 0.0;
+        for step in 1..=10u64 {
+            let t = 1000 + step * 16;
+            s60 = v60.push(egui::Pos2::new(step as f32 * 16.0, 0.0), t);
+        }
+        let mut s250 = 0.0;
+        for step in 1..=40u64 {
+            let t = 1000 + step * 4;
+            s250 = v250.push(egui::Pos2::new(step as f32 * 4.0, 0.0), t);
+        }
+        assert!(
+            (s60 - 1000.0).abs() < 20.0 && (s250 - 1000.0).abs() < 20.0,
+            "velocity estimator must converge cleanly: s60={s60}, s250={s250}"
+        );
+        assert!((s60 - s250).abs() < 10.0);
+
+        // Zero-dt burst packets must accumulate distance instead of dividing by zero
+        let mut v_burst = VelocityEstimator::default();
+        v_burst.reset(egui::Pos2::ZERO, 5000);
+        let s_same_ms = v_burst.push(egui::Pos2::new(4.0, 0.0), 5000);
+        assert!(s_same_ms.is_finite());
+        let s_next_ms = v_burst.push(egui::Pos2::new(8.0, 0.0), 5008);
+        assert!((s_next_ms - 1000.0).abs() < 25.0);
     }
 }

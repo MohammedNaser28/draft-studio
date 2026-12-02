@@ -1,5 +1,5 @@
 use crate::model::{PressureMapping, PressureProvenance, StrokePoint, ToolKind};
-use crate::pressure::velocity_to_simulated_pressure;
+use crate::pressure::{velocity_to_simulated_pressure, VelocityEstimator};
 use egui::Pos2;
 use std::collections::VecDeque;
 
@@ -226,8 +226,10 @@ pub struct InputCollector {
     eraser_active: bool,
     /// True if the in-progress stroke has received genuine hardware stylus samples.
     stroke_has_hardware: bool,
-    /// Previous screen position & timestamp for optional mouse-only velocity taper.
-    last_mouse_sample: Option<(Pos2, u64)>,
+    /// Deterministic, frame-rate-independent velocity estimator for optional mouse-only taper.
+    mouse_velocity: VelocityEstimator,
+    /// Active primary touch contact ID (prevents multi-touch/palm contacts from corrupting strokes).
+    active_touch_id: Option<u64>,
     /// Start timestamp of current stroke (ms).
     stroke_start_ms: u64,
 }
@@ -237,8 +239,8 @@ impl InputCollector {
     pub const CORRELATION_WINDOW_MS: u64 = 120;
     /// Window (ms) during which X11 XI2 suppresses duplicate `evdev` samples.
     pub const XI2_DEDUP_HOLD_MS: u64 = 250;
-    /// Maximum buffered high-frequency hardware samples kept for intra-frame correlation.
-    const MAX_RECENT_SAMPLES: usize = 64;
+    /// Maximum buffered high-frequency hardware samples kept for intra-frame correlation (500 Hz safe).
+    const MAX_RECENT_SAMPLES: usize = 128;
 
     pub fn new(backends: Vec<Box<dyn TabletBackend>>) -> Self {
         Self::new_with_session(backends, "Desktop")
@@ -261,7 +263,8 @@ impl InputCollector {
             backend_note: None,
             eraser_active: false,
             stroke_has_hardware: false,
-            last_mouse_sample: None,
+            mouse_velocity: VelocityEstimator::default(),
+            active_touch_id: None,
             stroke_start_ms: 0,
         }
     }
@@ -448,12 +451,55 @@ impl InputCollector {
         false
     }
 
+    /// Optional passthrough for `egui::Event::Touch { id, phase, force, .. }`.
+    /// Tracks a single primary touch contact so multi-touch/palm events never corrupt active strokes,
+    /// and never invents pressure when `force` is `None`.
+    pub fn ingest_egui_touch_event(
+        &mut self,
+        touch_id: u64,
+        phase: egui::TouchPhase,
+        force: Option<f32>,
+        now_ms: u64,
+        window_focused: bool,
+    ) {
+        if !window_focused {
+            self.active_touch_id = None;
+            return;
+        }
+        match phase {
+            egui::TouchPhase::Start => {
+                if self.active_touch_id.is_none() {
+                    self.active_touch_id = Some(touch_id);
+                }
+            }
+            egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                if self.active_touch_id == Some(touch_id) {
+                    self.active_touch_id = None;
+                }
+                return;
+            }
+            egui::TouchPhase::Move => {}
+        }
+        if self.active_touch_id.is_some() && self.active_touch_id != Some(touch_id) {
+            return;
+        }
+        if let Some(f) = force {
+            if f.is_finite() {
+                self.ingest_egui_touch_force(f, now_ms, window_focused);
+            }
+        }
+    }
+
+    pub fn active_touch_id(&self) -> Option<u64> {
+        self.active_touch_id
+    }
+
     /// Optional passthrough for `egui::Event::Touch { force: Some(f) }`.
     pub fn ingest_egui_touch_force(&mut self, force: f32, now_ms: u64, window_focused: bool) {
         if !window_focused {
             return;
         }
-        // Do not override active XI2/evdev hardware stylus samples.
+        // Do not override active XI2/evdev/Wayland hardware stylus samples.
         if let Some(ref s) = self.latest_sample {
             if s.backend > BackendKind::EguiTouch
                 && now_ms.saturating_sub(s.timestamp_ms) <= Self::CORRELATION_WINDOW_MS
@@ -481,12 +527,85 @@ impl InputCollector {
     pub fn begin_stroke(&mut self, screen_pos: Pos2, now_ms: u64) {
         self.stroke_start_ms = now_ms;
         self.stroke_has_hardware = false;
-        self.last_mouse_sample = Some((screen_pos, now_ms));
+        self.mouse_velocity.reset(screen_pos, now_ms);
     }
 
     pub fn end_stroke(&mut self) {
-        self.last_mouse_sample = None;
+        self.mouse_velocity.clear();
         self.stroke_has_hardware = false;
+    }
+
+    /// Construct a `CollectedSample` directly from an atomic hardware-bundled pointer packet
+    /// (e.g., native Wayland `zwp_tablet_tool_v2::Event::Frame`), avoiding re-correlation loss.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_direct_hardware_sample(
+        &mut self,
+        world_pos: Pos2,
+        timestamp_ms: u64,
+        pressure: Option<f32>,
+        tilt_x: Option<f32>,
+        tilt_y: Option<f32>,
+        tool: StylusTool,
+        backend: BackendKind,
+        device_id: TabletDeviceId,
+        pointer_id: Option<u64>,
+    ) -> CollectedSample {
+        let rel_ms = timestamp_ms.saturating_sub(self.stroke_start_ms) as u32;
+        let source = match (backend, tool) {
+            (BackendKind::EguiTouch, _) => InputSource::Touch,
+            (_, StylusTool::Eraser) => InputSource::StylusEraser,
+            _ => InputSource::StylusPen,
+        };
+        if let Some(raw_p) = pressure {
+            self.stroke_has_hardware = true;
+            let pt =
+                StrokePoint::from_hardware(world_pos.x, world_pos.y, raw_p, tilt_x, tilt_y, rel_ms);
+            let sample = InputSample {
+                position: world_pos,
+                timestamp_ms,
+                raw_pressure: Some(pt.pressure),
+                tilt_x,
+                tilt_y,
+                pointer_id,
+                device_id: Some(device_id.clone()),
+                source,
+                backend,
+                provenance: PressureProvenance::Hardware,
+            };
+            CollectedSample {
+                sample,
+                point: pt,
+                source_backend: backend,
+                stylus_tool: tool,
+                device_id: Some(device_id),
+            }
+        } else {
+            let mut pt = StrokePoint::from_mouse(world_pos.x, world_pos.y, rel_ms);
+            if let (Some(tx), Some(ty)) = (tilt_x, tilt_y) {
+                pt.tilt_x = tx.clamp(-90.0, 90.0);
+                pt.tilt_y = ty.clamp(-90.0, 90.0);
+                pt.has_tilt = true;
+            }
+            let sample = InputSample {
+                position: world_pos,
+                timestamp_ms,
+                raw_pressure: None,
+                tilt_x,
+                tilt_y,
+                pointer_id,
+                device_id: Some(device_id.clone()),
+                source,
+                backend,
+                provenance: PressureProvenance::MouseDefault,
+            };
+            CollectedSample {
+                sample,
+                point: pt,
+                source_backend: backend,
+                stylus_tool: tool,
+                device_id: Some(device_id),
+            }
+        }
     }
 
     /// Look up or linearly interpolate a correlated hardware sample at `target_ms`.
@@ -628,14 +747,10 @@ impl InputCollector {
 
         // 2) Mouse / default pointer path
         let mut pt = StrokePoint::from_mouse(world_pos.x, world_pos.y, rel_ms);
-        if mapping.simulate_mouse_velocity {
-            if let Some((prev_sp, prev_ms)) = self.last_mouse_sample {
-                let dt_s = (now_ms.saturating_sub(prev_ms).max(4) as f32) / 1000.0;
-                let speed = screen_pos.distance(prev_sp) / dt_s;
-                pt.set_simulated_pressure(velocity_to_simulated_pressure(speed));
-            }
+        let speed = self.mouse_velocity.push(screen_pos, now_ms);
+        if mapping.simulate_mouse_velocity && speed > 0.0 {
+            pt.set_simulated_pressure(velocity_to_simulated_pressure(speed));
         }
-        self.last_mouse_sample = Some((screen_pos, now_ms));
 
         let sample = InputSample {
             position: world_pos,
@@ -1047,5 +1162,128 @@ mod tests {
         assert_eq!(collected.point.pressure, 1.0);
         assert_eq!(collected.sample.raw_pressure, None);
         assert_eq!(collected.sample.source, InputSource::Mouse);
+    }
+
+    #[test]
+    fn direct_hardware_packet_and_multitouch_gating_preserve_metadata_without_inventing_data() {
+        let mut collector = InputCollector::mouse_only();
+        collector.begin_stroke(Pos2::ZERO, 1000);
+
+        // 1) Direct hardware packet with pressure & no tilt: never invents tilt
+        let dev = TabletDeviceId("wayland:tablet-1".to_string());
+        let p1 = collector.collect_direct_hardware_sample(
+            Pos2::new(12.0, 24.0),
+            1004,
+            Some(0.62),
+            None,
+            None,
+            StylusTool::Pen,
+            BackendKind::LinuxWaylandTablet,
+            dev.clone(),
+            None,
+        );
+        assert_eq!(p1.point.provenance, PressureProvenance::Hardware);
+        assert!((p1.point.pressure - 0.62).abs() < 1e-5);
+        assert!(!p1.point.has_tilt);
+        assert_eq!(p1.point.timestamp_ms, 4);
+        assert_eq!(p1.sample.tilt_x, None);
+
+        // 2) Direct hardware packet without pressure: never invents hardware pressure
+        let p2 = collector.collect_direct_hardware_sample(
+            Pos2::new(20.0, 30.0),
+            1008,
+            None,
+            Some(15.0),
+            Some(-10.0),
+            StylusTool::Pen,
+            BackendKind::LinuxWaylandTablet,
+            dev,
+            None,
+        );
+        assert_eq!(p2.point.provenance, PressureProvenance::MouseDefault);
+        assert_eq!(p2.sample.raw_pressure, None);
+        assert!(p2.point.has_tilt);
+        assert!((p2.point.tilt_x - 15.0).abs() < 1e-5);
+
+        // 3) Multi-touch gating: secondary resting palm touch never overrides primary touch force
+        collector.ingest_egui_touch_event(1, egui::TouchPhase::Start, Some(0.8), 2000, true);
+        assert_eq!(collector.active_touch_id(), Some(1));
+        collector.ingest_egui_touch_event(2, egui::TouchPhase::Start, Some(0.1), 2002, true);
+        assert_eq!(collector.active_touch_id(), Some(1));
+        assert!((collector.live_pressure(2005).unwrap() - 0.8).abs() < 1e-5);
+        collector.ingest_egui_touch_event(1, egui::TouchPhase::End, None, 2010, true);
+        assert_eq!(collector.active_touch_id(), None);
+    }
+
+    #[test]
+    fn benchmark_input_engine_266hz_stream_latency() {
+        use crate::brush::ActiveStrokeMeshBuilder;
+        use crate::geometry::ActiveStrokeGeometry;
+        use crate::model::{BrushParams, Stroke, StrokeRenderCache};
+        use std::time::Instant;
+
+        let mut collector = InputCollector::mouse_only();
+        let dev = TabletDeviceId("wayland:bench-tablet".to_string());
+        let mut stroke = Stroke {
+            id: 4242,
+            tool: ToolKind::FountainPen,
+            color: [28, 34, 42, 255],
+            width: 5.0,
+            opacity: 1.0,
+            smoothing: 0.28,
+            stabilization: 0.14,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::FountainPen),
+            brush_params: BrushParams::for_tool(ToolKind::FountainPen),
+            input_provenance: PressureProvenance::Hardware,
+            points: Vec::with_capacity(600),
+            smoothed: Vec::with_capacity(1200),
+            render_cache: StrokeRenderCache::default(),
+        };
+        let mut geom = ActiveStrokeGeometry::default();
+        let mut mesh = ActiveStrokeMeshBuilder::default();
+
+        collector.begin_stroke(Pos2::ZERO, 10_000);
+        let t0 = Instant::now();
+        // Simulate 500 high-rate 250 Hz stylus packets (~2 seconds of continuous fast drawing)
+        for i in 0..500u64 {
+            let ts = 10_000 + i * 4;
+            let x = i as f32 * 3.2;
+            let y = (i as f32 * 0.18).sin() * 28.0;
+            let p = (0.15 + 0.80 * (i as f32 * 0.05).sin().abs()).clamp(0.05, 1.0);
+            let sample = collector.collect_direct_hardware_sample(
+                Pos2::new(x, y),
+                ts,
+                Some(p),
+                Some(-18.0 + (i as f32 * 0.07).sin() * 14.0),
+                Some(10.0),
+                StylusTool::Pen,
+                BackendKind::LinuxWaylandTablet,
+                dev.clone(),
+                None,
+            );
+            stroke.points.push(sample.point);
+            geom.push_sample(
+                &stroke.points,
+                stroke.stabilization,
+                stroke.smoothing,
+                &mut stroke.smoothed,
+            );
+            // Update mesh every 4 packets (~60 Hz display cadence while ingesting 250 Hz packets)
+            if i % 4 == 3 || i == 499 {
+                mesh.update_active_stroke(&mut stroke, geom.committed_prefix_len(), 1.0);
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let per_frame_ms = elapsed_ms / 125.0;
+        eprintln!(
+            "[bench-input] 500x 250Hz stylus packets (125 display frames): total={elapsed_ms:.2} ms ({per_frame_ms:.3} ms/frame, {} verts)",
+            stroke.render_cache.vertices.len()
+        );
+        assert_eq!(stroke.points.len(), 500);
+        assert!(stroke.render_cache.valid && !stroke.render_cache.vertices.is_empty());
+        assert!(
+            per_frame_ms < 4.0,
+            "input-to-mesh per-frame latency too high: {per_frame_ms:.3} ms"
+        );
     }
 }
