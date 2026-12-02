@@ -65,7 +65,8 @@ pub mod metrics {
     pub const PILL_BTN_HEIGHT: f32 = 26.0;
     pub const ICON_LABEL_GAP: f32 = 6.0;
     pub const SEPARATOR_HEIGHT: f32 = 16.0;
-    pub const TOOL_WHEEL_SIZE: f32 = 228.0;
+    pub const TOOL_WHEEL_SIZE: f32 = 272.0;
+    pub const TOOL_WHEEL_WIDTH: f32 = 286.0;
     pub const DRAWER_WIDTH: f32 = 244.0;
     pub const SETTINGS_WIDTH: f32 = 286.0;
     pub const COLOR_POPOVER_WIDTH: f32 = 282.0;
@@ -271,6 +272,7 @@ impl Theme {
             style.spacing.button_padding = padding::PILL_BUTTON;
             style.spacing.interact_size.y = metrics::PILL_BTN_HEIGHT;
             style.spacing.slider_rail_height = 4.0;
+            style.interaction.tooltip_delay = 0.12;
         });
 
         // Guarantee consistent 1.0-physical-pixel analytical feathering for egui shapes & polylines

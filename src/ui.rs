@@ -248,7 +248,18 @@ pub fn draw_top_left_bar(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = space::SM;
 
-                        if vector_icon_button(
+                        if screen.width() >= 960.0 {
+                            if icon_text_pill_button(
+                                ui,
+                                theme,
+                                VectorIcon::Gallery,
+                                "Gallery",
+                                PillState::Idle,
+                                "Open sketch gallery",
+                            ) {
+                                actions.push(UiAction::OpenGallery);
+                            }
+                        } else if vector_icon_button(
                             ui,
                             theme,
                             VectorIcon::Gallery,
@@ -504,8 +515,9 @@ pub fn draw_tool_wheel(
     actions: &mut Vec<UiAction>,
 ) {
     let screen = ctx.screen_rect();
-    let wheel_w = 244.0_f32;
+    let wheel_w = metrics::TOOL_WHEEL_WIDTH;
     let wheel_h = metrics::TOOL_WHEEL_SIZE;
+    let props_w = 248.0_f32;
     let est_props_h = if shapes_active || selected_shape.is_some() {
         286.0
     } else {
@@ -519,10 +531,10 @@ pub fn draw_tool_wheel(
         .order(Order::Foreground)
         .show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(wheel_w, wheel_h), Sense::hover());
-            let center = Pos2::new(rect.min.x + 108.0, rect.center().y);
-            let outer_r = 102.0_f32;
-            let ring_r = 73.5_f32;
-            let hub_r = 32.0_f32;
+            let center = Pos2::new(rect.min.x + 130.0, rect.min.y + 140.0);
+            let outer_r = 126.0_f32;
+            let ring_r = 91.0_f32;
+            let hub_r = 34.0_f32;
             let painter = ui.painter();
 
             // Subtle shadow + frosted wheel disc
@@ -531,8 +543,8 @@ pub fn draw_tool_wheel(
             painter.circle_stroke(center, outer_r, EguiStroke::new(1.0_f32, theme.border));
             painter.circle_stroke(center, ring_r, EguiStroke::new(1.0_f32, theme.divider));
 
-            // 9 balanced radial tool slots
-            let slot_r = 18.5_f32;
+            // 9 balanced radial tool slots with unmistakable icons + always-visible micro-labels
+            let slot_r = 25.0_f32;
             let slot_count = tools.len() as f32;
             for (i, slot) in tools.iter().enumerate() {
                 let angle =
@@ -540,7 +552,7 @@ pub fn draw_tool_wheel(
                 let is_active = !shapes_active && i == active_tool;
                 let anim =
                     ctx.animate_bool_with_time(Id::new(("tool_slot_anim", i)), is_active, 0.14);
-                let radial = ring_r + anim * 3.0;
+                let radial = ring_r + anim * 2.5;
                 let pos = Pos2::new(
                     center.x + radial * angle.cos(),
                     center.y + radial * angle.sin(),
@@ -554,26 +566,54 @@ pub fn draw_tool_wheel(
                 } else if hovered {
                     theme.surface_alt
                 } else {
-                    Color32::TRANSPARENT
+                    Color32::from_rgba_unmultiplied(
+                        theme.surface_alt.r(),
+                        theme.surface_alt.g(),
+                        theme.surface_alt.b(),
+                        115,
+                    )
                 };
 
                 painter.circle_filled(pos, slot_r, bg);
                 if is_active {
                     painter.circle_stroke(pos, slot_r, EguiStroke::new(1.8_f32, theme.accent));
                 } else if hovered {
-                    painter.circle_stroke(pos, slot_r, EguiStroke::new(1.0_f32, theme.border));
+                    painter.circle_stroke(
+                        pos,
+                        slot_r,
+                        EguiStroke::new(1.1_f32, theme.accent_border),
+                    );
+                } else {
+                    painter.circle_stroke(pos, slot_r, EguiStroke::new(0.8_f32, theme.divider));
                 }
 
+                let glyph_ink = if is_active { theme.accent } else { theme.text };
                 draw_tool_glyph(
                     painter,
-                    pos,
+                    pos + Vec2::new(0.0, -6.5),
                     slot.kind,
-                    if is_active { theme.accent } else { theme.text },
+                    glyph_ink,
                     slot.color32(),
                 );
 
+                // Crisp always-visible tool label so users recognize every tool without hovering
+                let label_col = if is_active {
+                    theme.accent
+                } else if hovered {
+                    theme.text
+                } else {
+                    theme.text_muted
+                };
+                painter.text(
+                    pos + Vec2::new(0.0, 12.2),
+                    Align2::CENTER_CENTER,
+                    slot.kind.label(),
+                    FontId::proportional(9.0),
+                    label_col,
+                );
+
                 if anim > 0.05 {
-                    let pip_r = outer_r - 5.5;
+                    let pip_r = outer_r - 5.0;
                     let pip_pos = Pos2::new(
                         center.x + pip_r * angle.cos(),
                         center.y + pip_r * angle.sin(),
@@ -592,18 +632,22 @@ pub fn draw_tool_wheel(
                 ));
             }
 
-            // Dedicated Shapes Category Satellite Orb (preserves 8-slot wheel balance!)
-            let shapes_anim =
-                ctx.animate_bool_with_time(Id::new("shapes_orb_anim"), shapes_active, 0.15);
-            let orb_r = 22.0_f32 + shapes_anim * 1.2;
-            let orb_pos = Pos2::new(rect.max.x - 24.0, rect.min.y + 30.0);
-            let orb_hit = Rect::from_center_size(orb_pos, Vec2::splat(orb_r * 2.1));
-            let orb_resp = ui.interact(orb_hit, Id::new("shapes_category_orb"), Sense::click());
+            // Dedicated Labeled Shapes Satellite Pill (immediately clear without hovering)
+            let pill_size = Vec2::new(82.0, 30.0);
+            let pill_rect = Rect::from_min_size(
+                Pos2::new(rect.max.x - pill_size.x, rect.min.y + 4.0),
+                pill_size,
+            );
+            let orb_resp = ui.interact(pill_rect, Id::new("shapes_category_orb"), Sense::click());
 
-            painter.circle_filled(orb_pos + Vec2::new(0.0, 3.0), orb_r + 1.0, theme.shadow_sm);
-            painter.circle_filled(
-                orb_pos,
-                orb_r,
+            painter.rect_filled(
+                pill_rect.translate(Vec2::new(0.0, 3.0)),
+                15.0,
+                theme.shadow_sm,
+            );
+            painter.rect_filled(
+                pill_rect,
+                15.0,
                 if shapes_active {
                     theme.surface
                 } else if orb_resp.hovered() {
@@ -613,12 +657,17 @@ pub fn draw_tool_wheel(
                 },
             );
             if shapes_active {
-                painter.circle_filled(orb_pos, orb_r - 1.0, theme.accent_soft);
-                painter.circle_stroke(orb_pos, orb_r, EguiStroke::new(1.9_f32, theme.accent));
+                painter.rect_filled(pill_rect.shrink(1.0), 14.0, theme.accent_soft);
+                painter.rect_stroke(
+                    pill_rect,
+                    15.0,
+                    EguiStroke::new(1.8_f32, theme.accent),
+                    egui::StrokeKind::Inside,
+                );
             } else {
-                painter.circle_stroke(
-                    orb_pos,
-                    orb_r,
+                painter.rect_stroke(
+                    pill_rect,
+                    15.0,
                     EguiStroke::new(
                         1.0_f32,
                         if orb_resp.hovered() {
@@ -627,38 +676,49 @@ pub fn draw_tool_wheel(
                             theme.border
                         },
                     ),
+                    egui::StrokeKind::Inside,
                 );
             }
 
-            // Show the currently selected shape's crisp vector icon inside the Shapes orb
+            let shapes_ink = if shapes_active {
+                theme.accent
+            } else {
+                theme.text
+            };
             draw_shape_kind_glyph(
                 painter,
-                orb_pos,
+                Pos2::new(pill_rect.min.x + 15.0, pill_rect.center().y),
                 shape_cfg.active_kind,
-                10.0,
-                if shapes_active {
-                    theme.accent
-                } else {
-                    theme.text
-                },
+                6.8,
+                shapes_ink,
                 if shape_cfg.fill_enabled {
                     Some(shape_cfg.fill_color32())
                 } else {
                     None
                 },
             );
-
-            // Tiny corner pip indicating expandable 3x3 picker
-            let dot_pos = orb_pos + Vec2::new(orb_r * 0.62, orb_r * 0.62);
-            painter.circle_filled(
-                dot_pos,
-                3.2,
-                if show_shape_picker || shapes_active {
-                    theme.accent
-                } else {
-                    theme.text_muted
-                },
+            painter.text(
+                Pos2::new(pill_rect.min.x + 26.0, pill_rect.center().y),
+                Align2::LEFT_CENTER,
+                "Shapes",
+                FontId::proportional(11.0),
+                shapes_ink,
             );
+            // Tiny chevron indicating expandable 3x3 picker
+            let chev_c = Pos2::new(pill_rect.max.x - 10.5, pill_rect.center().y + 0.5);
+            let chev_col = if show_shape_picker || shapes_active {
+                theme.accent
+            } else {
+                theme.text_muted
+            };
+            painter.add(Shape::line(
+                vec![
+                    chev_c + Vec2::new(-3.0, -1.5),
+                    chev_c + Vec2::new(0.0, 2.0),
+                    chev_c + Vec2::new(3.0, -1.5),
+                ],
+                EguiStroke::new(1.3_f32, chev_col),
+            ));
 
             if orb_resp.clicked() {
                 if shapes_active {
@@ -719,21 +779,29 @@ pub fn draw_tool_wheel(
                 EguiStroke::new(1.2_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 160)),
             );
 
+            let luma = 0.299 * active_col.r() as f32
+                + 0.587 * active_col.g() as f32
+                + 0.114 * active_col.b() as f32;
+            let hub_txt = if luma > 155.0 {
+                Color32::from_rgb(28, 32, 38)
+            } else {
+                Color32::from_rgb(248, 248, 248)
+            };
             if hub_resp.hovered() {
-                let luma = 0.299 * active_col.r() as f32
-                    + 0.587 * active_col.g() as f32
-                    + 0.114 * active_col.b() as f32;
-                let txt = if luma > 155.0 {
-                    Color32::from_rgb(28, 32, 38)
-                } else {
-                    Color32::from_rgb(248, 248, 248)
-                };
                 painter.text(
                     center,
                     Align2::CENTER_CENTER,
                     color_hex(active_col),
                     FontId::monospace(9.5),
-                    txt,
+                    hub_txt,
+                );
+            } else {
+                painter.text(
+                    center,
+                    Align2::CENTER_CENTER,
+                    "Color",
+                    FontId::proportional(10.0),
+                    Color32::from_rgba_unmultiplied(hub_txt.r(), hub_txt.g(), hub_txt.b(), 215),
                 );
             }
 
@@ -751,7 +819,7 @@ pub fn draw_tool_wheel(
                 draw_shape_properties_card(
                     ui,
                     theme,
-                    wheel_w - 28.0,
+                    props_w,
                     shape_cfg,
                     shape_color_target,
                     show_shape_picker,
@@ -761,7 +829,7 @@ pub fn draw_tool_wheel(
                 draw_selected_shape_properties_card(
                     ui,
                     theme,
-                    wheel_w - 28.0,
+                    props_w,
                     insp,
                     shape_color_target,
                     actions,
@@ -770,7 +838,7 @@ pub fn draw_tool_wheel(
                 draw_selection_summary_card(
                     ui,
                     theme,
-                    wheel_w - 28.0,
+                    props_w,
                     selection,
                     tools[active_tool].color32(),
                     actions,
@@ -779,7 +847,7 @@ pub fn draw_tool_wheel(
                 draw_brush_properties_card(
                     ui,
                     theme,
-                    wheel_w - 28.0,
+                    props_w,
                     &mut tools[active_tool],
                     show_brush_dynamics,
                     tablet,
@@ -966,8 +1034,8 @@ pub fn draw_brush_dynamics_popover(
     let popover_w = 278.0_f32;
     let max_h = (screen.height() - 128.0).clamp(360.0, 680.0);
     let top = clamp_panel_top(screen, (screen.height() - max_h) * 0.44, max_h);
-    let left =
-        (space::LG + 244.0 + space::MD).min((screen.max.x - popover_w - space::LG).max(space::LG));
+    let left = (space::LG + metrics::TOOL_WHEEL_WIDTH + space::MD)
+        .min((screen.max.x - popover_w - space::LG).max(space::LG));
 
     Area::new(Id::new("brush_dynamics_popover"))
         .fixed_pos(Pos2::new(left, top))
@@ -2144,7 +2212,7 @@ pub fn draw_shape_picker_popover(
     let popover_w = 246.0_f32;
     let est_h = 266.0_f32;
     let top = clamp_panel_top(screen, (screen.height() - est_h - 140.0) * 0.44, est_h);
-    let left = (space::LG + 244.0 + space::MD - (1.0 - anim) * 8.0)
+    let left = (space::LG + metrics::TOOL_WHEEL_WIDTH + space::MD - (1.0 - anim) * 8.0)
         .min((screen.max.x - popover_w - space::LG).max(space::LG));
 
     Area::new(Id::new("floating_shape_picker"))
@@ -2264,7 +2332,7 @@ pub fn draw_color_wheel_popover(
     let screen = ctx.screen_rect();
     let est_h = 372.0;
     let top = clamp_panel_top(screen, (screen.height() - est_h) * 0.44, est_h);
-    let left = (space::LG + 244.0 + space::MD)
+    let left = (space::LG + metrics::TOOL_WHEEL_WIDTH + space::MD)
         .min((screen.max.x - metrics::COLOR_POPOVER_WIDTH - space::LG).max(space::LG));
 
     Area::new(Id::new("studio_color_wheel_popover"))
@@ -3631,37 +3699,47 @@ fn draw_shape_kind_glyph(
 // --- Custom vector UI icons ---
 
 fn draw_vector_icon(painter: &Painter, c: Pos2, icon: VectorIcon, col: Color32) {
-    let s = EguiStroke::new(1.5_f32, col);
+    let s = EguiStroke::new(1.55_f32, col);
+    let soft = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 44);
     match icon {
         VectorIcon::Gallery => {
-            for dx in [-3.5_f32, 3.5] {
-                for dy in [-3.5_f32, 3.5] {
-                    let r = Rect::from_center_size(c + Vec2::new(dx, dy), Vec2::splat(4.5));
-                    painter.rect_stroke(r, 1.2, s, egui::StrokeKind::Middle);
+            for dx in [-3.4_f32, 3.4] {
+                for dy in [-3.4_f32, 3.4] {
+                    let r = Rect::from_center_size(c + Vec2::new(dx, dy), Vec2::splat(4.6));
+                    painter.rect_filled(r, 1.3, soft);
+                    painter.rect_stroke(r, 1.3, EguiStroke::new(1.3_f32, col), egui::StrokeKind::Middle);
                 }
             }
         }
         VectorIcon::Undo => {
             let pts = vec![
-                c + Vec2::new(4.5, 4.0),
-                c + Vec2::new(5.0, -0.5),
-                c + Vec2::new(1.5, -3.5),
-                c + Vec2::new(-4.5, -3.0),
+                c + Vec2::new(5.0, 4.2),
+                c + Vec2::new(5.2, -0.4),
+                c + Vec2::new(1.8, -3.2),
+                c + Vec2::new(-3.2, -3.0),
             ];
-            painter.add(Shape::line(pts, s));
-            painter.line_segment([c + Vec2::new(-5.0, -3.0), c + Vec2::new(-1.5, -6.0)], s);
-            painter.line_segment([c + Vec2::new(-5.0, -3.0), c + Vec2::new(-1.5, 0.2)], s);
+            painter.add(Shape::line(pts, EguiStroke::new(1.7_f32, col)));
+            let head = vec![
+                c + Vec2::new(-6.0, -3.0),
+                c + Vec2::new(-1.8, -6.2),
+                c + Vec2::new(-1.8, 0.2),
+            ];
+            painter.add(Shape::convex_polygon(head, col, EguiStroke::NONE));
         }
         VectorIcon::Redo => {
             let pts = vec![
-                c + Vec2::new(-4.5, 4.0),
-                c + Vec2::new(-5.0, -0.5),
-                c + Vec2::new(-1.5, -3.5),
-                c + Vec2::new(4.5, -3.0),
+                c + Vec2::new(-5.0, 4.2),
+                c + Vec2::new(-5.2, -0.4),
+                c + Vec2::new(-1.8, -3.2),
+                c + Vec2::new(3.2, -3.0),
             ];
-            painter.add(Shape::line(pts, s));
-            painter.line_segment([c + Vec2::new(5.0, -3.0), c + Vec2::new(1.5, -6.0)], s);
-            painter.line_segment([c + Vec2::new(5.0, -3.0), c + Vec2::new(1.5, 0.2)], s);
+            painter.add(Shape::line(pts, EguiStroke::new(1.7_f32, col)));
+            let head = vec![
+                c + Vec2::new(6.0, -3.0),
+                c + Vec2::new(1.8, -6.2),
+                c + Vec2::new(1.8, 0.2),
+            ];
+            painter.add(Shape::convex_polygon(head, col, EguiStroke::NONE));
         }
         VectorIcon::Plus => {
             painter.line_segment([c + Vec2::new(-4.5, 0.0), c + Vec2::new(4.5, 0.0)], s);
@@ -3675,107 +3753,183 @@ fn draw_vector_icon(painter: &Painter, c: Pos2, icon: VectorIcon, col: Color32) 
             painter.line_segment([c + Vec2::new(4.0, -4.0), c + Vec2::new(-4.0, 4.0)], s);
         }
         VectorIcon::Gear => {
-            painter.circle_stroke(c, 3.0, s);
-            painter.circle_stroke(c, 5.4, EguiStroke::new(1.2_f32, col));
+            painter.circle_filled(c, 5.2, soft);
+            painter.circle_stroke(c, 5.2, EguiStroke::new(1.4_f32, col));
+            painter.circle_stroke(c, 2.3, EguiStroke::new(1.4_f32, col));
             for i in 0..8 {
                 let a = (i as f32 / 8.0) * std::f32::consts::TAU;
-                let p0 = c + Vec2::new(a.cos() * 5.2, a.sin() * 5.2);
+                let p0 = c + Vec2::new(a.cos() * 5.0, a.sin() * 5.0);
                 let p1 = c + Vec2::new(a.cos() * 7.2, a.sin() * 7.2);
-                painter.line_segment([p0, p1], EguiStroke::new(1.5_f32, col));
+                painter.line_segment([p0, p1], EguiStroke::new(1.8_f32, col));
             }
         }
         VectorIcon::EyeOpen => {
             let top = vec![
-                c + Vec2::new(-6.0, 0.0),
-                c + Vec2::new(-2.5, -3.5),
-                c + Vec2::new(2.5, -3.5),
-                c + Vec2::new(6.0, 0.0),
+                c + Vec2::new(-6.2, 0.0),
+                c + Vec2::new(-2.6, -3.8),
+                c + Vec2::new(2.6, -3.8),
+                c + Vec2::new(6.2, 0.0),
             ];
             let bot = vec![
-                c + Vec2::new(-6.0, 0.0),
-                c + Vec2::new(-2.5, 3.5),
-                c + Vec2::new(2.5, 3.5),
-                c + Vec2::new(6.0, 0.0),
+                c + Vec2::new(-6.2, 0.0),
+                c + Vec2::new(-2.6, 3.8),
+                c + Vec2::new(2.6, 3.8),
+                c + Vec2::new(6.2, 0.0),
             ];
-            painter.add(Shape::line(top, EguiStroke::new(1.3_f32, col)));
-            painter.add(Shape::line(bot, EguiStroke::new(1.3_f32, col)));
-            painter.circle_filled(c, 2.0, col);
+            painter.add(Shape::line(top, EguiStroke::new(1.35_f32, col)));
+            painter.add(Shape::line(bot, EguiStroke::new(1.35_f32, col)));
+            painter.circle_filled(c, 2.2, col);
         }
         VectorIcon::EyeClosed => {
+            // Closed eyelid arc + clear diagonal hidden slash
+            let lid = vec![
+                c + Vec2::new(-5.8, -0.5),
+                c + Vec2::new(-2.4, 2.5),
+                c + Vec2::new(2.4, 2.5),
+                c + Vec2::new(5.8, -0.5),
+            ];
+            painter.add(Shape::line(lid, EguiStroke::new(1.3_f32, col)));
             painter.line_segment(
-                [c + Vec2::new(-5.5, 0.0), c + Vec2::new(5.5, 0.0)],
-                EguiStroke::new(1.3_f32, col),
-            );
-            painter.line_segment(
-                [c + Vec2::new(-4.0, -4.0), c + Vec2::new(4.0, 4.0)],
-                EguiStroke::new(1.3_f32, col),
+                [c + Vec2::new(-5.0, 4.4), c + Vec2::new(5.0, -4.4)],
+                EguiStroke::new(1.5_f32, col),
             );
         }
         VectorIcon::Locked => {
-            let body = Rect::from_center_size(c + Vec2::new(0.0, 2.0), Vec2::new(8.0, 6.0));
-            painter.rect_filled(body, 1.5, col);
+            let body = Rect::from_center_size(c + Vec2::new(0.0, 2.2), Vec2::new(8.6, 6.4));
+            painter.rect_filled(body, 1.6, col);
             let shackle = vec![
-                c + Vec2::new(-2.5, -1.0),
-                c + Vec2::new(-2.5, -4.0),
-                c + Vec2::new(0.0, -5.2),
-                c + Vec2::new(2.5, -4.0),
-                c + Vec2::new(2.5, -1.0),
+                c + Vec2::new(-2.6, -0.8),
+                c + Vec2::new(-2.6, -4.0),
+                c + Vec2::new(0.0, -5.4),
+                c + Vec2::new(2.6, -4.0),
+                c + Vec2::new(2.6, -0.8),
             ];
-            painter.add(Shape::line(shackle, EguiStroke::new(1.3_f32, col)));
+            painter.add(Shape::line(shackle, EguiStroke::new(1.5_f32, col)));
         }
         VectorIcon::Unlocked => {
-            let body = Rect::from_center_size(c + Vec2::new(0.0, 2.0), Vec2::new(8.0, 6.0));
+            let body = Rect::from_center_size(c + Vec2::new(0.0, 2.2), Vec2::new(8.6, 6.4));
+            painter.rect_filled(body, 1.6, soft);
             painter.rect_stroke(
                 body,
-                1.5,
-                EguiStroke::new(1.2_f32, col),
+                1.6,
+                EguiStroke::new(1.25_f32, col),
                 egui::StrokeKind::Middle,
             );
             let shackle = vec![
-                c + Vec2::new(-2.5, -1.0),
-                c + Vec2::new(-2.5, -4.2),
-                c + Vec2::new(0.0, -5.4),
-                c + Vec2::new(2.5, -4.2),
+                c + Vec2::new(-2.6, -0.8),
+                c + Vec2::new(-2.6, -4.3),
+                c + Vec2::new(0.0, -5.6),
+                c + Vec2::new(2.6, -4.3),
             ];
-            painter.add(Shape::line(shackle, EguiStroke::new(1.2_f32, col)));
+            painter.add(Shape::line(shackle, EguiStroke::new(1.3_f32, col)));
         }
         VectorIcon::ArrowUp => {
             painter.line_segment([c + Vec2::new(0.0, 4.5), c + Vec2::new(0.0, -4.5)], s);
-            painter.line_segment([c + Vec2::new(0.0, -4.5), c + Vec2::new(-3.5, -1.0)], s);
-            painter.line_segment([c + Vec2::new(0.0, -4.5), c + Vec2::new(3.5, -1.0)], s);
+            painter.line_segment([c + Vec2::new(0.0, -4.5), c + Vec2::new(-3.6, -0.8)], s);
+            painter.line_segment([c + Vec2::new(0.0, -4.5), c + Vec2::new(3.6, -0.8)], s);
         }
         VectorIcon::ArrowDown => {
             painter.line_segment([c + Vec2::new(0.0, -4.5), c + Vec2::new(0.0, 4.5)], s);
-            painter.line_segment([c + Vec2::new(0.0, 4.5), c + Vec2::new(-3.5, 1.0)], s);
-            painter.line_segment([c + Vec2::new(0.0, 4.5), c + Vec2::new(3.5, 1.0)], s);
+            painter.line_segment([c + Vec2::new(0.0, 4.5), c + Vec2::new(-3.6, 0.8)], s);
+            painter.line_segment([c + Vec2::new(0.0, 4.5), c + Vec2::new(3.6, 0.8)], s);
         }
         VectorIcon::Duplicate => {
             let r1 = Rect::from_center_size(c + Vec2::new(-1.8, -1.8), Vec2::splat(7.0));
             let r2 = Rect::from_center_size(c + Vec2::new(1.8, 1.8), Vec2::splat(7.0));
+            painter.rect_filled(r2, 1.2, soft);
             painter.rect_stroke(
                 r1,
                 1.2,
-                EguiStroke::new(1.2_f32, col),
+                EguiStroke::new(1.25_f32, col),
                 egui::StrokeKind::Middle,
             );
             painter.rect_stroke(
                 r2,
                 1.2,
-                EguiStroke::new(1.2_f32, col),
+                EguiStroke::new(1.25_f32, col),
                 egui::StrokeKind::Middle,
             );
         }
         VectorIcon::Trash => {
-            painter.line_segment([c + Vec2::new(-5.0, -3.5), c + Vec2::new(5.0, -3.5)], s);
-            let body = Rect::from_center_size(c + Vec2::new(0.0, 1.5), Vec2::new(7.5, 8.0));
+            painter.line_segment([c + Vec2::new(-5.2, -3.4), c + Vec2::new(5.2, -3.4)], s);
+            painter.line_segment([c + Vec2::new(-2.0, -5.2), c + Vec2::new(2.0, -5.2)], s);
+            let body = Rect::from_center_size(c + Vec2::new(0.0, 1.4), Vec2::new(7.6, 8.0));
+            painter.rect_filled(body, 1.2, soft);
             painter.rect_stroke(
                 body,
                 1.2,
-                EguiStroke::new(1.2_f32, col),
+                EguiStroke::new(1.25_f32, col),
                 egui::StrokeKind::Middle,
+            );
+            painter.line_segment(
+                [c + Vec2::new(-1.6, -1.0), c + Vec2::new(-1.6, 3.8)],
+                EguiStroke::new(1.0_f32, col),
+            );
+            painter.line_segment(
+                [c + Vec2::new(1.6, -1.0), c + Vec2::new(1.6, 3.8)],
+                EguiStroke::new(1.0_f32, col),
             );
         }
     }
+}
+
+fn icon_text_pill_button(
+    ui: &mut Ui,
+    theme: &Theme,
+    icon: VectorIcon,
+    label: &str,
+    state: PillState,
+    tooltip: &str,
+) -> bool {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        TypeRole::ToolbarLabel.font_id(),
+        theme.text,
+    );
+    let desired = Vec2::new(22.0 + galley.size().x + 14.0, metrics::PILL_BTN_HEIGHT);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let (fill, border, col) = match state {
+        PillState::Primary => (theme.accent, EguiStroke::NONE, Color32::WHITE),
+        PillState::Active => (
+            theme.accent_soft,
+            EguiStroke::new(1.0_f32, theme.accent_border),
+            theme.accent,
+        ),
+        PillState::Idle => (
+            if resp.hovered() {
+                theme.surface_alt
+            } else {
+                Color32::TRANSPARENT
+            },
+            EguiStroke::NONE,
+            theme.text,
+        ),
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, radius::MD as f32, fill);
+    }
+    if border != EguiStroke::NONE {
+        ui.painter()
+            .rect_stroke(rect, radius::MD as f32, border, egui::StrokeKind::Inside);
+    }
+    draw_vector_icon(
+        ui.painter(),
+        Pos2::new(rect.min.x + 13.0, rect.center().y),
+        icon,
+        col,
+    );
+    ui.painter().text(
+        Pos2::new(rect.min.x + 25.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        TypeRole::ToolbarLabel.font_id(),
+        col,
+    );
+    let clicked = resp.clicked();
+    if !tooltip.is_empty() {
+        resp.on_hover_text(tooltip);
+    }
+    clicked
 }
 
 fn vector_icon_button(
@@ -3846,108 +4000,266 @@ fn small_layer_icon_button(ui: &mut Ui, icon: VectorIcon, col: Color32, tooltip:
 // --- Custom vector tool glyphs inside the Tool Wheel ---
 
 fn draw_tool_glyph(painter: &Painter, c: Pos2, kind: ToolKind, ink: Color32, swatch: Color32) {
-    let s = EguiStroke::new(1.6_f32, ink);
+    let s = EguiStroke::new(1.35_f32, ink);
+    let ink_soft = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 36);
+    let swatch_soft = Color32::from_rgba_unmultiplied(swatch.r(), swatch.g(), swatch.b(), 150);
     match kind {
         ToolKind::Pen => {
-            // Clean precision round-tip pen barrel + fine point
-            let tip = c + Vec2::new(-6.0, 6.2);
-            let collar_a = c + Vec2::new(-3.2, 1.0);
-            let collar_b = c + Vec2::new(-1.0, 3.2);
-            let top_a = c + Vec2::new(3.8, -6.4);
-            let top_b = c + Vec2::new(6.4, -3.8);
-            painter.add(Shape::line(
-                vec![tip, collar_a, top_a, top_b, collar_b, tip],
-                s,
-            ));
-            painter.line_segment([collar_a, collar_b], s);
-            painter.circle_filled(tip, 1.8, swatch);
+            // Fineliner pen: sleek filled barrel + metal collar + sharp tip + smooth ink tail
+            let barrel = vec![
+                c + Vec2::new(-2.8, 0.2),
+                c + Vec2::new(4.2, -6.8),
+                c + Vec2::new(7.2, -3.8),
+                c + Vec2::new(0.2, 3.2),
+            ];
+            painter.add(Shape::convex_polygon(barrel, ink, EguiStroke::NONE));
+            let cone = vec![
+                c + Vec2::new(-6.2, 6.4),
+                c + Vec2::new(-2.8, 0.2),
+                c + Vec2::new(0.2, 3.2),
+            ];
+            painter.add(Shape::convex_polygon(cone, ink_soft, s));
+            // Subtle white highlight strip on barrel
+            painter.line_segment(
+                [c + Vec2::new(0.6, -1.6), c + Vec2::new(4.6, -5.6)],
+                EguiStroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 165)),
+            );
+            // Smooth ink flourish from the nib
+            let trail = vec![
+                c + Vec2::new(-6.4, 6.5),
+                c + Vec2::new(-3.2, 7.6),
+                c + Vec2::new(0.6, 6.2),
+                c + Vec2::new(4.8, 7.0),
+            ];
+            painter.add(Shape::line(trail, EguiStroke::new(1.7_f32, swatch)));
         }
         ToolKind::FountainPen => {
-            let pts = vec![
-                c + Vec2::new(0.0, -9.0),
-                c + Vec2::new(5.2, -0.5),
-                c + Vec2::new(3.0, 5.8),
-                c + Vec2::new(-3.0, 5.8),
-                c + Vec2::new(-5.2, -0.5),
-                c + Vec2::new(0.0, -9.0),
+            // Classic split calligraphy nib with filled spade body, center slit, breather hole & collar
+            let nib = vec![
+                c + Vec2::new(0.0, -8.2),
+                c + Vec2::new(5.4, -0.4),
+                c + Vec2::new(3.1, 4.6),
+                c + Vec2::new(-3.1, 4.6),
+                c + Vec2::new(-5.4, -0.4),
             ];
-            painter.add(Shape::line(pts, s));
-            painter.line_segment([c + Vec2::new(0.0, -8.2), c + Vec2::new(0.0, -0.8)], s);
-            painter.circle_filled(c + Vec2::new(0.0, 0.2), 1.6, swatch);
+            painter.add(Shape::convex_polygon(nib, ink_soft, s));
+            // Base collar band
+            let collar = Rect::from_center_size(c + Vec2::new(0.0, 6.4), Vec2::new(7.2, 2.8));
+            painter.rect_filled(collar, 0.8, ink);
+            // Center nib slit + ink breather hole
+            painter.line_segment([c + Vec2::new(0.0, -7.6), c + Vec2::new(0.0, -0.4)], s);
+            painter.circle_filled(c + Vec2::new(0.0, 0.2), 1.9, swatch);
         }
         ToolKind::Pencil => {
-            let tip = c + Vec2::new(-6.5, 6.0);
-            let p1 = c + Vec2::new(3.8, -7.8);
-            let p2 = c + Vec2::new(7.8, -4.6);
-            let p3 = c + Vec2::new(-2.4, 9.0);
-            painter.add(Shape::line(vec![tip, p1, p2, p3, tip], s));
-            painter.circle_filled(tip, 1.5, swatch);
+            // Unmistakable classic wood pencil: pink eraser, silver ferrule, tinted barrel, warm wood cone, graphite tip
+            let tip = c + Vec2::new(-7.4, 6.8);
+            let w1 = c + Vec2::new(-4.8, 1.6);
+            let w2 = c + Vec2::new(-1.8, 4.6);
+            let f1 = c + Vec2::new(2.0, -5.2);
+            let f2 = c + Vec2::new(5.0, -2.2);
+            let e1 = c + Vec2::new(3.8, -7.0);
+            let e2 = c + Vec2::new(6.8, -4.0);
+            let e3 = c + Vec2::new(5.0, -8.2);
+            let e4 = c + Vec2::new(8.0, -5.2);
+
+            // Warm wood cone
+            painter.add(Shape::convex_polygon(
+                vec![tip, w1, w2],
+                Color32::from_rgb(232, 198, 148),
+                EguiStroke::new(1.1_f32, ink),
+            ));
+            // Graphite lead point
+            painter.add(Shape::convex_polygon(
+                vec![
+                    tip,
+                    tip.lerp(w1, 0.36),
+                    tip.lerp(w2, 0.36),
+                ],
+                ink,
+                EguiStroke::NONE,
+            ));
+            // Painted body shaft
+            painter.add(Shape::convex_polygon(
+                vec![w1, f1, f2, w2],
+                Color32::from_rgb(234, 178, 72),
+                EguiStroke::new(1.15_f32, ink),
+            ));
+            // Metal ferrule
+            painter.add(Shape::convex_polygon(
+                vec![f1, e1, e2, f2],
+                Color32::from_rgb(184, 190, 198),
+                EguiStroke::new(1.0_f32, ink),
+            ));
+            // Pink eraser cap
+            painter.add(Shape::convex_polygon(
+                vec![e1, e3, e4, e2],
+                Color32::from_rgb(232, 142, 148),
+                EguiStroke::new(1.0_f32, ink),
+            ));
         }
         ToolKind::Marker => {
-            let rect = Rect::from_center_size(c + Vec2::new(0.0, 0.5), Vec2::new(9.5, 11.0));
-            painter.rect_filled(
-                rect.shrink(2.0),
-                2.0,
-                Color32::from_rgba_unmultiplied(swatch.r(), swatch.g(), swatch.b(), 160),
-            );
-            painter.rect_stroke(rect, 2.5, s, egui::StrokeKind::Middle);
-            painter.line_segment([c + Vec2::new(-4.8, -5.2), c + Vec2::new(4.8, -8.0)], s);
+            // Broad chisel-tip highlighter/marker + translucent colored swath underneath
+            let swath = vec![
+                c + Vec2::new(-7.4, 7.6),
+                c + Vec2::new(6.8, 7.6),
+                c + Vec2::new(8.0, 4.4),
+                c + Vec2::new(-6.2, 4.4),
+            ];
+            painter.add(Shape::convex_polygon(swath, swatch_soft, EguiStroke::NONE));
+            // Chunky angled marker body
+            let body = vec![
+                c + Vec2::new(-3.4, 0.4),
+                c + Vec2::new(2.2, -7.8),
+                c + Vec2::new(7.4, -4.2),
+                c + Vec2::new(1.8, 4.0),
+            ];
+            painter.add(Shape::convex_polygon(body, ink_soft, s));
+            // Colored chisel felt tip
+            let chisel = vec![
+                c + Vec2::new(-5.8, 4.8),
+                c + Vec2::new(-3.2, 0.6),
+                c + Vec2::new(1.4, 3.8),
+                c + Vec2::new(-1.8, 6.2),
+            ];
+            painter.add(Shape::convex_polygon(
+                chisel,
+                Color32::from_rgba_unmultiplied(swatch.r(), swatch.g(), swatch.b(), 210),
+                EguiStroke::new(1.1_f32, ink),
+            ));
         }
         ToolKind::Airbrush => {
+            // Soft layered mist cloud + angled spray nozzle fanning fine droplets
+            let cloud = c + Vec2::new(2.4, -0.8);
             painter.circle_filled(
-                c,
-                6.2,
-                Color32::from_rgba_unmultiplied(swatch.r(), swatch.g(), swatch.b(), 90),
+                cloud,
+                7.0,
+                Color32::from_rgba_unmultiplied(swatch.r(), swatch.g(), swatch.b(), 52),
             );
+            painter.circle_filled(
+                cloud,
+                4.4,
+                Color32::from_rgba_unmultiplied(swatch.r(), swatch.g(), swatch.b(), 95),
+            );
+            // Spray nozzle on bottom-left
+            let nozzle = vec![
+                c + Vec2::new(-8.0, 5.2),
+                c + Vec2::new(-3.8, 1.0),
+                c + Vec2::new(-1.6, 3.2),
+                c + Vec2::new(-5.8, 7.4),
+            ];
+            painter.add(Shape::convex_polygon(nozzle, ink, EguiStroke::NONE));
+            // Mist droplets fanning from nozzle tip
             for (dx, dy, r) in [
-                (0.0, 0.0, 2.1),
-                (-5.2, -3.5, 1.3),
-                (5.2, -3.0, 1.3),
-                (-4.2, 4.7, 1.2),
-                (4.6, 4.3, 1.2),
-                (0.4, -6.3, 1.1),
+                (-0.4, -0.4, 1.4),
+                (2.2, -3.2, 1.3),
+                (3.4, 0.0, 1.25),
+                (5.6, -4.4, 1.05),
+                (6.2, -1.2, 1.0),
+                (4.6, 2.8, 1.05),
+                (0.2, -4.8, 1.0),
             ] {
                 painter.circle_filled(c + Vec2::new(dx, dy), r, ink);
             }
         }
         ToolKind::FilledStroke => {
-            let poly = vec![
-                c + Vec2::new(-6.5, -2.0),
-                c + Vec2::new(1.0, -6.8),
-                c + Vec2::new(7.2, -0.4),
-                c + Vec2::new(3.6, 6.8),
-                c + Vec2::new(-5.5, 5.0),
+            // Unmistakable tilted paint bucket pouring a colored droplet
+            let bucket = vec![
+                c + Vec2::new(-6.8, -1.0),
+                c + Vec2::new(-0.8, -7.0),
+                c + Vec2::new(5.4, -0.8),
+                c + Vec2::new(-0.6, 5.2),
             ];
+            painter.add(Shape::convex_polygon(bucket, ink_soft, s));
+            // Colored paint fill inside lower half of bucket
+            let liquid = vec![
+                c + Vec2::new(-4.8, 1.0),
+                c + Vec2::new(3.2, 1.0),
+                c + Vec2::new(-0.6, 4.8),
+            ];
+            painter.add(Shape::convex_polygon(liquid, swatch_soft, EguiStroke::NONE));
+            // Bucket handle arc
+            painter.line_segment(
+                [c + Vec2::new(-3.2, -4.6), c + Vec2::new(-0.6, -2.0)],
+                EguiStroke::new(1.3_f32, ink),
+            );
+            // Pouring paint droplet on right
+            let drop_top = c + Vec2::new(6.2, 0.2);
+            let drop_c = c + Vec2::new(6.2, 4.6);
             painter.add(Shape::convex_polygon(
-                poly,
-                Color32::from_rgba_unmultiplied(swatch.r(), swatch.g(), swatch.b(), 150),
-                s,
+                vec![
+                    drop_top,
+                    drop_c + Vec2::new(2.4, -0.4),
+                    drop_c + Vec2::new(-2.4, -0.4),
+                ],
+                swatch,
+                EguiStroke::NONE,
             ));
+            painter.circle_filled(drop_c, 2.4, swatch);
         }
         ToolKind::WirePen => {
-            painter.line_segment([c + Vec2::new(-7.5, 5.2), c + Vec2::new(7.5, -5.8)], s);
-            painter.circle_filled(c + Vec2::new(-7.5, 5.2), 2.1, swatch);
-            painter.circle_filled(c + Vec2::new(7.5, -5.8), 2.1, swatch);
-            painter.circle_stroke(c + Vec2::new(0.0, -0.3), 4.0, EguiStroke::new(1.2_f32, ink));
+            // Precision CAD uniform vector hairline with endpoint anchor squares & technical crosshair
+            let p0 = c + Vec2::new(-7.4, 5.4);
+            let p1 = c + Vec2::new(7.4, -5.4);
+            painter.line_segment([p0, p1], EguiStroke::new(1.5_f32, ink));
+            // Crisp hollow vector control nodes at endpoints
+            for pt in [p0, p1] {
+                let node = Rect::from_center_size(pt, Vec2::splat(4.4));
+                painter.rect_filled(node, 0.6, Color32::WHITE);
+                painter.rect_stroke(node, 0.6, EguiStroke::new(1.3_f32, swatch), egui::StrokeKind::Middle);
+            }
+            // Precision midpoint crosshair reticle
+            painter.circle_stroke(c, 3.6, EguiStroke::new(1.1_f32, ink));
+            painter.line_segment(
+                [c + Vec2::new(-5.2, 0.0), c + Vec2::new(-2.0, 0.0)],
+                EguiStroke::new(1.0_f32, ink),
+            );
+            painter.line_segment(
+                [c + Vec2::new(2.0, 0.0), c + Vec2::new(5.2, 0.0)],
+                EguiStroke::new(1.0_f32, ink),
+            );
         }
         ToolKind::Select => {
-            let pts = vec![
-                c + Vec2::new(-4.8, -7.2),
-                c + Vec2::new(-4.8, 5.2),
-                c + Vec2::new(-1.0, 2.4),
-                c + Vec2::new(2.2, 7.4),
-                c + Vec2::new(4.6, 6.0),
-                c + Vec2::new(1.6, 0.8),
-                c + Vec2::new(6.0, -0.1),
-                c + Vec2::new(-4.8, -7.2),
+            // Crisp filled pointer cursor + subtle selection marquee corner
+            let arrow_main = vec![
+                c + Vec2::new(-5.4, -7.4),
+                c + Vec2::new(-5.4, 4.6),
+                c + Vec2::new(-1.4, 1.6),
+                c + Vec2::new(4.2, -0.2),
             ];
-            painter.add(Shape::line(pts, s));
+            painter.add(Shape::convex_polygon(arrow_main, ink, EguiStroke::NONE));
+            painter.line_segment(
+                [c + Vec2::new(-1.6, 1.2), c + Vec2::new(1.4, 6.8)],
+                EguiStroke::new(2.2_f32, ink),
+            );
+            // Marquee corner badge at bottom-right
+            let m = EguiStroke::new(1.2_f32, Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 145));
+            painter.line_segment([c + Vec2::new(3.2, 6.8), c + Vec2::new(7.4, 6.8)], m);
+            painter.line_segment([c + Vec2::new(7.4, 2.8), c + Vec2::new(7.4, 6.8)], m);
         }
         ToolKind::Slice => {
-            painter.line_segment([c + Vec2::new(-7.5, 0.0), c + Vec2::new(-1.8, 0.0)], s);
-            painter.line_segment([c + Vec2::new(1.8, 0.0), c + Vec2::new(7.5, 0.0)], s);
+            // Unmistakable cutter blade slicing a horizontal stroke cleanly in two
             painter.line_segment(
-                [c + Vec2::new(-3.8, -6.5), c + Vec2::new(3.8, 6.5)],
+                [c + Vec2::new(-8.0, 1.2), c + Vec2::new(-2.4, 1.2)],
+                EguiStroke::new(2.0_f32, ink),
+            );
+            painter.line_segment(
+                [c + Vec2::new(2.4, -1.2), c + Vec2::new(8.0, -1.2)],
+                EguiStroke::new(2.0_f32, ink),
+            );
+            // Sharp angled blade + bold coral slice line
+            let blade = vec![
+                c + Vec2::new(-1.2, -7.6),
+                c + Vec2::new(2.2, -6.2),
+                c + Vec2::new(0.2, 0.4),
+                c + Vec2::new(-2.6, -1.2),
+            ];
+            painter.add(Shape::convex_polygon(
+                blade,
+                Color32::from_rgba_unmultiplied(224, 90, 71, 65),
+                EguiStroke::new(1.1_f32, Color32::from_rgb(224, 90, 71)),
+            ));
+            painter.line_segment(
+                [c + Vec2::new(-3.6, -7.0), c + Vec2::new(3.6, 7.2)],
                 EguiStroke::new(2.0_f32, Color32::from_rgb(224, 90, 71)),
             );
         }
