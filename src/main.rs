@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod brush;
 mod canvas;
@@ -159,6 +161,43 @@ fn main() -> eframe::Result<()> {
         multisampling: 4,
         ..Default::default()
     };
+
+    #[cfg(target_os = "windows")]
+    {
+        use eframe::egui_wgpu::{wgpu, WgpuSetup, WgpuSetupCreateNew};
+        use std::sync::Arc;
+
+        native_options.renderer = eframe::Renderer::Wgpu;
+        let mut setup = WgpuSetupCreateNew::default();
+        setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+            let compatible = |a: &&wgpu::Adapter| {
+                surface.map_or(true, |s| a.is_surface_supported(s))
+            };
+            let priority = |dt: wgpu::DeviceType| match dt {
+                wgpu::DeviceType::DiscreteGpu => 0,
+                wgpu::DeviceType::IntegratedGpu => 1,
+                wgpu::DeviceType::VirtualGpu => 2,
+                wgpu::DeviceType::Other => 3,
+                wgpu::DeviceType::Cpu => 4,
+            };
+            adapters
+                .iter()
+                .filter(compatible)
+                .min_by_key(|a| priority(a.get_info().device_type))
+                .cloned()
+                .ok_or_else(|| {
+                    let names: Vec<String> = adapters
+                        .iter()
+                        .map(|a| {
+                            let info = a.get_info();
+                            format!("{} ({:?}, {:?})", info.name, info.device_type, info.backend)
+                        })
+                        .collect();
+                    format!("No compatible wgpu adapter found (available: {names:?})")
+                })
+        }));
+        native_options.wgpu_options.wgpu_setup = WgpuSetup::CreateNew(setup);
+    }
 
     #[cfg(target_os = "macos")]
     if is_screenshot {

@@ -1,4 +1,4 @@
-name: Build & Release (Linux & macOS)
+name: Build & Release (Linux, macOS & Windows)
 
 on:
   push:
@@ -225,9 +225,63 @@ jobs:
             ${{ steps.package.outputs.checksum_path }}
           if-no-files-found: error
 
+  windows-zip:
+    name: Windows Portable ZIP (x86_64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package Windows ZIP
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          } else {
+            $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          }
+
+          $zipName = "Draft-Studio-$version-windows-x86_64.zip"
+          $stageDir = "build/Draft-Studio"
+          if (Test-Path build) { Remove-Item -Recurse -Force build }
+          New-Item -ItemType Directory -Path $stageDir | Out-Null
+
+          Copy-Item "target/release/draft-studio.exe" "$stageDir/Draft Studio.exe"
+          Compress-Archive -Path "$stageDir/*" -DestinationPath "build/$zipName" -Force
+
+          $hash = (Get-FileHash "build/$zipName" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zipName" | Out-File -FilePath "build/$zipName.sha256" -Encoding ascii -NoNewline
+
+          "zip_path=build/$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "checksum_path=build/$zipName.sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Upload Windows ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Draft-Studio-Windows-ZIP
+          path: |
+            ${{ steps.package.outputs.zip_path }}
+            ${{ steps.package.outputs.checksum_path }}
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: [linux-appimage, macos-dmg]
+    needs: [linux-appimage, macos-dmg, windows-zip]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
 
