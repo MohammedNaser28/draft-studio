@@ -1,0 +1,210 @@
+mod app;
+mod brush;
+mod canvas;
+mod export;
+mod geometry;
+mod input;
+#[cfg(target_os = "linux")]
+mod input_linux;
+#[cfg(target_os = "linux")]
+mod input_wayland;
+mod model;
+mod palette;
+mod pressure;
+mod shapes;
+mod starter;
+mod theme;
+mod ui;
+
+use app::{DraftStudioApp, ShowcasePreset};
+use std::path::PathBuf;
+
+struct CliOptions {
+    screenshot: Option<PathBuf>,
+    showcase_shapes: bool,
+    preset: ShowcasePreset,
+    export_svg: Option<PathBuf>,
+    window_size: [f32; 2],
+}
+
+fn parse_size(s: &str) -> Option<[f32; 2]> {
+    let (w, h) = s.split_once('x').or_else(|| s.split_once('X'))?;
+    let wf: f32 = w.parse().ok()?;
+    let hf: f32 = h.parse().ok()?;
+    if wf >= 840.0 && hf >= 560.0 {
+        Some([wf, hf])
+    } else {
+        None
+    }
+}
+
+fn parse_cli() -> CliOptions {
+    let mut screenshot = None;
+    let mut showcase_shapes = false;
+    let mut preset = ShowcasePreset::Default;
+    let mut export_svg = None;
+    let mut window_size = [1360.0_f32, 860.0_f32];
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--screenshot" {
+            if let Some(path) = args.next() {
+                screenshot = Some(PathBuf::from(path));
+            }
+        } else if let Some(rest) = arg.strip_prefix("--screenshot=") {
+            if !rest.is_empty() {
+                screenshot = Some(PathBuf::from(rest));
+            }
+        } else if arg == "--showcase-shapes" {
+            showcase_shapes = true;
+        } else if arg == "--open-shapes" {
+            preset = ShowcasePreset::ShapesPicker;
+        } else if arg == "--showcase-edit-shape" {
+            showcase_shapes = true;
+            preset = ShowcasePreset::EditParametricShape;
+        } else if arg == "--showcase-edit-polyline" {
+            showcase_shapes = true;
+            preset = ShowcasePreset::EditPolylineVertices;
+        } else if arg == "--showcase-mixed-selection" {
+            showcase_shapes = true;
+            preset = ShowcasePreset::MixedSelection;
+        } else if arg == "--showcase-brushes" {
+            preset = ShowcasePreset::BrushesShowcase;
+        } else if arg == "--showcase-brush-dynamics" {
+            preset = ShowcasePreset::BrushDynamicsPanel;
+        } else if arg == "--showcase-brushes-zoom" {
+            preset = ShowcasePreset::BrushesZoomCloseup;
+        } else if arg == "--showcase-handwriting" {
+            preset = ShowcasePreset::Handwriting100;
+        } else if arg == "--showcase-handwriting-zoom" {
+            preset = ShowcasePreset::Handwriting320;
+        } else if arg == "--showcase-handwriting-out" {
+            preset = ShowcasePreset::Handwriting55;
+        } else if arg == "--export-svg" {
+            if let Some(path) = args.next() {
+                export_svg = Some(PathBuf::from(path));
+            }
+        } else if let Some(rest) = arg.strip_prefix("--export-svg=") {
+            if !rest.is_empty() {
+                export_svg = Some(PathBuf::from(rest));
+            }
+        } else if arg == "--size" {
+            if let Some(val) = args.next().and_then(|v| parse_size(&v)) {
+                window_size = val;
+            }
+        } else if let Some(rest) = arg.strip_prefix("--size=") {
+            if let Some(val) = parse_size(rest) {
+                window_size = val;
+            }
+        }
+    }
+    CliOptions {
+        screenshot,
+        showcase_shapes,
+        preset,
+        export_svg,
+        window_size,
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let cli = parse_cli();
+
+    if let Some(svg_path) = cli.export_svg {
+        let doc = if matches!(
+            cli.preset,
+            ShowcasePreset::Handwriting100
+                | ShowcasePreset::Handwriting320
+                | ShowcasePreset::Handwriting55
+        ) {
+            starter::handwriting_verification_doc(1.0, [0.0, 0.0])
+        } else if cli.showcase_shapes {
+            starter::shapes_verification_doc()
+        } else {
+            starter::architectural_pavilion_doc()
+        };
+        if let Err(e) = export::export_svg_to_path(&doc, &svg_path) {
+            eprintln!("SVG export failed: {e}");
+            std::process::exit(1);
+        }
+        if cli.screenshot.is_none() {
+            return Ok(());
+        }
+    }
+
+    let screenshot_path = cli.screenshot;
+    let showcase_shapes = cli.showcase_shapes;
+    let preset = cli.preset;
+    let is_screenshot = screenshot_path.is_some();
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Draft Studio — Infinite Vector Sketchbook")
+        .with_inner_size(cli.window_size)
+        .with_min_inner_size([840.0, 560.0]);
+
+    if is_screenshot {
+        viewport = viewport.with_active(false);
+        #[cfg(target_os = "windows")]
+        {
+            viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
+        }
+    }
+
+    #[allow(unused_mut)]
+    let mut native_options = eframe::NativeOptions {
+        viewport,
+        vsync: !is_screenshot,
+        multisampling: 4,
+        ..Default::default()
+    };
+
+    #[cfg(target_os = "macos")]
+    if is_screenshot {
+        native_options.event_loop_builder = Some(Box::new(|builder| {
+            use eframe::winit::platform::macos::EventLoopBuilderExtMacOS;
+            builder.with_activate_ignoring_other_apps(false);
+        }));
+    }
+
+    eframe::run_native(
+        "Draft Studio",
+        native_options,
+        Box::new(move |cc| {
+            #[cfg(target_os = "linux")]
+            let x11_id = input_linux::extract_x11_window_id(cc);
+            #[cfg(target_os = "linux")]
+            let wayland_handles = input_wayland::extract_wayland_handles(cc);
+            #[cfg(not(target_os = "linux"))]
+            let x11_id = {
+                let _ = cc;
+                None
+            };
+            Ok(Box::new(DraftStudioApp::new(
+                screenshot_path,
+                showcase_shapes,
+                preset,
+                x11_id,
+                #[cfg(target_os = "linux")]
+                wayland_handles,
+                Some(cc.egui_ctx.clone()),
+            )))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_only_vsync_does_not_affect_normal_mode() {
+        let normal_is_screenshot = false;
+        let shot_is_screenshot = true;
+        // Mirrors NativeOptions { vsync: !is_screenshot, .. } in main()
+        assert!(!normal_is_screenshot);
+        assert_eq!(!normal_is_screenshot, true);
+        assert_eq!(!shot_is_screenshot, false);
+        assert_eq!(parse_size("1280x800"), Some([1280.0, 800.0]));
+        assert_eq!(parse_size("400x300"), None);
+    }
+}

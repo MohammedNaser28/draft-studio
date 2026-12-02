@@ -1,0 +1,40 @@
+# Rust / Cargo build outputs
+# Keep Cargo.lock tracked since this is a binary application.
+/target/
+**/*.rs.bk
+*.pdb
+
+# Generated verification screenshots and temporary captures
+/shots/
+
+# Local fallback app data and exports
+/draft-studio-data/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+*~
+
+# OS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Editor and IDE files
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+.project
+.classpath
+.settings/
+
+# Local environment overrides
+.env
+.env.*
+Mechanics.md

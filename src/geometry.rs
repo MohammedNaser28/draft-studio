@@ -1,0 +1,725 @@
+use crate::brush::rebuild_stroke_render_cache;
+use crate::model::{
+    Camera, GridType, GuideKind, PressureProvenance, ShapeGuide, Stroke, StrokePoint,
+};
+use egui::{Pos2, Rect, Vec2};
+
+pub fn world_to_screen(world: Pos2, camera: &Camera, viewport: Rect) -> Pos2 {
+    let center = viewport.center();
+    Pos2::new(
+        center.x + (world.x - camera.center[0]) * camera.zoom,
+        center.y + (world.y - camera.center[1]) * camera.zoom,
+    )
+}
+
+pub fn screen_to_world(screen: Pos2, camera: &Camera, viewport: Rect) -> Pos2 {
+    let center = viewport.center();
+    Pos2::new(
+        (screen.x - center.x) / camera.zoom + camera.center[0],
+        (screen.y - center.y) / camera.zoom + camera.center[1],
+    )
+}
+
+/// Linearly interpolate two raw/derived stroke points, preserving tilt, timestamp, and provenance.
+#[inline]
+pub fn interpolate_point(a: &StrokePoint, b: &StrokePoint, t: f32) -> StrokePoint {
+    let u = t.clamp(0.0, 1.0);
+    let inv = 1.0 - u;
+    let has_tilt = a.has_tilt || b.has_tilt;
+    let provenance = if a.provenance == PressureProvenance::Hardware
+        || b.provenance == PressureProvenance::Hardware
+    {
+        PressureProvenance::Hardware
+    } else if a.provenance == PressureProvenance::VelocitySimulated
+        || b.provenance == PressureProvenance::VelocitySimulated
+    {
+        PressureProvenance::VelocitySimulated
+    } else {
+        PressureProvenance::MouseDefault
+    };
+    let ts = (a.timestamp_ms as f32 * inv + b.timestamp_ms as f32 * u).round() as u32;
+    StrokePoint {
+        x: a.x * inv + b.x * u,
+        y: a.y * inv + b.y * u,
+        pressure: (a.pressure * inv + b.pressure * u).clamp(0.0, 1.0),
+        tilt_x: if has_tilt {
+            (a.tilt_x * inv + b.tilt_x * u).clamp(-90.0, 90.0)
+        } else {
+            0.0
+        },
+        tilt_y: if has_tilt {
+            (a.tilt_y * inv + b.tilt_y * u).clamp(-90.0, 90.0)
+        } else {
+            0.0
+        },
+        has_tilt,
+        timestamp_ms: ts,
+        provenance,
+    }
+}
+
+/// Pure, deterministic stroke stabilization pass (low-pass positional tremor filter).
+///
+/// - Leaves `raw` strictly untouched.
+/// - Reuses `out`'s existing heap capacity.
+/// - Smooths `(x, y)` hand tremor proportionally to `stabilization` in `[0.0, 1.0]` while
+///   preserving raw pressure, tilt, timestamp, provenance, and exact start/end anchors.
+pub fn stabilize_points(raw: &[StrokePoint], stabilization: f32, out: &mut Vec<StrokePoint>) {
+    out.clear();
+    if raw.is_empty() {
+        return;
+    }
+    let st = stabilization.clamp(0.0, 1.0);
+    if raw.len() <= 2 || st < 0.01 {
+        out.extend_from_slice(raw);
+        return;
+    }
+
+    // Forward exponential moving average in (x, y); higher stabilization => lower alpha => stronger damping.
+    // alpha ranges from 0.92 (light stabilization) down to 0.16 (heavy studio stabilizer).
+    let alpha = 0.92 - st * 0.76;
+    out.reserve(raw.len());
+    out.push(raw[0]);
+
+    let mut fx = raw[0].x;
+    let mut fy = raw[0].y;
+    for pt in &raw[1..raw.len() - 1] {
+        fx += (pt.x - fx) * alpha;
+        fy += (pt.y - fy) * alpha;
+        let mut filtered = *pt;
+        filtered.x = fx;
+        filtered.y = fy;
+        out.push(filtered);
+    }
+
+    // Always anchor the final sample cleanly to the actual lift-off point.
+    out.push(*raw.last().unwrap());
+}
+
+/// Pure, deterministic geometric smoothing pass reusing `scratch` and `out` buffers.
+///
+/// - `smoothing >= 0.96`: collapses polyline into a crisp straight line between endpoints,
+///   linearly interpolating pressure, tilt, and timestamps along the segment.
+/// - `smoothing in (0.02, 0.96)`: applies Laplacian relaxation + Chaikin subdivision while
+///   accurately interpolating pressure, tilt, and timestamps.
+pub fn smooth_points_into(
+    input: &[StrokePoint],
+    smoothing: f32,
+    scratch: &mut Vec<StrokePoint>,
+    out: &mut Vec<StrokePoint>,
+) {
+    out.clear();
+    if input.is_empty() {
+        return;
+    }
+    let s = smoothing.clamp(0.0, 1.0);
+    if input.len() <= 2 || s < 0.02 {
+        out.extend_from_slice(input);
+        return;
+    }
+
+    if s >= 0.96 {
+        let a = &input[0];
+        let b = input.last().unwrap();
+        let steps = 12usize;
+        out.reserve(steps + 1);
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            out.push(interpolate_point(a, b, t));
+        }
+        return;
+    }
+
+    // Laplacian relaxation passes using two ping-pong buffers without per-pass heap allocations.
+    let iterations = (1.0 + s * 6.0).round() as usize;
+    let factor = 0.25 + s * 0.45;
+    out.extend_from_slice(input);
+
+    for _ in 0..iterations {
+        scratch.clear();
+        scratch.extend_from_slice(out);
+        for i in 1..(out.len() - 1) {
+            let mid = interpolate_point(&scratch[i - 1], &scratch[i + 1], 0.5);
+            let cur = &scratch[i];
+            out[i] = StrokePoint {
+                x: cur.x + (mid.x - cur.x) * factor,
+                y: cur.y + (mid.y - cur.y) * factor,
+                // Keep pressure & tilt relaxation gentler so intentional spikes survive smoothing.
+                pressure: (cur.pressure + (mid.pressure - cur.pressure) * (0.28 * s))
+                    .clamp(0.0, 1.0),
+                tilt_x: if cur.has_tilt || mid.has_tilt {
+                    (cur.tilt_x + (mid.tilt_x - cur.tilt_x) * (0.28 * s)).clamp(-90.0, 90.0)
+                } else {
+                    0.0
+                },
+                tilt_y: if cur.has_tilt || mid.has_tilt {
+                    (cur.tilt_y + (mid.tilt_y - cur.tilt_y) * (0.28 * s)).clamp(-90.0, 90.0)
+                } else {
+                    0.0
+                },
+                has_tilt: cur.has_tilt || mid.has_tilt,
+                timestamp_ms: cur.timestamp_ms,
+                provenance: cur.provenance,
+            };
+        }
+    }
+
+    // Chaikin corner-cutting subdivision for silky curves (bounded point count for 60fps perf).
+    if out.len() < 1200 && s > 0.15 {
+        scratch.clear();
+        scratch.reserve(out.len() * 2);
+        scratch.push(out[0]);
+        for w in out.windows(2) {
+            scratch.push(interpolate_point(&w[0], &w[1], 0.25));
+            scratch.push(interpolate_point(&w[0], &w[1], 0.75));
+        }
+        scratch.push(*out.last().unwrap());
+        std::mem::swap(out, scratch);
+    }
+}
+
+/// Full deterministic stroke geometry pipeline: `raw -> stabilize -> smooth`.
+/// Never mutates `raw`.
+pub fn build_stroke_geometry(
+    raw: &[StrokePoint],
+    stabilization: f32,
+    smoothing: f32,
+    stabilized_buf: &mut Vec<StrokePoint>,
+    scratch_buf: &mut Vec<StrokePoint>,
+    out: &mut Vec<StrokePoint>,
+) {
+    stabilize_points(raw, stabilization, stabilized_buf);
+    smooth_points_into(stabilized_buf, smoothing, scratch_buf, out);
+}
+
+/// Convenience wrapper for pure smoothing (used by tests and callers needing a single Vec).
+#[allow(dead_code)]
+pub fn smooth_points(points: &[StrokePoint], smoothing: f32) -> Vec<StrokePoint> {
+    let mut scratch = Vec::new();
+    let mut out = Vec::new();
+    smooth_points_into(points, smoothing, &mut scratch, &mut out);
+    out
+}
+
+pub fn refresh_stroke_cache(stroke: &mut Stroke) {
+    let mut stab = Vec::with_capacity(stroke.points.len());
+    let mut scratch = Vec::with_capacity(stroke.points.len());
+    build_stroke_geometry(
+        &stroke.points,
+        stroke.stabilization,
+        stroke.smoothing,
+        &mut stab,
+        &mut scratch,
+        &mut stroke.smoothed,
+    );
+    rebuild_stroke_render_cache(stroke);
+}
+
+/// Incremental, low-allocation active-stroke geometry processor.
+///
+/// During live drawing, only the trailing `TAIL_WINDOW` raw samples are re-smoothed on each
+/// pointer event, preventing O(N) full-stroke recomputation on long strokes. On `finish()`,
+/// a single deterministic full-stroke pass ensures committed geometry matches `refresh_stroke_cache`.
+#[derive(Debug, Default)]
+pub struct ActiveStrokeGeometry {
+    stabilized: Vec<StrokePoint>,
+    scratch: Vec<StrokePoint>,
+    tail_out: Vec<StrokePoint>,
+    /// Index in `out` where the mutable trailing window begins.
+    committed_out_len: usize,
+    /// Index in `stabilized` corresponding to `committed_out_len`.
+    committed_stab_idx: usize,
+    /// Count of incremental updates executed (useful for profiling/tests).
+    incremental_updates: usize,
+}
+
+impl ActiveStrokeGeometry {
+    const TAIL_WINDOW: usize = 16;
+
+    pub fn reset(&mut self) {
+        self.stabilized.clear();
+        self.scratch.clear();
+        self.tail_out.clear();
+        self.committed_out_len = 0;
+        self.committed_stab_idx = 0;
+        self.incremental_updates = 0;
+    }
+
+    /// Incrementally append one new raw sample and update only the active trailing window of `out`.
+    pub fn push_sample(
+        &mut self,
+        raw: &[StrokePoint],
+        stabilization: f32,
+        smoothing: f32,
+        out: &mut Vec<StrokePoint>,
+    ) {
+        if raw.is_empty() {
+            out.clear();
+            return;
+        }
+        self.incremental_updates += 1;
+
+        // Straight-line mode always spans raw[0] -> raw[last], which is O(1) (13 points).
+        if smoothing >= 0.96 {
+            self.stabilized.clear();
+            self.stabilized.push(raw[0]);
+            if raw.len() > 1 {
+                self.stabilized.push(*raw.last().unwrap());
+            }
+            smooth_points_into(&self.stabilized, smoothing, &mut self.scratch, out);
+            return;
+        }
+
+        // 1) O(1) incremental online stabilization for newly added raw points
+        let st = stabilization.clamp(0.0, 1.0);
+        let alpha = 0.92 - st * 0.76;
+        while self.stabilized.len() < raw.len() {
+            let idx = self.stabilized.len();
+            let pt = raw[idx];
+            if idx == 0 || st < 0.01 {
+                self.stabilized.push(pt);
+            } else {
+                let prev = self.stabilized[idx - 1];
+                let mut filtered = pt;
+                filtered.x = prev.x + (pt.x - prev.x) * alpha;
+                filtered.y = prev.y + (pt.y - prev.y) * alpha;
+                self.stabilized.push(filtered);
+            }
+        }
+
+        // 2) For short strokes, run directly on the small slice (still tiny & reuses buffers)
+        let n = self.stabilized.len();
+        if n <= Self::TAIL_WINDOW * 2 {
+            smooth_points_into(&self.stabilized, smoothing, &mut self.scratch, out);
+            self.committed_stab_idx = 0;
+            self.committed_out_len = 0;
+            return;
+        }
+
+        // 3) Advance committed prefix whenever tail exceeds 2 * TAIL_WINDOW
+        let tail_start = self.committed_stab_idx;
+        if n - tail_start > Self::TAIL_WINDOW * 2 {
+            let advance_to = n - Self::TAIL_WINDOW;
+            // Smooth the chunk that is moving from active tail into immutable prefix
+            let chunk_start = tail_start;
+            let chunk_end = (advance_to + 2).min(n);
+            smooth_points_into(
+                &self.stabilized[chunk_start..chunk_end],
+                smoothing,
+                &mut self.scratch,
+                &mut self.tail_out,
+            );
+            // Keep all but the last few overlap points in the committed prefix
+            let keep = self.tail_out.len().saturating_sub(3);
+            out.truncate(self.committed_out_len);
+            if self.committed_out_len > 0 && keep > 0 {
+                // Skip duplicate seam vertex
+                out.extend_from_slice(&self.tail_out[1..keep]);
+            } else {
+                out.extend_from_slice(&self.tail_out[..keep]);
+            }
+            self.committed_out_len = out.len();
+            self.committed_stab_idx = advance_to;
+        }
+
+        // 4) Smooth only the small trailing window [committed_stab_idx .. n]
+        let slice = &self.stabilized[self.committed_stab_idx..n];
+        smooth_points_into(slice, smoothing, &mut self.scratch, &mut self.tail_out);
+        out.truncate(self.committed_out_len);
+        if self.committed_out_len > 0 && self.tail_out.len() > 1 {
+            out.extend_from_slice(&self.tail_out[1..]);
+        } else {
+            out.extend_from_slice(&self.tail_out);
+        }
+    }
+
+    /// Run final deterministic full-stroke pass upon stroke lift-off.
+    pub fn finish(
+        &mut self,
+        raw: &[StrokePoint],
+        stabilization: f32,
+        smoothing: f32,
+        out: &mut Vec<StrokePoint>,
+    ) {
+        build_stroke_geometry(
+            raw,
+            stabilization,
+            smoothing,
+            &mut self.stabilized,
+            &mut self.scratch,
+            out,
+        );
+        self.reset();
+    }
+
+    #[cfg(test)]
+    pub fn committed_prefix_len(&self) -> usize {
+        self.committed_out_len
+    }
+
+    #[cfg(test)]
+    pub fn update_count(&self) -> usize {
+        self.incremental_updates
+    }
+}
+
+pub fn stroke_bounds(stroke: &Stroke) -> Option<Rect> {
+    if stroke.render_cache.valid {
+        if let Some(b) = stroke.render_cache.bounds {
+            return Some(b);
+        }
+    }
+    let pts = stroke.render_points();
+    if pts.is_empty() {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in pts {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    let pad = (stroke.width * 0.6).max(2.0);
+    Some(Rect::from_min_max(
+        Pos2::new(min_x - pad, min_y - pad),
+        Pos2::new(max_x + pad, max_y + pad),
+    ))
+}
+
+pub fn dist_point_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq < 1e-6 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    let proj = a + ab * t;
+    p.distance(proj)
+}
+
+pub fn hit_test_stroke(stroke: &Stroke, world_pos: Pos2, extra_tol: f32) -> bool {
+    if let Some(bounds) = stroke_bounds(stroke) {
+        if !bounds.expand(extra_tol + 6.0).contains(world_pos) {
+            return false;
+        }
+    }
+    let half_w = if stroke.render_cache.valid && stroke.render_cache.max_half_width > 0.0 {
+        stroke.render_cache.max_half_width
+    } else {
+        stroke.width * 0.55
+    };
+    let tol = half_w.max(4.0) + extra_tol;
+    let pts = stroke.render_points();
+    if pts.len() == 1 {
+        return pts[0].pos().distance(world_pos) <= tol;
+    }
+    for w in pts.windows(2) {
+        if dist_point_to_segment(world_pos, w[0].pos(), w[1].pos()) <= tol {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn stroke_intersects_rect(stroke: &Stroke, rect: Rect) -> bool {
+    if let Some(b) = stroke_bounds(stroke) {
+        if !b.intersects(rect) {
+            return false;
+        }
+    }
+    stroke
+        .render_points()
+        .iter()
+        .any(|p| rect.contains(p.pos()))
+}
+
+pub fn snap_to_grid_point(world: Pos2, grid: GridType, spacing: f32) -> Pos2 {
+    let step = spacing.max(4.0);
+    match grid {
+        GridType::Isometric => {
+            let dx = step * 0.8660254;
+            let col = (world.x / dx).round();
+            let offset_y = if (col as i32).rem_euclid(2) == 1 {
+                step * 0.5
+            } else {
+                0.0
+            };
+            let row = ((world.y - offset_y) / step).round();
+            Pos2::new(col * dx, row * step + offset_y)
+        }
+        GridType::Dot | GridType::Square | GridType::None => Pos2::new(
+            (world.x / step).round() * step,
+            (world.y / step).round() * step,
+        ),
+    }
+}
+
+/// Project a world position onto the active precision guide if close enough or when drawing along guide.
+pub fn project_onto_guide(world: Pos2, guide: &ShapeGuide) -> Pos2 {
+    let a = guide.pos_a();
+    let b = guide.pos_b();
+    match guide.kind {
+        GuideKind::Line => {
+            let ab = b - a;
+            let len_sq = ab.length_sq();
+            if len_sq < 1e-4 {
+                return a;
+            }
+            let t = (world - a).dot(ab) / len_sq;
+            a + ab * t
+        }
+        GuideKind::Ellipse => {
+            let rx = (b.x - a.x).abs().max(12.0);
+            let ry = (b.y - a.y).abs().max(12.0);
+            let angle = (world.y - a.y).atan2(world.x - a.x);
+            Pos2::new(a.x + rx * angle.cos(), a.y + ry * angle.sin())
+        }
+        GuideKind::Rectangle => {
+            let hx = (b.x - a.x).abs().max(12.0);
+            let hy = (b.y - a.y).abs().max(12.0);
+            let left = a.x - hx;
+            let right = a.x + hx;
+            let top = a.y - hy;
+            let bottom = a.y + hy;
+
+            let clamped_x = world.x.clamp(left, right);
+            let clamped_y = world.y.clamp(top, bottom);
+
+            let candidates = [
+                Pos2::new(clamped_x, top),
+                Pos2::new(clamped_x, bottom),
+                Pos2::new(left, clamped_y),
+                Pos2::new(right, clamped_y),
+            ];
+            candidates
+                .into_iter()
+                .min_by(|p1, p2| {
+                    p1.distance_sq(world)
+                        .partial_cmp(&p2.distance_sq(world))
+                        .unwrap()
+                })
+                .unwrap_or(world)
+        }
+    }
+}
+
+pub fn translate_stroke(stroke: &mut Stroke, delta: Vec2) {
+    for p in &mut stroke.points {
+        p.x += delta.x;
+        p.y += delta.y;
+    }
+    for p in &mut stroke.smoothed {
+        p.x += delta.x;
+        p.y += delta.y;
+    }
+    if stroke.render_cache.valid {
+        stroke.render_cache.translate(delta);
+    }
+}
+
+pub fn scale_stroke_around(stroke: &mut Stroke, pivot: Pos2, sx: f32, sy: f32) {
+    let sanitize = |s: f32| -> f32 {
+        if !s.is_finite() {
+            1.0
+        } else if s.abs() < 1e-3 {
+            if s.is_sign_negative() {
+                -1e-3
+            } else {
+                1e-3
+            }
+        } else {
+            s.clamp(-1000.0, 1000.0)
+        }
+    };
+    let sx = sanitize(sx);
+    let sy = sanitize(sy);
+    for p in &mut stroke.points {
+        p.x = pivot.x + (p.x - pivot.x) * sx;
+        p.y = pivot.y + (p.y - pivot.y) * sy;
+    }
+    refresh_stroke_cache(stroke);
+}
+
+pub fn rotate_stroke_around(stroke: &mut Stroke, pivot: Pos2, angle_rad: f32) {
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    for p in &mut stroke.points {
+        let dx = p.x - pivot.x;
+        let dy = p.y - pivot.y;
+        p.x = pivot.x + dx * cos_a - dy * sin_a;
+        p.y = pivot.y + dx * sin_a + dy * cos_a;
+    }
+    refresh_stroke_cache(stroke);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{PressureMapping, ToolKind};
+
+    fn sample_jittery_stylus_stroke(count: usize) -> Vec<StrokePoint> {
+        (0..count)
+            .map(|i| {
+                let t = i as f32 / (count.saturating_sub(1).max(1)) as f32;
+                let jitter = if i % 2 == 0 { 6.0 } else { -6.0 };
+                StrokePoint::from_hardware(
+                    i as f32 * 4.0,
+                    jitter * (1.0 - (2.0 * t - 1.0).abs()),
+                    0.2 + 0.7 * t,
+                    Some(-20.0 + 40.0 * t),
+                    Some(10.0 - 20.0 * t),
+                    i as u32 * 8,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn raw_samples_remain_immutable_across_reprocessing() {
+        let raw = sample_jittery_stylus_stroke(24);
+        let original = raw.clone();
+
+        let mut stroke = Stroke {
+            id: 1,
+            tool: ToolKind::FountainPen,
+            color: [20, 20, 20, 255],
+            width: 4.0,
+            opacity: 1.0,
+            smoothing: 0.4,
+            stabilization: 0.5,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::FountainPen),
+            brush_params: crate::model::BrushParams::for_tool(ToolKind::FountainPen),
+            input_provenance: PressureProvenance::Hardware,
+            points: raw,
+            smoothed: Vec::new(),
+            render_cache: crate::model::StrokeRenderCache::default(),
+        };
+
+        refresh_stroke_cache(&mut stroke);
+        assert_eq!(stroke.points, original);
+
+        stroke.smoothing = 0.85;
+        stroke.stabilization = 0.8;
+        refresh_stroke_cache(&mut stroke);
+        assert_eq!(stroke.points, original);
+
+        stroke.smoothing = 1.0;
+        refresh_stroke_cache(&mut stroke);
+        assert_eq!(stroke.points, original);
+    }
+
+    #[test]
+    fn stabilization_and_smoothing_operate_independently() {
+        let raw = sample_jittery_stylus_stroke(20);
+        let mut s_buf = Vec::new();
+        let mut scratch = Vec::new();
+        let mut out_raw = Vec::new();
+        let mut out_stab_only = Vec::new();
+        let mut out_smooth_only = Vec::new();
+
+        build_stroke_geometry(&raw, 0.0, 0.0, &mut s_buf, &mut scratch, &mut out_raw);
+        build_stroke_geometry(&raw, 0.8, 0.0, &mut s_buf, &mut scratch, &mut out_stab_only);
+        build_stroke_geometry(
+            &raw,
+            0.0,
+            0.6,
+            &mut s_buf,
+            &mut scratch,
+            &mut out_smooth_only,
+        );
+
+        assert_eq!(out_raw, raw);
+        // Stabilization damps y-jitter without subdividing point count
+        assert_eq!(out_stab_only.len(), raw.len());
+        let raw_y_var: f32 = raw.iter().map(|p| p.y.abs()).sum();
+        let stab_y_var: f32 = out_stab_only.iter().map(|p| p.y.abs()).sum();
+        assert!(stab_y_var < raw_y_var * 0.7);
+        // Stabilization preserves exact raw pressure values
+        for (a, b) in raw.iter().zip(out_stab_only.iter()) {
+            assert!((a.pressure - b.pressure).abs() < 1e-6);
+        }
+        // Smoothing subdivides curves independently of stabilization
+        assert!(out_smooth_only.len() > raw.len());
+    }
+
+    #[test]
+    fn pressure_and_tilt_interpolate_accurately() {
+        let a = StrokePoint::from_hardware(0.0, 0.0, 0.2, Some(-30.0), Some(10.0), 100);
+        let b = StrokePoint::from_hardware(100.0, 50.0, 0.8, Some(30.0), Some(-10.0), 200);
+        let mid = interpolate_point(&a, &b, 0.5);
+
+        assert!((mid.x - 50.0).abs() < 1e-5);
+        assert!((mid.y - 25.0).abs() < 1e-5);
+        assert!((mid.pressure - 0.5).abs() < 1e-5);
+        assert!((mid.tilt_x - 0.0).abs() < 1e-5);
+        assert!((mid.tilt_y - 0.0).abs() < 1e-5);
+        assert!(mid.has_tilt);
+        assert_eq!(mid.timestamp_ms, 150);
+        assert_eq!(mid.provenance, PressureProvenance::Hardware);
+    }
+
+    #[test]
+    fn straight_line_mode_preserves_endpoints_and_interpolates_metadata() {
+        let raw = sample_jittery_stylus_stroke(15);
+        let mut stab = Vec::new();
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+        build_stroke_geometry(&raw, 0.3, 1.0, &mut stab, &mut scratch, &mut out);
+
+        assert_eq!(out.len(), 13);
+        assert_eq!(out[0].pos(), raw[0].pos());
+        assert_eq!(out.last().unwrap().pos(), raw.last().unwrap().pos());
+        assert!(out.iter().all(|p| p.has_tilt && p.is_hardware_pressure()));
+        // Monotonic pressure along the ramp
+        for w in out.windows(2) {
+            assert!(w[1].pressure >= w[0].pressure - 1e-5);
+        }
+    }
+
+    #[test]
+    fn reprocessing_is_strictly_deterministic() {
+        let raw = sample_jittery_stylus_stroke(30);
+        let mut stab = Vec::new();
+        let mut scratch = Vec::new();
+        let mut out1 = Vec::new();
+        let mut out2 = Vec::new();
+
+        build_stroke_geometry(&raw, 0.45, 0.55, &mut stab, &mut scratch, &mut out1);
+        build_stroke_geometry(&raw, 0.45, 0.55, &mut stab, &mut scratch, &mut out2);
+        assert_eq!(out1, out2);
+    }
+
+    #[test]
+    fn incremental_active_geometry_commits_prefix_and_matches_full_on_finish() {
+        let raw = sample_jittery_stylus_stroke(90);
+        let mut active = ActiveStrokeGeometry::default();
+        let mut live_out = Vec::new();
+        let mut partial_raw = Vec::new();
+
+        for pt in &raw {
+            partial_raw.push(*pt);
+            active.push_sample(&partial_raw, 0.4, 0.5, &mut live_out);
+        }
+
+        // Prefix must have advanced incrementally instead of recomputing from 0 every event
+        assert_eq!(active.update_count(), 90);
+        assert!(
+            active.committed_prefix_len() > 20,
+            "expected incremental prefix commitment, got {}",
+            active.committed_prefix_len()
+        );
+        assert!(!live_out.is_empty());
+
+        // Final commit matches full deterministic pipeline bit-for-bit
+        active.finish(&raw, 0.4, 0.5, &mut live_out);
+
+        let mut stab = Vec::new();
+        let mut scratch = Vec::new();
+        let mut full_out = Vec::new();
+        build_stroke_geometry(&raw, 0.4, 0.5, &mut stab, &mut scratch, &mut full_out);
+        assert_eq!(live_out, full_out);
+    }
+}
