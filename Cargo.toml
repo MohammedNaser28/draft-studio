@@ -18,3 +18,6 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client"] }
 x11rb = { version = "0.13", features = ["xinput"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = "0.30"

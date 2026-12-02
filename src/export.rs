@@ -9,8 +9,17 @@ use std::f32::consts::{PI, TAU};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Linux XDG-compliant data directory (~/.local/share/draft-studio) with safe fallback.
+/// Platform-appropriate data directory (macOS Application Support, Linux XDG) with safe fallback.
 pub fn data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Draft Studio");
+        }
+    }
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         if !xdg.trim().is_empty() {
             return PathBuf::from(xdg).join("draft-studio");

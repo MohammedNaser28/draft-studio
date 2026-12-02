@@ -27,9 +27,12 @@ Draft Studio combines an uncluttered paper workspace, a floating radial tool whe
 ### Vector Shapes
 ![Vector shapes picker and style controls](docs/screenshots/shapes.png)
 
-## Running on Linux
+### Color Palette & Wheel
+![Radial color wheel and studio swatches](docs/screenshots/color-palette.png)
 
-### AppImage (Recommended)
+## Running Draft Studio
+
+### Linux AppImage
 
 Every push and tagged release automatically builds a portable Linux AppImage through GitHub Actions.
 
@@ -41,20 +44,27 @@ chmod +x Draft-Studio-*.AppImage
 ./Draft-Studio-*.AppImage
 ```
 
+### macOS Universal App
+
+GitHub Actions also builds a universal macOS `.dmg` for both Apple Silicon and Intel Macs.
+
+1. Download the `.dmg` from the **Releases** page or a workflow run's **Artifacts**.
+2. Open the disk image and drag **Draft Studio** into **Applications**.
+
 ### Build from Source
 
-Install the Rust toolchain and Linux GUI development headers, then run with Cargo:
+Install the Rust toolchain, then run with Cargo:
 
 ```bash
-# Ubuntu / Debian dependencies
+# Ubuntu / Debian dependencies (Linux only)
 sudo apt-get install -y \
   pkg-config libwayland-dev libxkbcommon-dev libx11-dev libxi-dev \
   libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev
 
-# Build and run
+# Build and run (Linux or macOS)
 cargo run --release
 ```
 
-## Automated AppImage Releases
+## Automated Releases
 
-The GitHub Actions workflow builds and tests Draft Studio on Ubuntu, validates the desktop entry and icon, packages the AppImage with a checksum, and uploads it as a build artifact. Pushing a version tag (for example `v0.1.0`) automatically publishes the AppImage to GitHub Releases.
+The GitHub Actions workflow builds and tests Draft Studio for both Linux (`AppImage`) and macOS (universal `.dmg`), validates packaging metadata and icons, and uploads build artifacts with checksums. Pushing a version tag (for example `v0.1.0-beta`) automatically publishes both downloads to GitHub Releases.

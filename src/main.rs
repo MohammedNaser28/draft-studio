@@ -59,6 +59,8 @@ fn parse_cli() -> CliOptions {
             showcase_shapes = true;
         } else if arg == "--open-shapes" {
             preset = ShowcasePreset::ShapesPicker;
+        } else if arg == "--open-colors" {
+            preset = ShowcasePreset::ColorPalette;
         } else if arg == "--showcase-edit-shape" {
             showcase_shapes = true;
             preset = ShowcasePreset::EditParametricShape;
@@ -161,7 +163,7 @@ fn main() -> eframe::Result<()> {
     #[cfg(target_os = "macos")]
     if is_screenshot {
         native_options.event_loop_builder = Some(Box::new(|builder| {
-            use eframe::winit::platform::macos::EventLoopBuilderExtMacOS;
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
             builder.with_activate_ignoring_other_apps(false);
         }));
     }

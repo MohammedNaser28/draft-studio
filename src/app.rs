@@ -14,7 +14,9 @@ use crate::geometry::{
     scale_stroke_around, screen_to_world, snap_to_grid_point, stroke_bounds,
     stroke_intersects_rect, translate_stroke, world_to_screen, ActiveStrokeGeometry,
 };
-use crate::input::{InputCollector, TabletEvent};
+use crate::input::InputCollector;
+#[cfg(target_os = "linux")]
+use crate::input::TabletEvent;
 #[cfg(target_os = "linux")]
 use crate::input_linux::{create_linux_input_collector, monotonic_ms};
 #[cfg(target_os = "linux")]
@@ -107,6 +109,7 @@ const TOOL_IDX_SLICE: usize = 8;
 pub enum ShowcasePreset {
     Default,
     ShapesPicker,
+    ColorPalette,
     EditParametricShape,
     EditPolylineVertices,
     MixedSelection,
@@ -285,6 +288,7 @@ impl DraftStudioApp {
         };
 
         let open_shapes_ui = preset == ShowcasePreset::ShapesPicker;
+        let show_color_wheel = preset == ShowcasePreset::ColorPalette;
         let show_brush_dynamics = preset == ShowcasePreset::BrushDynamicsPanel;
         let show_layers = !matches!(
             preset,
@@ -383,7 +387,7 @@ impl DraftStudioApp {
             active_shape_drag: None,
             active_polyline: Vec::new(),
             show_gallery: false,
-            show_color_wheel: false,
+            show_color_wheel,
             show_brush_dynamics,
             show_layers,
             show_settings: false,
