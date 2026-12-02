@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Draft Studio
+GenericName=Vector Sketchbook
+Comment=Infinite-canvas vector sketching and drafting studio for Linux
+Exec=draft-studio
+Icon=draft-studio
+Terminal=false
+Categories=Graphics;2DGraphics;VectorGraphics;
+Keywords=sketch;draw;vector;cad;tablet;stylus;canvas;
+StartupNotify=true
+StartupWMClass=draft-studio

@@ -1,6 +1,8 @@
 # Rust / Cargo build outputs
 # Keep Cargo.lock tracked since this is a binary application.
 /target/
+/build/
+*.AppImage
 **/*.rs.bk
 *.pdb
 
