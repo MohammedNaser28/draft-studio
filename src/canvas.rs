@@ -516,6 +516,9 @@ pub fn draw_stroke(
                 );
             }
         }
+        ToolKind::Text => {
+            // Text objects are rendered as scene objects, not stroke paths.
+        }
     }
 }
 
@@ -1590,4 +1593,219 @@ pub fn draw_eraser_cursor(painter: &Painter, pos: Pos2, radius: f32) {
         FontId::proportional(10.5),
         accent,
     );
+}
+
+// ============================================================================
+// Phase 2 — Raster image CPU fallback + rotated selection/crop overlays
+// ============================================================================
+
+/// Screen-space handles for a rotated image selection quad.
+#[derive(Debug, Clone, Copy)]
+pub struct ImageSelectionHandles {
+    /// TL, TR, BR, BL in screen space.
+    pub corners: [Pos2; 4],
+    pub rotate: Pos2,
+    pub center: Pos2,
+}
+
+/// Project a world-space image quad into screen space (TL, TR, BR, BL).
+pub fn image_quad_screen(world_quad: [Pos2; 4], camera: &Camera, viewport: Rect) -> [Pos2; 4] {
+    [
+        world_to_screen(world_quad[0], camera, viewport),
+        world_to_screen(world_quad[1], camera, viewport),
+        world_to_screen(world_quad[2], camera, viewport),
+        world_to_screen(world_quad[3], camera, viewport),
+    ]
+}
+
+pub fn image_selection_handles(
+    world_quad: [Pos2; 4],
+    camera: &Camera,
+    viewport: Rect,
+) -> ImageSelectionHandles {
+    let corners = image_quad_screen(world_quad, camera, viewport);
+    let center = Pos2::new(
+        corners.iter().map(|p| p.x).sum::<f32>() * 0.25,
+        corners.iter().map(|p| p.y).sum::<f32>() * 0.25,
+    );
+    let top_mid = corners[0] + (corners[1] - corners[0]) * 0.5;
+    let bottom_mid = corners[3] + (corners[2] - corners[3]) * 0.5;
+    let dir = top_mid - bottom_mid;
+    let len = dir.length().max(0.001);
+    let rotate = top_mid + dir / len * 26.0;
+    ImageSelectionHandles {
+        corners,
+        rotate,
+        center,
+    }
+}
+
+/// Minimal mesh primitive: a textured quad with explicit UVs (top-left origin).
+pub fn append_textured_quad(
+    mesh: &mut egui::Mesh,
+    corners: [Pos2; 4],
+    uv0: Pos2,
+    uv1: Pos2,
+    color: Color32,
+) {
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: corners[0],
+        uv: Pos2::new(uv0.x, uv0.y),
+        color,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: corners[1],
+        uv: Pos2::new(uv1.x, uv0.y),
+        color,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: corners[2],
+        uv: Pos2::new(uv1.x, uv1.y),
+        color,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: corners[3],
+        uv: Pos2::new(uv0.x, uv1.y),
+        color,
+    });
+    mesh.indices
+        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+/// Draw a raster image through the CPU/egui texture path (non-OpenGL fallback, crop ghost preview,
+/// and missing-texture placeholder). `crop_override` lets crop mode draw the full uncropped image.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_image_cpu(
+    painter: &Painter,
+    world_quad: [Pos2; 4],
+    texture: Option<&egui::TextureHandle>,
+    uv0: Pos2,
+    uv1: Pos2,
+    tint: Color32,
+    camera: &Camera,
+    viewport: Rect,
+    layer_opacity: f32,
+) {
+    let corners = image_quad_screen(world_quad, camera, viewport);
+    let Some(texture) = texture else {
+        draw_missing_image_placeholder(painter, corners, tint);
+        return;
+    };
+    let color = Color32::from_rgba_unmultiplied(
+        255,
+        255,
+        255,
+        ((layer_opacity.clamp(0.0, 1.0)) * 255.0).round() as u8,
+    )
+    .gamma_multiply(tint.a() as f32 / 255.0);
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    append_textured_quad(&mut mesh, corners, uv0, uv1, color);
+    painter.add(Shape::mesh(mesh));
+}
+
+fn draw_missing_image_placeholder(painter: &Painter, corners: [Pos2; 4], tint: Color32) {
+    let warn = Color32::from_rgba_unmultiplied(224, 90, 71, 150);
+    painter.add(Shape::closed_line(
+        corners.to_vec(),
+        EguiStroke::new(1.2_f32, warn),
+    ));
+    painter.line_segment([corners[0], corners[2]], EguiStroke::new(1.0_f32, warn));
+    painter.line_segment([corners[1], corners[3]], EguiStroke::new(1.0_f32, warn));
+    let c = Pos2::new(
+        corners.iter().map(|p| p.x).sum::<f32>() * 0.25,
+        corners.iter().map(|p| p.y).sum::<f32>() * 0.25,
+    );
+    painter.text(
+        c,
+        Align2::CENTER_CENTER,
+        "missing image",
+        FontId::proportional(11.0),
+        tint,
+    );
+}
+
+/// Rotated image selection overlay: quad outline, four corner handles, rotation handle.
+pub fn draw_image_selection_overlay(
+    painter: &Painter,
+    handles: &ImageSelectionHandles,
+    hover: SelectionHandleHover,
+    accent: Color32,
+    surface: Color32,
+    show_rotate: bool,
+) {
+    let outline = EguiStroke::new(1.4_f32, accent);
+    painter.add(Shape::closed_line(handles.corners.to_vec(), outline));
+    if show_rotate {
+        let top_mid = handles.corners[0] + (handles.corners[1] - handles.corners[0]) * 0.5;
+        painter.line_segment([top_mid, handles.rotate], EguiStroke::new(1.2_f32, accent));
+        let hot = matches!(hover, SelectionHandleHover::Rotate);
+        painter.circle_filled(handles.rotate, if hot { 6.0 } else { 5.0 }, surface);
+        painter.circle_stroke(handles.rotate, 5.0, EguiStroke::new(1.5_f32, accent));
+    }
+    for (i, &corner) in handles.corners.iter().enumerate() {
+        let hot = matches!(hover, SelectionHandleHover::Corner(idx) if idx == i);
+        let r = if hot { 6.2 } else { 5.0 };
+        painter.rect_filled(
+            Rect::from_center_size(corner, Vec2::splat(r * 2.0)),
+            1.5,
+            surface,
+        );
+        painter.rect_stroke(
+            Rect::from_center_size(corner, Vec2::splat(r * 2.0)),
+            1.5,
+            EguiStroke::new(1.5_f32, accent),
+            egui::StrokeKind::Middle,
+        );
+    }
+}
+
+/// Crop-mode overlay: border, corner handles, and rule-of-thirds guides on the crop rect.
+pub fn draw_image_crop_overlay(
+    painter: &Painter,
+    crop_world_quad: [Pos2; 4],
+    hover: SelectionHandleHover,
+    accent: Color32,
+    surface: Color32,
+    camera: &Camera,
+    viewport: Rect,
+) {
+    let q = image_quad_screen(crop_world_quad, camera, viewport);
+    painter.add(Shape::closed_line(
+        q.to_vec(),
+        EguiStroke::new(1.6_f32, accent),
+    ));
+    // Thirds guides
+    let guide = EguiStroke::new(
+        0.8_f32,
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110),
+    );
+    for f in [1.0 / 3.0, 2.0 / 3.0] {
+        let a = q[0] + (q[1] - q[0]) * f;
+        let b = q[3] + (q[2] - q[3]) * f;
+        painter.line_segment([a, b], guide);
+        let c = q[0] + (q[3] - q[0]) * f;
+        let d = q[1] + (q[2] - q[1]) * f;
+        painter.line_segment([c, d], guide);
+    }
+    for (i, &corner) in q.iter().enumerate() {
+        let hot = matches!(hover, SelectionHandleHover::Corner(idx) if idx == i);
+        let r = if hot { 7.0 } else { 5.6 };
+        painter.rect_filled(
+            Rect::from_center_size(corner, Vec2::splat(r * 2.0)),
+            1.5,
+            surface,
+        );
+        painter.rect_stroke(
+            Rect::from_center_size(corner, Vec2::splat(r * 2.0)),
+            1.5,
+            EguiStroke::new(1.6_f32, accent),
+            egui::StrokeKind::Middle,
+        );
+    }
+}
+
+/// Remap a crop corner index to the matching opposite (pinned) corner index.
+pub fn opposite_corner(idx: usize) -> usize {
+    (idx + 2) % 4
 }

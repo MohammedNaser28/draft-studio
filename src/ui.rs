@@ -98,6 +98,48 @@ pub enum UiAction {
     SelectionSmoothMore,
     SelectionDelete,
     SelectionClear,
+    ImportImage,
+    ToggleImageCrop,
+    ToggleImageAspect,
+    EditSelectedImageOpacity {
+        opacity: f32,
+        continuous: bool,
+    },
+    EditSelectedTextFontFamily {
+        family: String,
+    },
+    EditSelectedTextFontSize {
+        size: f32,
+        continuous: bool,
+    },
+    EditSelectedTextWeight {
+        weight: u16,
+        continuous: bool,
+    },
+    EditSelectedTextLineHeight {
+        line_height: f32,
+        continuous: bool,
+    },
+    EditSelectedTextLetterSpacing {
+        spacing: f32,
+        continuous: bool,
+    },
+    EditSelectedTextAlign {
+        align: crate::text::TextAlign,
+    },
+    EditSelectedTextDirection {
+        direction: crate::text::TextDirection,
+    },
+    EditSelectedTextColor {
+        color: [u8; 4],
+    },
+    EditSelectedTextItalic {
+        italic: bool,
+    },
+    SelectionBringForward,
+    SelectionSendBackward,
+    SelectionBringToFront,
+    SelectionSendToBack,
     EditSelectedCornerRadius {
         radius: f32,
         continuous: bool,
@@ -152,6 +194,8 @@ pub enum SelectionCategory {
     None,
     OnlyStrokes,
     OnlyShapes,
+    OnlyImages,
+    OnlyTexts,
     Mixed,
 }
 
@@ -184,9 +228,38 @@ impl SelectedShapeInspector {
     }
 }
 
+/// Read-only inspector data for a single selected raster image object.
+#[derive(Debug, Clone)]
+pub struct SelectedImageInspector {
+    pub name: String,
+    pub format_label: String,
+    pub width: u32,
+    pub height: u32,
+    pub opacity: f32,
+    pub lock_aspect: bool,
+    pub is_cropped: bool,
+    pub cropping: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectedTextInspector {
+    pub font_family: String,
+    pub font_size: f32,
+    pub weight: u16,
+    pub italic: bool,
+    pub line_height: f32,
+    pub letter_spacing: f32,
+    pub align: crate::text::TextAlign,
+    pub direction: crate::text::TextDirection,
+    pub color: [u8; 4],
+    pub opacity: f32,
+}
+
 pub struct SelectionSummary {
     pub stroke_count: usize,
     pub shape_count: usize,
+    pub image_count: usize,
+    pub text_count: usize,
     pub any_shape_filled: bool,
     pub any_shape_supports_fill: bool,
     pub single_shape_kind: Option<ShapeKind>,
@@ -195,25 +268,64 @@ pub struct SelectionSummary {
     pub single_polyline_min_vertices: usize,
     pub selected_vertex_index: Option<usize>,
     pub has_copied_style: bool,
+    pub single_text: Option<SelectedTextInspector>,
 }
 
 impl SelectionSummary {
     pub fn total(&self) -> usize {
-        self.stroke_count + self.shape_count
+        self.stroke_count + self.shape_count + self.image_count + self.text_count
     }
 
     pub fn category(&self) -> SelectionCategory {
-        match (self.stroke_count, self.shape_count) {
-            (0, 0) => SelectionCategory::None,
-            (_, 0) => SelectionCategory::OnlyStrokes,
-            (0, _) => SelectionCategory::OnlyShapes,
-            _ => SelectionCategory::Mixed,
+        let kinds = [
+            self.stroke_count > 0,
+            self.shape_count > 0,
+            self.image_count > 0,
+            self.text_count > 0,
+        ]
+        .iter()
+        .filter(|&&b| b)
+        .count();
+        if kinds == 0 {
+            SelectionCategory::None
+        } else if kinds > 1 {
+            SelectionCategory::Mixed
+        } else if self.image_count > 0 {
+            SelectionCategory::OnlyImages
+        } else if self.text_count > 0 {
+            SelectionCategory::OnlyTexts
+        } else if self.shape_count > 0 {
+            SelectionCategory::OnlyShapes
+        } else {
+            SelectionCategory::OnlyStrokes
         }
     }
 
     pub fn label(&self) -> String {
+        let total = self.total();
+        if total == 0 {
+            return String::new();
+        }
+        if self.category() == SelectionCategory::OnlyImages {
+            return if self.image_count == 1 {
+                "Image".to_string()
+            } else {
+                format!("{} images", self.image_count)
+            };
+        }
+        if self.category() == SelectionCategory::OnlyTexts {
+            return if self.text_count == 1 {
+                "Text".to_string()
+            } else {
+                format!("{} texts", self.text_count)
+            };
+        }
         match (self.stroke_count, self.shape_count) {
-            (0, 0) => String::new(),
+            (0, 0) => format!(
+                "{} {}",
+                total,
+                if total == 1 { "object" } else { "objects" }
+            ),
             (s, 0) => format!("{s} {}", if s == 1 { "stroke" } else { "strokes" }),
             (0, 1) => {
                 if let Some(kind) = self.single_shape_kind {
@@ -231,7 +343,14 @@ impl SelectionSummary {
                 }
             }
             (0, sh) => format!("{sh} shapes"),
-            (s, sh) => format!("{} objects", s + sh),
+            (s, sh) => {
+                let shape_objs = s + sh;
+                if self.image_count > 0 {
+                    format!("{shape_objs} vector · {} images", self.image_count)
+                } else {
+                    format!("{shape_objs} objects")
+                }
+            }
         }
     }
 }
@@ -433,6 +552,15 @@ pub fn draw_top_right_bar(
                         if text_pill_button(
                             ui,
                             theme,
+                            "Import",
+                            PillState::Idle,
+                            "Import image (PNG/JPEG/WebP) (Ctrl+I)",
+                        ) {
+                            actions.push(UiAction::ImportImage);
+                        }
+                        if text_pill_button(
+                            ui,
+                            theme,
                             "Export",
                             PillState::Idle,
                             "Export SVG vector (Ctrl+E)",
@@ -509,7 +637,7 @@ pub fn draw_top_right_bar(
 pub fn draw_tool_wheel(
     ctx: &Context,
     theme: &Theme,
-    tools: &mut [ToolSlot; 10],
+    tools: &mut [ToolSlot; 11],
     active_tool: usize,
     shapes_active: bool,
     show_shape_picker: bool,
@@ -519,14 +647,16 @@ pub fn draw_tool_wheel(
     show_brush_dynamics: bool,
     tablet: &TabletDiagnostics<'_>,
     selected_shape: Option<&SelectedShapeInspector>,
+    selected_image: Option<&SelectedImageInspector>,
     selection: &SelectionSummary,
+    font_families: &[String],
     actions: &mut Vec<UiAction>,
 ) {
     let screen = ctx.screen_rect();
     let wheel_w = metrics::TOOL_WHEEL_WIDTH;
     let wheel_h = metrics::TOOL_WHEEL_SIZE;
     let props_w = 248.0_f32;
-    let est_props_h = if shapes_active || selected_shape.is_some() {
+    let est_props_h = if shapes_active || selected_shape.is_some() || selected_image.is_some() {
         286.0
     } else {
         268.0
@@ -846,6 +976,17 @@ pub fn draw_tool_wheel(
                     insp,
                     shape_color_target,
                     selection.has_copied_style,
+                    actions,
+                );
+            } else if let Some(insp) = selected_image {
+                draw_selected_image_properties_card(ui, theme, props_w, insp, actions);
+            } else if let Some(insp) = &selection.single_text {
+                draw_selected_text_properties_card(
+                    ui,
+                    theme,
+                    props_w,
+                    insp,
+                    font_families,
                     actions,
                 );
             } else if selection.total() > 0 {
@@ -2214,6 +2355,287 @@ fn draw_selection_clipboard_row(
 }
 
 /// Compact summary card for multi-object selections (strokes, multiple shapes, or mixed).
+/// Property card for a single selected raster image object.
+fn draw_selected_image_properties_card(
+    ui: &mut Ui,
+    theme: &Theme,
+    inner_width: f32,
+    insp: &SelectedImageInspector,
+    actions: &mut Vec<UiAction>,
+) {
+    theme
+        .floating_frame(radius::LG, padding::PANEL)
+        .show(ui, |ui| {
+            ui.set_width(inner_width);
+            ui.spacing_mut().item_spacing.y = space::SM;
+
+            ui.horizontal(|ui| {
+                ui.label(theme.rich(TypeRole::ToolName, "Image"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(theme.rich_colored(TypeRole::BadgeNumeric, "Selected", theme.accent));
+                });
+            });
+
+            ui.label(theme.rich(
+                TypeRole::HelperText,
+                format!(
+                    "{}  ·  {}×{} px{}",
+                    insp.format_label,
+                    insp.width,
+                    insp.height,
+                    if insp.is_cropped { "  ·  cropped" } else { "" }
+                ),
+            ));
+            ui.label(theme.rich(TypeRole::HelperText, insp.name.clone()));
+
+            // Opacity
+            let mut opacity = insp.opacity;
+            ui.horizontal(|ui| {
+                ui.label(theme.rich(TypeRole::PropertyLabel, "Opacity"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(theme.rich(
+                        TypeRole::NumericValue,
+                        format!("{:>3}%", (opacity * 100.0).round() as i32),
+                    ));
+                });
+            });
+            let (o_changed, o_drag) =
+                studio_slider_detailed(ui, theme, &mut opacity, 0.02..=1.0, false);
+            if o_changed {
+                actions.push(UiAction::EditSelectedImageOpacity {
+                    opacity,
+                    continuous: o_drag,
+                });
+            }
+
+            separator_h(ui, theme);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::XS + 2.0;
+                if text_pill_button(
+                    ui,
+                    theme,
+                    if insp.lock_aspect {
+                        "Aspect ✓"
+                    } else {
+                        "Aspect"
+                    },
+                    if insp.lock_aspect {
+                        PillState::Active
+                    } else {
+                        PillState::Idle
+                    },
+                    "Lock aspect ratio while resizing (Shift inverts)",
+                ) {
+                    actions.push(UiAction::ToggleImageAspect);
+                }
+                if text_pill_button(
+                    ui,
+                    theme,
+                    if insp.cropping { "Done Crop" } else { "Crop" },
+                    if insp.cropping {
+                        PillState::Primary
+                    } else {
+                        PillState::Idle
+                    },
+                    "Non-destructive crop (Esc to finish)",
+                ) {
+                    actions.push(UiAction::ToggleImageCrop);
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::XS + 2.0;
+                if text_pill_button(
+                    ui,
+                    theme,
+                    "Forward",
+                    PillState::Idle,
+                    "Bring selection forward",
+                ) {
+                    actions.push(UiAction::SelectionBringForward);
+                }
+                if text_pill_button(
+                    ui,
+                    theme,
+                    "Backward",
+                    PillState::Idle,
+                    "Send selection backward",
+                ) {
+                    actions.push(UiAction::SelectionSendBackward);
+                }
+            });
+
+            ui.add_space(space::XS);
+            draw_selection_clipboard_row(ui, theme, false, actions);
+        });
+}
+
+fn draw_selected_text_properties_card(
+    ui: &mut Ui,
+    theme: &Theme,
+    inner_width: f32,
+    insp: &SelectedTextInspector,
+    font_families: &[String],
+    actions: &mut Vec<UiAction>,
+) {
+    theme
+        .floating_frame(radius::LG, padding::PANEL)
+        .show(ui, |ui| {
+            ui.set_width(inner_width);
+            ui.spacing_mut().item_spacing.y = space::SM;
+            ui.horizontal(|ui| {
+                ui.label(theme.rich(TypeRole::ToolName, "Text"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(theme.rich_colored(TypeRole::BadgeNumeric, "Selected", theme.accent));
+                });
+            });
+
+            // Font family
+            let mut selected_family = insp.font_family.clone();
+            egui::ComboBox::from_id_salt("text_font_family")
+                .selected_text(selected_family.clone())
+                .width(inner_width - 8.0)
+                .show_ui(ui, |ui| {
+                    for fam in font_families.iter().take(200) {
+                        if ui.selectable_label(&selected_family == fam, fam).clicked() {
+                            selected_family = fam.clone();
+                        }
+                    }
+                });
+            if selected_family != insp.font_family {
+                actions.push(UiAction::EditSelectedTextFontFamily {
+                    family: selected_family,
+                });
+            }
+
+            let mut size = insp.font_size;
+            ui.horizontal(|ui| {
+                ui.label(theme.rich(TypeRole::PropertyLabel, "Size"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(theme.rich(TypeRole::NumericValue, format!("{:.0}px", size)));
+                });
+            });
+            let (sc, sd) = studio_slider_detailed(ui, theme, &mut size, 8.0..=96.0, false);
+            if sc {
+                actions.push(UiAction::EditSelectedTextFontSize {
+                    size,
+                    continuous: sd,
+                });
+            }
+
+            let mut weight = insp.weight as f32;
+            ui.horizontal(|ui| {
+                ui.label(theme.rich(TypeRole::PropertyLabel, "Weight"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(theme.rich(TypeRole::NumericValue, format!("{}", weight as i32)));
+                });
+            });
+            let (wc, wd) = studio_slider_detailed(ui, theme, &mut weight, 100.0..=900.0, false);
+            if wc {
+                actions.push(UiAction::EditSelectedTextWeight {
+                    weight: weight as u16,
+                    continuous: wd,
+                });
+            }
+
+            let mut lh = insp.line_height;
+            ui.horizontal(|ui| {
+                ui.label(theme.rich(TypeRole::PropertyLabel, "Line H"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(theme.rich(TypeRole::NumericValue, format!("{:.2}", lh)));
+                });
+            });
+            let (lhc, lhd) = studio_slider_detailed(ui, theme, &mut lh, 0.8..=3.0, false);
+            if lhc {
+                actions.push(UiAction::EditSelectedTextLineHeight {
+                    line_height: lh,
+                    continuous: lhd,
+                });
+            }
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::XS + 2.0;
+                if text_pill_button(
+                    ui,
+                    theme,
+                    "I",
+                    if insp.italic {
+                        PillState::Active
+                    } else {
+                        PillState::Idle
+                    },
+                    "Italic",
+                ) {
+                    actions.push(UiAction::EditSelectedTextItalic {
+                        italic: !insp.italic,
+                    });
+                }
+                if text_pill_button(
+                    ui,
+                    theme,
+                    "L",
+                    if matches!(insp.align, crate::text::TextAlign::Left) {
+                        PillState::Active
+                    } else {
+                        PillState::Idle
+                    },
+                    "Align left",
+                ) {
+                    actions.push(UiAction::EditSelectedTextAlign {
+                        align: crate::text::TextAlign::Left,
+                    });
+                }
+                if text_pill_button(
+                    ui,
+                    theme,
+                    "C",
+                    if matches!(insp.align, crate::text::TextAlign::Center) {
+                        PillState::Active
+                    } else {
+                        PillState::Idle
+                    },
+                    "Align center",
+                ) {
+                    actions.push(UiAction::EditSelectedTextAlign {
+                        align: crate::text::TextAlign::Center,
+                    });
+                }
+                if text_pill_button(
+                    ui,
+                    theme,
+                    "R",
+                    if matches!(insp.align, crate::text::TextAlign::Right) {
+                        PillState::Active
+                    } else {
+                        PillState::Idle
+                    },
+                    "Align right",
+                ) {
+                    actions.push(UiAction::EditSelectedTextAlign {
+                        align: crate::text::TextAlign::Right,
+                    });
+                }
+            });
+
+            let mut col = [
+                insp.color[0] as f32 / 255.0,
+                insp.color[1] as f32 / 255.0,
+                insp.color[2] as f32 / 255.0,
+            ];
+            if ui.color_edit_button_rgb(&mut col).changed() {
+                actions.push(UiAction::EditSelectedTextColor {
+                    color: [
+                        (col[0] * 255.0) as u8,
+                        (col[1] * 255.0) as u8,
+                        (col[2] * 255.0) as u8,
+                        255,
+                    ],
+                });
+            }
+        });
+}
+
 fn draw_selection_summary_card(
     ui: &mut Ui,
     theme: &Theme,
@@ -2232,6 +2654,8 @@ fn draw_selection_summary_card(
                 let title = match selection.category() {
                     SelectionCategory::OnlyStrokes => "Strokes",
                     SelectionCategory::OnlyShapes => "Shapes",
+                    SelectionCategory::OnlyImages => "Images",
+                    SelectionCategory::OnlyTexts => "Text",
                     SelectionCategory::Mixed => "Mixed Selection",
                     SelectionCategory::None => "Selection",
                 };
@@ -3273,6 +3697,18 @@ pub fn draw_bottom_bar(
                                             actions.push(UiAction::SelectionSmoothMore);
                                         }
                                     }
+                                    SelectionCategory::OnlyImages => {
+                                        if text_pill_button(
+                                            ui,
+                                            theme,
+                                            "Crop",
+                                            PillState::Idle,
+                                            "Crop the selected image",
+                                        ) {
+                                            actions.push(UiAction::ToggleImageCrop);
+                                        }
+                                    }
+                                    SelectionCategory::OnlyTexts => {}
                                     SelectionCategory::Mixed | SelectionCategory::None => {}
                                 }
 
@@ -4376,6 +4812,16 @@ fn draw_tool_glyph(painter: &Painter, c: Pos2, kind: ToolKind, ink: Color32, swa
                     1.1_f32,
                     Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 120),
                 ),
+            );
+        }
+        ToolKind::Text => {
+            // Text tool glyph: a crisp "T"
+            let s = EguiStroke::new(1.8_f32, ink);
+            painter.line_segment([c + Vec2::new(-5.5, -5.5), c + Vec2::new(5.5, -5.5)], s);
+            painter.line_segment([c + Vec2::new(0.0, -5.5), c + Vec2::new(0.0, 6.5)], s);
+            painter.line_segment(
+                [c + Vec2::new(-3.0, 6.5), c + Vec2::new(3.0, 6.5)],
+                EguiStroke::new(1.4_f32, ink),
             );
         }
     }

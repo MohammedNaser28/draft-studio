@@ -9,6 +9,8 @@ mod clipboard_wayland;
 mod export;
 mod geometry;
 mod gpu_canvas;
+mod image;
+mod image_renderer;
 mod input;
 #[cfg(target_os = "linux")]
 mod input_linux;
@@ -19,6 +21,7 @@ mod palette;
 mod pressure;
 mod shapes;
 mod starter;
+mod text;
 mod theme;
 mod ui;
 
@@ -90,6 +93,16 @@ fn parse_cli() -> CliOptions {
             preset = ShowcasePreset::Handwriting320;
         } else if arg == "--showcase-handwriting-out" {
             preset = ShowcasePreset::Handwriting55;
+        } else if arg == "--showcase-images" {
+            preset = ShowcasePreset::ImagesShowcase;
+        } else if arg == "--showcase-image-transform" {
+            preset = ShowcasePreset::ImageSelectionTransform;
+        } else if arg == "--showcase-image-crop" {
+            preset = ShowcasePreset::ImageCrop;
+        } else if arg == "--showcase-images-mixed" {
+            preset = ShowcasePreset::ImagesMixed;
+        } else if arg == "--showcase-images-zoom" {
+            preset = ShowcasePreset::ImagesZoom;
         } else if arg == "--export-svg" {
             if let Some(path) = args.next() {
                 export_svg = Some(PathBuf::from(path));
@@ -128,6 +141,15 @@ fn main() -> eframe::Result<()> {
                 | ShowcasePreset::Handwriting55
         ) {
             starter::handwriting_verification_doc(1.0, [0.0, 0.0])
+        } else if matches!(
+            cli.preset,
+            ShowcasePreset::ImagesShowcase
+                | ShowcasePreset::ImageSelectionTransform
+                | ShowcasePreset::ImageCrop
+                | ShowcasePreset::ImagesMixed
+                | ShowcasePreset::ImagesZoom
+        ) {
+            starter::images_showcase_doc(cli.preset)
         } else if cli.showcase_shapes {
             starter::shapes_verification_doc()
         } else {

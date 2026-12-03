@@ -15,6 +15,7 @@
 
 use crate::export::{svg_stroke_bounds, write_svg_shape, write_svg_stroke};
 use crate::geometry::refresh_stroke_cache;
+use crate::image::{ImageAsset, ImageCrop, ImageFormat, ImageObject};
 use crate::model::{
     BrushParams, Document, PressureMapping, PressureProvenance, SceneObjectRef, Stroke,
     StrokePoint, StrokeRenderCache, ToolKind,
@@ -274,10 +275,171 @@ impl ClipboardShape {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipboardText {
+    pub text: String,
+    #[serde(default)]
+    pub spans: Vec<crate::model::TextSpan>,
+    pub transform: Transform,
+    #[serde(default)]
+    pub box_mode: crate::model::TextBoxMode,
+    #[serde(default = "default_clipboard_text_box_width")]
+    pub box_width: f32,
+    #[serde(default = "default_clipboard_text_box_height")]
+    pub box_height: f32,
+    #[serde(default)]
+    pub typography: crate::text::TypographyStyle,
+    #[serde(default = "default_clipboard_text_color")]
+    pub color: [u8; 4],
+    #[serde(default = "default_one_f32")]
+    pub opacity: f32,
+}
+
+fn default_clipboard_text_box_width() -> f32 {
+    320.0
+}
+fn default_clipboard_text_box_height() -> f32 {
+    64.0
+}
+fn default_clipboard_text_color() -> [u8; 4] {
+    [30, 30, 30, 255]
+}
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+impl ClipboardText {
+    pub fn from_object(obj: &crate::model::TextObject) -> Self {
+        Self {
+            text: obj.plain_text(),
+            spans: obj.spans.clone(),
+            transform: obj.transform,
+            box_mode: obj.box_mode,
+            box_width: obj.box_width,
+            box_height: obj.box_height,
+            typography: obj.typography.clone(),
+            color: obj.color,
+            opacity: obj.opacity,
+        }
+    }
+
+    pub fn into_object(&self, id: u64, delta: Vec2) -> crate::model::TextObject {
+        let mut obj = crate::model::TextObject::new(id, Pos2::new(0.0, 0.0));
+        obj.text = self.text.clone();
+        obj.spans = self.spans.clone();
+        if obj.spans.is_empty() && !obj.text.is_empty() {
+            obj.spans
+                .push(crate::model::TextSpan::plain(obj.text.clone()));
+        }
+        obj.sync_text_from_spans();
+        obj.transform = self.transform;
+        obj.box_mode = self.box_mode;
+        obj.box_width = self.box_width;
+        obj.box_height = self.box_height;
+        obj.typography = self.typography.clone();
+        obj.color = self.color;
+        obj.opacity = self.opacity;
+        obj.translate(delta);
+        obj.normalize_loaded();
+        obj
+    }
+
+    pub fn world_bounds(&self) -> Rect {
+        let mut obj = self.into_object(0, Vec2::ZERO);
+        obj.normalize_loaded();
+        obj.world_bounds()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClipboardObject {
     Stroke(ClipboardStroke),
     Shape(ClipboardShape),
+    Image(ClipboardImage),
+    Text(ClipboardText),
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One embedded raster asset referenced by clipboard image entries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipboardAsset {
+    /// Clipboard-local key (matches `ClipboardImage::asset_key`).
+    pub key: u64,
+    pub name: String,
+    pub format: ImageFormat,
+    pub width: u32,
+    pub height: u32,
+    #[serde(with = "crate::image::base64_vec")]
+    pub encoded: Vec<u8>,
+}
+
+/// Raster image placement carried by the clipboard. References `ClipboardAsset.key`;
+/// never contains GPU handles or decoded pixel buffers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipboardImage {
+    pub asset_key: u64,
+    pub transform: Transform,
+    pub opacity: f32,
+    pub crop: ImageCrop,
+    #[serde(default = "default_true")]
+    pub lock_aspect: bool,
+    /// Original source dimensions (bounds math without decoding).
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ClipboardImage {
+    pub fn from_object(obj: &ImageObject, asset: Option<&ImageAsset>) -> Self {
+        let (width, height) = asset
+            .map(|a| (a.width.max(1), a.height.max(1)))
+            .unwrap_or((160, 100));
+        Self {
+            asset_key: obj.asset_id,
+            transform: obj.transform,
+            opacity: obj.opacity,
+            crop: obj.crop,
+            lock_aspect: obj.lock_aspect,
+            width,
+            height,
+        }
+    }
+
+    fn asset_dims(&self) -> (f32, f32) {
+        (self.width.max(1) as f32, self.height.max(1) as f32)
+    }
+
+    pub fn world_bounds(&self) -> Rect {
+        let (w, h) = self.asset_dims();
+        let cx = (self.crop.x + self.crop.w * 0.5 - 0.5) * w;
+        let cy = (self.crop.y + self.crop.h * 0.5 - 0.5) * h;
+        let hx = self.crop.w * w * 0.5;
+        let hy = self.crop.h * h * 0.5;
+        let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
+        let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let p = self
+                .transform
+                .local_to_world(Pos2::new(cx + sx * hx, cy + sy * hy));
+            min.x = min.x.min(p.x);
+            min.y = min.y.min(p.y);
+            max.x = max.x.max(p.x);
+            max.y = max.y.max(p.y);
+        }
+        Rect::from_min_max(min, max)
+    }
+
+    pub fn into_object(&self, id: u64, asset_id: u64, delta: Vec2) -> ImageObject {
+        let mut obj = ImageObject::new(id, asset_id, self.transform);
+        obj.opacity = self.opacity;
+        obj.crop = self.crop;
+        obj.lock_aspect = self.lock_aspect;
+        obj.translate(delta);
+        obj.normalize_loaded();
+        obj
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -296,13 +458,44 @@ pub struct ClipboardPayload {
     pub version: u32,
     pub world_bounds: [[f32; 2]; 2],
     pub entries: Vec<ClipboardEntry>,
+    /// Embedded raster assets referenced by image entries (base64-encoded original bytes).
+    #[serde(default)]
+    pub assets: Vec<ClipboardAsset>,
 }
 
 impl ClipboardPayload {
-    pub fn from_entries(mut entries: Vec<ClipboardEntry>) -> Option<Self> {
+    pub fn from_entries(entries: Vec<ClipboardEntry>) -> Option<Self> {
+        Self::from_entries_with_assets(entries, Vec::new())
+    }
+
+    pub fn from_entries_with_assets(
+        entries: Vec<ClipboardEntry>,
+        assets: Vec<ClipboardAsset>,
+    ) -> Option<Self> {
+        let mut entries = entries;
         entries.retain_mut(|e| match &mut e.object {
             ClipboardObject::Stroke(s) => s.sanitize_in_place(),
             ClipboardObject::Shape(sh) => sh.sanitize_in_place(),
+            ClipboardObject::Image(img) => {
+                img.crop.normalize();
+                img.width = img.width.max(1);
+                img.height = img.height.max(1);
+                img.transform.normalize();
+                img.opacity = if img.opacity.is_finite() {
+                    img.opacity.clamp(0.01, 1.0)
+                } else {
+                    1.0
+                };
+                true
+            }
+            ClipboardObject::Text(t) => {
+                t.opacity = if t.opacity.is_finite() {
+                    t.opacity.clamp(0.01, 1.0)
+                } else {
+                    1.0
+                };
+                true
+            }
         });
         if entries.is_empty() {
             return None;
@@ -313,6 +506,7 @@ impl ClipboardPayload {
             version: CLIPBOARD_SCHEMA_VERSION,
             world_bounds: [[rect.min.x, rect.min.y], [rect.max.x, rect.max.y]],
             entries,
+            assets,
         })
     }
 
@@ -323,30 +517,120 @@ impl ClipboardPayload {
             return None;
         }
         let mut entries = Vec::with_capacity(selected.len());
+        let mut assets: Vec<ClipboardAsset> = Vec::new();
         for layer in &doc.layers {
             if !layer.visible {
                 continue;
             }
-            for s in &layer.strokes {
-                if selected.contains(&SceneObjectRef::Stroke(s.id)) {
-                    if let Some(cs) = ClipboardStroke::from_stroke(s) {
+            if layer.has_custom_z_order() {
+                for &obj in &layer.z_order {
+                    if !selected.contains(&obj) {
+                        continue;
+                    }
+                    match obj {
+                        SceneObjectRef::Stroke(id) => {
+                            if let Some(s) = layer.strokes.iter().find(|s| s.id == id) {
+                                if let Some(cs) = ClipboardStroke::from_stroke(s) {
+                                    entries.push(ClipboardEntry {
+                                        source_layer_id: layer.id,
+                                        object: ClipboardObject::Stroke(cs),
+                                    });
+                                }
+                            }
+                        }
+                        SceneObjectRef::Shape(id) => {
+                            if let Some(sh) = layer.shapes.iter().find(|sh| sh.id == id) {
+                                entries.push(ClipboardEntry {
+                                    source_layer_id: layer.id,
+                                    object: ClipboardObject::Shape(ClipboardShape::from_shape(sh)),
+                                });
+                            }
+                        }
+                        SceneObjectRef::Image(id) => {
+                            if let Some(image) = layer.images.iter().find(|i| i.id == id) {
+                                let asset = doc.assets.get(image.asset_id);
+                                if let Some(asset) = asset {
+                                    if !assets.iter().any(|a| a.key == asset.id) {
+                                        assets.push(ClipboardAsset {
+                                            key: asset.id,
+                                            name: asset.name.clone(),
+                                            format: asset.format,
+                                            width: asset.width,
+                                            height: asset.height,
+                                            encoded: asset.encoded.as_slice().to_vec(),
+                                        });
+                                    }
+                                }
+                                entries.push(ClipboardEntry {
+                                    source_layer_id: layer.id,
+                                    object: ClipboardObject::Image(ClipboardImage::from_object(
+                                        image, asset,
+                                    )),
+                                });
+                            }
+                        }
+                        SceneObjectRef::Text(id) => {
+                            if let Some(text) = layer.texts.iter().find(|t| t.id == id) {
+                                entries.push(ClipboardEntry {
+                                    source_layer_id: layer.id,
+                                    object: ClipboardObject::Text(ClipboardText::from_object(text)),
+                                });
+                            }
+                        }
+                    }
+                }
+            } else {
+                for s in &layer.strokes {
+                    if selected.contains(&SceneObjectRef::Stroke(s.id)) {
+                        if let Some(cs) = ClipboardStroke::from_stroke(s) {
+                            entries.push(ClipboardEntry {
+                                source_layer_id: layer.id,
+                                object: ClipboardObject::Stroke(cs),
+                            });
+                        }
+                    }
+                }
+                for sh in &layer.shapes {
+                    if selected.contains(&SceneObjectRef::Shape(sh.id)) {
                         entries.push(ClipboardEntry {
                             source_layer_id: layer.id,
-                            object: ClipboardObject::Stroke(cs),
+                            object: ClipboardObject::Shape(ClipboardShape::from_shape(sh)),
+                        });
+                    }
+                }
+                for image in &layer.images {
+                    if !selected.contains(&SceneObjectRef::Image(image.id)) {
+                        continue;
+                    }
+                    let asset = doc.assets.get(image.asset_id);
+                    if let Some(asset) = asset {
+                        if !assets.iter().any(|a| a.key == asset.id) {
+                            assets.push(ClipboardAsset {
+                                key: asset.id,
+                                name: asset.name.clone(),
+                                format: asset.format,
+                                width: asset.width,
+                                height: asset.height,
+                                encoded: asset.encoded.as_slice().to_vec(),
+                            });
+                        }
+                    }
+                    entries.push(ClipboardEntry {
+                        source_layer_id: layer.id,
+                        object: ClipboardObject::Image(ClipboardImage::from_object(image, asset)),
+                    });
+                }
+                for text in &layer.texts {
+                    if selected.contains(&SceneObjectRef::Text(text.id)) {
+                        entries.push(ClipboardEntry {
+                            source_layer_id: layer.id,
+                            object: ClipboardObject::Text(ClipboardText::from_object(text)),
                         });
                     }
                 }
             }
-            for sh in &layer.shapes {
-                if selected.contains(&SceneObjectRef::Shape(sh.id)) {
-                    entries.push(ClipboardEntry {
-                        source_layer_id: layer.id,
-                        object: ClipboardObject::Shape(ClipboardShape::from_shape(sh)),
-                    });
-                }
-            }
         }
-        Self::from_entries(entries)
+        Self::from_entries_with_assets(entries, assets)
     }
 
     #[allow(dead_code)]
@@ -401,7 +685,7 @@ impl ClipboardPayload {
                 raw.version
             )));
         }
-        Self::from_entries(raw.entries).ok_or_else(|| {
+        Self::from_entries_with_assets(raw.entries, raw.assets).ok_or_else(|| {
             ClipboardError::InvalidNativePayload(
                 "clipboard payload contains no valid objects".into(),
             )
@@ -432,6 +716,27 @@ impl ClipboardPayload {
         let mut inserted = Vec::with_capacity(self.entries.len());
         let mut new_strokes = Vec::new();
         let mut new_shapes = Vec::new();
+        let mut new_images = Vec::new();
+        let mut new_texts = Vec::new();
+
+        // Re-embed referenced assets once; the document store de-duplicates identical bytes.
+        let mut asset_map: HashMap<u64, u64> = HashMap::new();
+        for asset in &self.assets {
+            if asset.encoded.len() > crate::image::MAX_ENCODED_IMAGE_BYTES {
+                continue;
+            }
+            let provisional = doc.alloc_id();
+            let built = ImageAsset::from_encoded(
+                provisional,
+                asset.name.clone(),
+                asset.format,
+                asset.width.max(1),
+                asset.height.max(1),
+                std::sync::Arc::new(asset.encoded.clone()),
+            );
+            let (doc_asset_id, _reused) = doc.assets.insert(built);
+            asset_map.insert(asset.key, doc_asset_id);
+        }
 
         for entry in &self.entries {
             let new_id = doc.alloc_id();
@@ -446,12 +751,58 @@ impl ClipboardPayload {
                     inserted.push(SceneObjectRef::Shape(new_id));
                     new_shapes.push(sh);
                 }
+                ClipboardObject::Image(cimg) => {
+                    let Some(&doc_asset_id) = asset_map.get(&cimg.asset_key) else {
+                        continue;
+                    };
+                    let obj = cimg.into_object(new_id, doc_asset_id, delta);
+                    inserted.push(SceneObjectRef::Image(new_id));
+                    new_images.push(obj);
+                }
+                ClipboardObject::Text(ct) => {
+                    let obj = ct.into_object(new_id, delta);
+                    inserted.push(SceneObjectRef::Text(new_id));
+                    new_texts.push(obj);
+                }
             }
         }
 
         let layer = &mut doc.layers[target_layer_idx];
-        layer.strokes.extend(new_strokes);
-        layer.shapes.extend(new_shapes);
+        // Determine whether pasted order breaks canonical (strokes -> shapes -> images -> texts) order
+        // or places lower-ranked objects above existing higher-ranked ones.
+        let mut max_kind_rank = 0u8;
+        let mut interleaved = false;
+        for &r in &inserted {
+            let rank = match r {
+                SceneObjectRef::Stroke(_) => 0,
+                SceneObjectRef::Shape(_) => 1,
+                SceneObjectRef::Image(_) => 2,
+                SceneObjectRef::Text(_) => 3,
+            };
+            if rank < max_kind_rank {
+                interleaved = true;
+                break;
+            }
+            max_kind_rank = rank;
+        }
+        let placing_below_existing_higher = (!new_strokes.is_empty()
+            && (!layer.shapes.is_empty() || !layer.images.is_empty() || !layer.texts.is_empty()))
+            || (!new_shapes.is_empty() && (!layer.images.is_empty() || !layer.texts.is_empty()))
+            || (!new_images.is_empty() && !layer.texts.is_empty());
+
+        if layer.has_custom_z_order() || interleaved || placing_below_existing_higher {
+            layer.ensure_z_order_populated();
+            layer.strokes.extend(new_strokes);
+            layer.shapes.extend(new_shapes);
+            layer.images.extend(new_images);
+            layer.texts.extend(new_texts);
+            layer.z_order.extend(inserted.iter().copied());
+        } else {
+            layer.strokes.extend(new_strokes);
+            layer.shapes.extend(new_shapes);
+            layer.images.extend(new_images);
+            layer.texts.extend(new_texts);
+        }
 
         Ok(inserted)
     }
@@ -463,6 +814,8 @@ fn compute_entries_bounds(entries: &[ClipboardEntry]) -> Option<Rect> {
         let r = match &entry.object {
             ClipboardObject::Stroke(s) => s.world_bounds(),
             ClipboardObject::Shape(sh) => Some(sh.world_bounds()),
+            ClipboardObject::Image(img) => Some(img.world_bounds()),
+            ClipboardObject::Text(t) => Some(t.world_bounds()),
         };
         if let Some(b) = r {
             acc = Some(match acc {
@@ -671,15 +1024,37 @@ pub struct OutgoingClipboardData {
     pub png_bytes: Option<Vec<u8>>,
 }
 
+/// A payload that is exactly one PNG image yields its original encoded bytes (external PNG paste).
+fn single_png_image(payload: &ClipboardPayload) -> Option<Vec<u8>> {
+    if payload.entries.len() != 1 || payload.assets.len() != 1 {
+        return None;
+    }
+    let ClipboardObject::Image(img) = &payload.entries[0].object else {
+        return None;
+    };
+    let asset = payload.assets.iter().find(|a| a.key == img.asset_key)?;
+    if asset.format == ImageFormat::Png {
+        Some(asset.encoded.clone())
+    } else {
+        None
+    }
+}
+
+/// A payload that is exactly one raster image can also be offered as `image/png`,
+/// which lets users paste Draft Studio images directly into other applications.
+
 impl OutgoingClipboardData {
     pub fn from_payload(payload: &ClipboardPayload) -> Result<Self, ClipboardError> {
         let native_json = payload.to_json_bytes()?;
         let svg_str = render_clipboard_svg(payload);
+        // A payload that is exactly one raster image can also be offered as `image/png`,
+        // which lets users paste Draft Studio images directly into other applications.
+        let png_bytes = single_png_image(payload);
         Ok(Self {
             native_json: Some(native_json),
             svg_xml: Some(svg_str.as_bytes().to_vec()),
             plain_text: Some(svg_str),
-            png_bytes: None,
+            png_bytes,
         })
     }
 
@@ -1251,6 +1626,7 @@ pub fn render_clipboard_svg(payload: &ClipboardPayload) -> String {
     let mut bounds: Option<Rect> = None;
     let mut temp_strokes: Vec<(usize, Stroke)> = Vec::new();
     let mut temp_shapes: Vec<(usize, VectorShape)> = Vec::new();
+    let mut temp_texts: Vec<(usize, crate::model::TextObject)> = Vec::new();
 
     for (idx, entry) in payload.entries.iter().enumerate() {
         match &entry.object {
@@ -1273,6 +1649,22 @@ pub fn render_clipboard_svg(payload: &ClipboardPayload) -> String {
                 });
                 temp_shapes.push((idx, sh));
             }
+            ClipboardObject::Image(img) => {
+                let sb = img.world_bounds();
+                bounds = Some(match bounds {
+                    Some(b) => b.union(sb),
+                    None => sb,
+                });
+            }
+            ClipboardObject::Text(ct) => {
+                let t = ct.into_object((idx as u64) + 1, Vec2::ZERO);
+                let sb = t.world_bounds();
+                bounds = Some(match bounds {
+                    Some(b) => b.union(sb),
+                    None => sb,
+                });
+                temp_texts.push((idx, t));
+            }
         }
     }
 
@@ -1287,8 +1679,40 @@ pub fn render_clipboard_svg(payload: &ClipboardPayload) -> String {
         rect.min.x, rect.min.y, vw, vh, vw, vh
     ));
 
+    // Embedded assets are declared once and referenced by every placement.
+    if payload
+        .entries
+        .iter()
+        .any(|e| matches!(e.object, ClipboardObject::Image(_)))
+    {
+        svg.push_str("  <defs>\n");
+        for asset in &payload.assets {
+            svg.push_str(&format!(
+                "    <image id=\"cb_asset_{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"data:{};base64,{}\"/>\n",
+                asset.key,
+                asset.width.max(1),
+                asset.height.max(1),
+                asset.format.mime(),
+                crate::image::encode_base64(&asset.encoded),
+            ));
+        }
+        for (idx, entry) in payload.entries.iter().enumerate() {
+            if let ClipboardObject::Image(img) = &entry.object {
+                if !img.crop.is_full() {
+                    let (x, y, w, h) =
+                        crate::export::svg_image_clip_rect(&img.crop, img.width, img.height);
+                    svg.push_str(&format!(
+                        "    <clipPath id=\"cb_clip_{idx}\"><rect x=\"{x:.4}\" y=\"{y:.4}\" width=\"{w:.4}\" height=\"{h:.4}\"/></clipPath>\n"
+                    ));
+                }
+            }
+        }
+        svg.push_str("  </defs>\n");
+    }
+
     let mut s_cur = 0usize;
     let mut sh_cur = 0usize;
+    let mut t_cur = 0usize;
     for idx in 0..payload.entries.len() {
         if s_cur < temp_strokes.len() && temp_strokes[s_cur].0 == idx {
             write_svg_stroke(&mut svg, &temp_strokes[s_cur].1);
@@ -1296,6 +1720,25 @@ pub fn render_clipboard_svg(payload: &ClipboardPayload) -> String {
         } else if sh_cur < temp_shapes.len() && temp_shapes[sh_cur].0 == idx {
             write_svg_shape(&mut svg, &temp_shapes[sh_cur].1);
             sh_cur += 1;
+        } else if t_cur < temp_texts.len() && temp_texts[t_cur].0 == idx {
+            crate::export::write_svg_text(&mut svg, &temp_texts[t_cur].1);
+            t_cur += 1;
+        } else if let ClipboardObject::Image(img) = &payload.entries[idx].object {
+            let clip_id = if img.crop.is_full() {
+                None
+            } else {
+                Some(format!("cb_clip_{idx}"))
+            };
+            crate::export::write_svg_image_use(
+                &mut svg,
+                &img.transform,
+                img.opacity,
+                &img.crop,
+                img.width,
+                img.height,
+                &format!("#cb_asset_{}", img.asset_key),
+                clip_id.as_deref(),
+            );
         }
     }
 
@@ -3604,6 +4047,8 @@ mod tests {
             match &entry.object {
                 ClipboardObject::Stroke(_) => stroke_count += 1,
                 ClipboardObject::Shape(sh) => kinds.push(sh.geometry.kind()),
+                ClipboardObject::Image(_) => {}
+                ClipboardObject::Text(_) => {}
             }
         }
         assert_eq!(stroke_count, 1);

@@ -1,8 +1,10 @@
 use crate::geometry::refresh_stroke_cache;
+use crate::image::{ImageAsset, ImageCrop, ImageFormat, ImageObject};
 use crate::model::{
     BrushParams, Camera, Document, DrawingSettings, GridType, Layer, MeasureUnit, PaperType,
     PressureMapping, PressureProvenance, Stroke, StrokePoint, StrokeRenderCache, ToolKind,
 };
+use crate::shapes::Transform;
 
 fn make_line(
     id: u64,
@@ -810,6 +812,7 @@ pub fn architectural_pavilion_doc() -> Document {
         layers: vec![construction, washes, ink, notes],
         active_layer: 2,
         next_id,
+        assets: Default::default(),
     }
 }
 
@@ -944,6 +947,7 @@ pub fn industrial_lamp_doc() -> Document {
         layers: vec![light, base],
         active_layer: 1,
         next_id,
+        assets: Default::default(),
     }
 }
 
@@ -1175,6 +1179,7 @@ pub fn shapes_verification_doc() -> Document {
         layers: vec![base_fills, outlines, overlay],
         active_layer: 1,
         next_id: 400,
+        assets: Default::default(),
     }
 }
 
@@ -1432,6 +1437,7 @@ pub fn brushes_showcase_doc(zoom: f32, center: [f32; 2]) -> Document {
         layers: vec![washes, ink, tech],
         active_layer: 1,
         next_id,
+        assets: Default::default(),
     }
 }
 
@@ -1786,5 +1792,204 @@ pub fn handwriting_verification_doc(zoom: f32, center: [f32; 2]) -> Document {
         layers: vec![layer],
         active_layer: 0,
         next_id,
+        assets: Default::default(),
     }
+}
+
+fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, width, height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().expect("png header");
+        writer.write_image_data(rgba).expect("png data");
+    }
+    out
+}
+
+fn sample_image_png_a() -> Vec<u8> {
+    let (w, h) = (320u32, 220u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let fx = x as f32 / w as f32;
+            let fy = y as f32 / h as f32;
+            let r = (40.0 + 160.0 * fx) as u8;
+            let g = (60.0 + 140.0 * (1.0 - fy)) as u8;
+            let b = (120.0 + 100.0 * fy) as u8;
+            let checker = ((x / 20 + y / 20) % 2) == 0;
+            rgba[i] = if checker { r } else { r.saturating_sub(24) };
+            rgba[i + 1] = if checker { g } else { g.saturating_add(18) };
+            rgba[i + 2] = b;
+            rgba[i + 3] = 255;
+        }
+    }
+    // accent bar
+    for y in 18..46 {
+        for x in 18..(w - 18) {
+            let i = ((y * w + x) * 4) as usize;
+            rgba[i] = 224;
+            rgba[i + 1] = 90;
+            rgba[i + 2] = 71;
+            rgba[i + 3] = 255;
+        }
+    }
+    encode_rgba_png(w, h, &rgba)
+}
+
+fn sample_image_png_b() -> Vec<u8> {
+    let (w, h) = (260u32, 260u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            let ring = ((d / 18.0).fract() * 255.0) as u8;
+            rgba[i] = 50;
+            rgba[i + 1] = ring;
+            rgba[i + 2] = 150;
+            rgba[i + 3] = if d < 118.0 { 230 } else { 0 };
+        }
+    }
+    encode_rgba_png(w, h, &rgba)
+}
+
+fn sample_image_jpeg() -> Vec<u8> {
+    let (w, h) = (280u32, 180u32);
+    let img = image::RgbaImage::from_fn(w, h, |x, y| {
+        let fx = x as f32 / w as f32;
+        let fy = y as f32 / h as f32;
+        image::Rgba([
+            (80.0 + 120.0 * fx) as u8,
+            (90.0 + 110.0 * fy) as u8,
+            (180.0 - 80.0 * fx) as u8,
+            255,
+        ])
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, image::ImageFormat::Jpeg)
+        .expect("jpeg encode");
+    out.into_inner()
+}
+
+/// Phase 2 image showcase for automated screenshots and manual verification.
+pub fn images_showcase_doc(preset: crate::app::ShowcasePreset) -> Document {
+    let mut doc = Document::new_blank("image-showcase", "Image Engine Showcase");
+    doc.settings.paper = PaperType::DraftingPaper;
+    doc.settings.grid = GridType::Dot;
+    doc.settings.show_measurements = true;
+    doc.layers = vec![Layer::new(1, "Reference"), Layer::new(2, "Markup")];
+    doc.active_layer = 1;
+    doc.next_id = 100;
+
+    let bytes_a = sample_image_png_a();
+    let bytes_b = sample_image_png_b();
+    let bytes_jpg = sample_image_jpeg();
+    let asset_a = ImageAsset::from_encoded_bytes(10, "gradient.png", ImageFormat::Png, bytes_a)
+        .expect("asset a");
+    let asset_b = ImageAsset::from_encoded_bytes(11, "rings.png", ImageFormat::Png, bytes_b)
+        .expect("asset b");
+    let asset_j = ImageAsset::from_encoded_bytes(12, "photo.jpg", ImageFormat::Jpeg, bytes_jpg)
+        .expect("asset j");
+    let (aid_a, _) = doc.assets.insert(asset_a);
+    let (aid_b, _) = doc.assets.insert(asset_b);
+    let (aid_j, _) = doc.assets.insert(asset_j);
+
+    let mut img1 = ImageObject::new(
+        20,
+        aid_a,
+        Transform {
+            position: [-180.0, -40.0],
+            rotation: 0.0,
+            scale: [0.9, 0.9],
+        },
+    );
+    let mut img2 = ImageObject::new(
+        21,
+        aid_b,
+        Transform {
+            position: [170.0, -20.0],
+            rotation: 0.22,
+            scale: [0.75, 0.75],
+        },
+    );
+    img2.opacity = 0.92;
+    let img3 = ImageObject::new(
+        22,
+        aid_j,
+        Transform {
+            position: [20.0, 150.0],
+            rotation: -0.12,
+            scale: [0.8, 0.8],
+        },
+    );
+
+    match preset {
+        crate::app::ShowcasePreset::ImageSelectionTransform => {
+            img1.transform.rotation = 0.18;
+            img1.transform.scale = [1.05, 0.85];
+        }
+        crate::app::ShowcasePreset::ImageCrop => {
+            img1.crop = ImageCrop {
+                x: 0.15,
+                y: 0.12,
+                w: 0.55,
+                h: 0.62,
+            };
+        }
+        crate::app::ShowcasePreset::ImagesZoom => {
+            doc.camera.zoom = 2.4;
+            doc.camera.center = [img1.transform.position[0], img1.transform.position[1]];
+        }
+        _ => {}
+    }
+
+    if matches!(
+        preset,
+        crate::app::ShowcasePreset::ImagesMixed | crate::app::ShowcasePreset::ImageCrop
+    ) {
+        // Add a few vector marks on top layer to satisfy "mixed images+strokes+shapes".
+        let mut markup = doc.layers[1].clone();
+        markup.strokes.push(make_polyline(
+            30,
+            ToolKind::Pen,
+            [224, 90, 71, 255],
+            3.2,
+            1.0,
+            0.2,
+            &[(-260.0, -140.0), (-120.0, -140.0), (-100.0, -60.0)],
+        ));
+        markup.shapes.push(crate::shapes::VectorShape::new(
+            31,
+            crate::shapes::ShapeGeometry::RoundedRectangle {
+                width: 180.0,
+                height: 110.0,
+                corner_radius: 18.0,
+            },
+            Transform::from_position(egui::Pos2::new(180.0, 120.0)),
+            crate::shapes::ShapeStyle {
+                stroke_color: [66, 152, 164, 255],
+                fill_color: [66, 152, 164, 70],
+                fill_enabled: true,
+                stroke_width: 2.4,
+                opacity: 1.0,
+            },
+        ));
+        doc.layers[1] = markup;
+    }
+
+    doc.layers[0].images.push(img1);
+    doc.layers[0].images.push(img2);
+    if !matches!(preset, crate::app::ShowcasePreset::ImageCrop) {
+        doc.layers[0].images.push(img3);
+    }
+    doc.ensure_next_id_valid();
+    doc
 }

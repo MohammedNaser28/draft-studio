@@ -1,3 +1,4 @@
+use crate::image::{ImageAssetStore, ImageObject};
 use crate::shapes::VectorShape;
 use egui::{Color32, Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
@@ -477,7 +478,8 @@ impl PressureMapping {
             | ToolKind::WirePen
             | ToolKind::Select
             | ToolKind::Slice
-            | ToolKind::Eraser => Self {
+            | ToolKind::Eraser
+            | ToolKind::Text => Self {
                 width_enabled: false,
                 width_min_scale: 1.0,
                 width_max_scale: 1.0,
@@ -539,6 +541,7 @@ pub enum ToolKind {
     Select,
     Slice,
     Eraser,
+    Text,
 }
 
 impl ToolKind {
@@ -554,6 +557,7 @@ impl ToolKind {
             ToolKind::Select => "Select",
             ToolKind::Slice => "Slice",
             ToolKind::Eraser => "Eraser",
+            ToolKind::Text => "Text",
         }
     }
 
@@ -569,11 +573,15 @@ impl ToolKind {
             ToolKind::Select => "Pick, nudge, scale & recolor",
             ToolKind::Slice => "Cut or erase vector strokes",
             ToolKind::Eraser => "Erase strokes & shapes",
+            ToolKind::Text => "Create and edit text objects",
         }
     }
 
     pub fn is_drawing_tool(self) -> bool {
-        !matches!(self, ToolKind::Select | ToolKind::Slice | ToolKind::Eraser)
+        !matches!(
+            self,
+            ToolKind::Select | ToolKind::Slice | ToolKind::Eraser | ToolKind::Text
+        )
     }
 
     pub fn supports_pressure_dynamics(self) -> bool {
@@ -686,6 +694,16 @@ impl ToolKind {
                 smoothing: 0.0,
                 stabilization: 0.0,
                 color: [224, 90, 71, 255],
+                pressure_mapping: PressureMapping::for_tool(self),
+                brush_params: BrushParams::for_tool(self),
+            },
+            ToolKind::Text => ToolSlot {
+                kind: self,
+                width: 2.0,
+                opacity: 1.0,
+                smoothing: 0.0,
+                stabilization: 0.0,
+                color: [30, 30, 30, 255],
                 pressure_mapping: PressureMapping::for_tool(self),
                 brush_params: BrushParams::for_tool(self),
             },
@@ -887,22 +905,246 @@ impl Stroke {
     }
 }
 
-/// Typed reference to any selectable object on a layer, keeping stroke and shape
-/// operations explicit for unified mixed selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Typed reference to any selectable object on a layer, keeping object operations explicit
+/// for unified mixed selection and arbitrary per-layer z-order interleaving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[allow(dead_code)]
 pub enum SceneObjectRef {
     Stroke(u64),
     Shape(u64),
+    Image(u64),
+    Text(u64),
 }
 
 impl SceneObjectRef {
     #[allow(dead_code)]
     pub fn id(self) -> u64 {
         match self {
-            SceneObjectRef::Stroke(id) | SceneObjectRef::Shape(id) => id,
+            SceneObjectRef::Stroke(id)
+            | SceneObjectRef::Shape(id)
+            | SceneObjectRef::Image(id)
+            | SceneObjectRef::Text(id) => id,
         }
     }
+}
+
+/// Per-range text formatting override. `None` fields inherit from the object's base typography.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct TextSpanStyle {
+    #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default)]
+    pub font_style: Option<crate::text::FontStyleSetting>,
+    #[serde(default)]
+    pub weight: Option<u16>,
+    #[serde(default)]
+    pub font_size_px: Option<f32>,
+    #[serde(default)]
+    pub color: Option<[u8; 4]>,
+    #[serde(default)]
+    pub underline: bool,
+}
+
+impl TextSpanStyle {
+    pub fn is_empty(&self) -> bool {
+        self.font_family.is_none()
+            && self.font_style.is_none()
+            && self.weight.is_none()
+            && self.font_size_px.is_none()
+            && self.color.is_none()
+            && !self.underline
+    }
+}
+
+/// A contiguous run of text with optional formatting overrides.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextSpan {
+    pub text: String,
+    #[serde(default)]
+    pub style: TextSpanStyle,
+}
+
+impl TextSpan {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            style: TextSpanStyle::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextBoxMode {
+    /// Width grows with content; no wrapping box.
+    Point,
+    /// Fixed width, height grows to fit wrapped content.
+    Bounded,
+}
+
+impl Default for TextBoxMode {
+    fn default() -> Self {
+        Self::Point
+    }
+}
+
+/// Persistent editable text scene object.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextObject {
+    pub id: u64,
+    /// Logical plain-text content (source of truth for editing/copy). Spans must cover this text.
+    #[serde(default)]
+    pub text: String,
+    /// Rich-text runs. When empty, base typography applies to whole text.
+    #[serde(default)]
+    pub spans: Vec<TextSpan>,
+    /// World-space anchor/origin transform (position, rotation, scale).
+    #[serde(default = "TextObject::default_transform")]
+    pub transform: crate::shapes::Transform,
+    /// Box mode: point or bounded.
+    #[serde(default)]
+    pub box_mode: TextBoxMode,
+    /// Width constraint in world units. For point text this is ignored for wrapping.
+    #[serde(default = "TextObject::default_box_width")]
+    pub box_width: f32,
+    /// Height in world units (auto-grown for bounded text; retained for compatibility).
+    #[serde(default = "TextObject::default_box_height")]
+    pub box_height: f32,
+    /// Base typography applied to text unless overridden by spans.
+    #[serde(default)]
+    pub typography: crate::text::TypographyStyle,
+    /// Base text color RGBA.
+    #[serde(default = "TextObject::default_color")]
+    pub color: [u8; 4],
+    #[serde(default = "default_one")]
+    pub opacity: f32,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+impl TextObject {
+    fn default_transform() -> crate::shapes::Transform {
+        crate::shapes::Transform::default()
+    }
+    fn default_box_width() -> f32 {
+        320.0
+    }
+    fn default_box_height() -> f32 {
+        64.0
+    }
+    fn default_color() -> [u8; 4] {
+        [30, 30, 30, 255]
+    }
+
+    pub fn new(id: u64, position: Pos2) -> Self {
+        let transform = crate::shapes::Transform::from_position(position);
+        Self {
+            id,
+            text: String::new(),
+            spans: Vec::new(),
+            transform,
+            box_mode: TextBoxMode::Point,
+            box_width: Self::default_box_width(),
+            box_height: Self::default_box_height(),
+            typography: crate::text::TypographyStyle::default(),
+            color: Self::default_color(),
+            opacity: 1.0,
+            visible: true,
+            locked: false,
+        }
+    }
+
+    pub fn normalize_loaded(&mut self) {
+        self.transform.normalize();
+        self.opacity = if self.opacity.is_finite() {
+            self.opacity.clamp(0.01, 1.0)
+        } else {
+            1.0
+        };
+        self.box_width = if self.box_width.is_finite() {
+            self.box_width.clamp(20.0, 20_000.0)
+        } else {
+            Self::default_box_width()
+        };
+        self.box_height = if self.box_height.is_finite() {
+            self.box_height.clamp(10.0, 20_000.0)
+        } else {
+            Self::default_box_height()
+        };
+        self.typography.sanitize_in_place();
+        if self.spans.is_empty() && !self.text.is_empty() {
+            self.spans.push(TextSpan::plain(self.text.clone()));
+        }
+        self.sync_text_from_spans();
+    }
+
+    pub fn plain_text(&self) -> String {
+        if self.spans.is_empty() {
+            self.text.clone()
+        } else {
+            self.spans.iter().map(|s| s.text.as_str()).collect()
+        }
+    }
+
+    pub fn sync_text_from_spans(&mut self) {
+        if !self.spans.is_empty() {
+            self.text = self.spans.iter().map(|s| s.text.as_str()).collect();
+        }
+    }
+
+    pub fn set_plain_text(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.text = text.clone();
+        self.spans.clear();
+        if !text.is_empty() {
+            self.spans.push(TextSpan::plain(text));
+        }
+    }
+
+    /// Approximate local-space bounds for hit-testing/selection before layout is available.
+    pub fn local_bounds(&self) -> Rect {
+        let w = self.box_width.max(20.0);
+        let h = self
+            .box_height
+            .max(self.typography.font_size_px * self.typography.line_height);
+        Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(w, h))
+    }
+
+    pub fn world_bounds(&self) -> Rect {
+        let local = self.local_bounds();
+        let corners = [
+            Pos2::new(local.min.x, local.min.y),
+            Pos2::new(local.max.x, local.min.y),
+            Pos2::new(local.max.x, local.max.y),
+            Pos2::new(local.min.x, local.max.y),
+        ];
+        let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
+        let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for c in corners {
+            let p = self.transform.local_to_world(c);
+            min.x = min.x.min(p.x);
+            min.y = min.y.min(p.y);
+            max.x = max.x.max(p.x);
+            max.y = max.y.max(p.y);
+        }
+        Rect::from_min_max(min, max)
+    }
+
+    pub fn translate(&mut self, delta: Vec2) {
+        self.transform.position[0] += delta.x;
+        self.transform.position[1] += delta.y;
+    }
+}
+
+/// Unified per-layer z-order adjustment operation supporting strokes, shapes, images,
+/// and text objects seamlessly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZOrderOp {
+    BringForward,
+    SendBackward,
+    BringToFront,
+    SendToBack,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -915,6 +1157,20 @@ pub struct Layer {
     pub strokes: Vec<Stroke>,
     #[serde(default)]
     pub shapes: Vec<VectorShape>,
+    /// Raster image instances.
+    #[serde(default)]
+    pub images: Vec<ImageObject>,
+    /// Editable text objects.
+    #[serde(default)]
+    pub texts: Vec<TextObject>,
+    /// Optional explicit back-to-front unified z-order across all object types in this layer.
+    ///
+    /// When empty (default / legacy documents), canonical order is `strokes -> shapes -> images -> texts`
+    /// with zero per-frame sorting or memory overhead. Once populated via reordering or interleaved
+    /// insertion, every renderer (GPU + CPU), hit-tester, SVG exporter, and copy/duplicate path
+    /// honors this exact sequence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub z_order: Vec<SceneObjectRef>,
 }
 
 impl Layer {
@@ -927,17 +1183,294 @@ impl Layer {
             opacity: 1.0,
             strokes: Vec::new(),
             shapes: Vec::new(),
+            images: Vec::new(),
+            texts: Vec::new(),
+            z_order: Vec::new(),
         }
     }
 
     #[allow(dead_code)]
     pub fn object_count(&self) -> usize {
-        self.strokes.len() + self.shapes.len()
+        self.strokes.len() + self.shapes.len() + self.images.len() + self.texts.len()
     }
 
     #[allow(dead_code)]
     pub fn is_editable(&self) -> bool {
         self.visible && !self.locked
+    }
+
+    /// True when this layer carries an explicit interleaved z-order list.
+    #[inline]
+    pub fn has_custom_z_order(&self) -> bool {
+        !self.z_order.is_empty()
+    }
+
+    /// Populate `z_order` from canonical `strokes -> shapes -> images -> texts` if not yet populated.
+    pub fn ensure_z_order_populated(&mut self) {
+        if !self.z_order.is_empty() {
+            self.sync_z_order();
+            return;
+        }
+        self.z_order.reserve(self.object_count());
+        for s in &self.strokes {
+            self.z_order.push(SceneObjectRef::Stroke(s.id));
+        }
+        for sh in &self.shapes {
+            self.z_order.push(SceneObjectRef::Shape(sh.id));
+        }
+        for img in &self.images {
+            self.z_order.push(SceneObjectRef::Image(img.id));
+        }
+        for t in &self.texts {
+            self.z_order.push(SceneObjectRef::Text(t.id));
+        }
+    }
+
+    /// Reconcile `z_order` against actual objects in this layer when `z_order` is non-empty:
+    /// drops stale/duplicate IDs and appends any untracked objects in canonical order while
+    /// preserving the exact relative ordering of all existing entries.
+    pub fn sync_z_order(&mut self) {
+        if self.z_order.is_empty() {
+            return;
+        }
+        use std::collections::HashSet;
+        let mut live: HashSet<SceneObjectRef> = HashSet::with_capacity(self.object_count());
+        for s in &self.strokes {
+            live.insert(SceneObjectRef::Stroke(s.id));
+        }
+        for sh in &self.shapes {
+            live.insert(SceneObjectRef::Shape(sh.id));
+        }
+        for img in &self.images {
+            live.insert(SceneObjectRef::Image(img.id));
+        }
+        for t in &self.texts {
+            live.insert(SceneObjectRef::Text(t.id));
+        }
+
+        let mut seen: HashSet<SceneObjectRef> = HashSet::with_capacity(live.len());
+        self.z_order.retain(|r| live.contains(r) && seen.insert(*r));
+
+        for s in &self.strokes {
+            let r = SceneObjectRef::Stroke(s.id);
+            if seen.insert(r) {
+                self.z_order.push(r);
+            }
+        }
+        for sh in &self.shapes {
+            let r = SceneObjectRef::Shape(sh.id);
+            if seen.insert(r) {
+                self.z_order.push(r);
+            }
+        }
+        for img in &self.images {
+            let r = SceneObjectRef::Image(img.id);
+            if seen.insert(r) {
+                self.z_order.push(r);
+            }
+        }
+        for t in &self.texts {
+            let r = SceneObjectRef::Text(t.id);
+            if seen.insert(r) {
+                self.z_order.push(r);
+            }
+        }
+    }
+
+    /// Return the resolved back-to-front z-order sequence (canonical when `z_order` is empty).
+    #[allow(dead_code)]
+    pub fn resolved_z_order(&self) -> Vec<SceneObjectRef> {
+        if !self.z_order.is_empty() {
+            return self.z_order.clone();
+        }
+        let mut out = Vec::with_capacity(self.object_count());
+        for s in &self.strokes {
+            out.push(SceneObjectRef::Stroke(s.id));
+        }
+        for sh in &self.shapes {
+            out.push(SceneObjectRef::Shape(sh.id));
+        }
+        for img in &self.images {
+            out.push(SceneObjectRef::Image(img.id));
+        }
+        for t in &self.texts {
+            out.push(SceneObjectRef::Text(t.id));
+        }
+        out
+    }
+
+    /// Push a stroke to the top of the layer, updating `z_order` in O(1) if active.
+    pub fn push_stroke(&mut self, stroke: Stroke) {
+        let id = stroke.id;
+        self.strokes.push(stroke);
+        if !self.z_order.is_empty() {
+            self.z_order.push(SceneObjectRef::Stroke(id));
+        }
+    }
+
+    /// Push a vector shape to the top of the layer, updating `z_order` in O(1) if active.
+    pub fn push_shape(&mut self, shape: VectorShape) {
+        let id = shape.id;
+        self.shapes.push(shape);
+        if !self.z_order.is_empty() {
+            self.z_order.push(SceneObjectRef::Shape(id));
+        }
+    }
+
+    /// Push an image object to the top of the layer, updating `z_order` in O(1) if active.
+    pub fn push_image(&mut self, image: ImageObject) {
+        let id = image.id;
+        self.images.push(image);
+        if !self.z_order.is_empty() {
+            self.z_order.push(SceneObjectRef::Image(id));
+        }
+    }
+
+    /// Push a text object to the top of the layer, updating `z_order` in O(1) if active.
+    pub fn push_text(&mut self, text: TextObject) {
+        let id = text.id;
+        self.texts.push(text);
+        if !self.z_order.is_empty() {
+            self.z_order.push(SceneObjectRef::Text(id));
+        }
+    }
+
+    /// Remove specific objects from `z_order` (no-op if `z_order` is empty).
+    pub fn remove_from_z_order(&mut self, removed: &std::collections::HashSet<SceneObjectRef>) {
+        if !self.z_order.is_empty() {
+            self.z_order.retain(|r| !removed.contains(r));
+        }
+    }
+
+    /// Replace erased/split stroke IDs in `z_order` in-place so fragments keep the exact
+    /// interleaved z-position of their parent stroke relative to shapes and images.
+    pub fn replace_strokes_in_z_order(
+        &mut self,
+        tombstoned_stroke_ids: &std::collections::HashMap<u64, Vec<u64>>,
+        tombstoned_shape_ids: &std::collections::HashSet<u64>,
+    ) {
+        if self.z_order.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.z_order);
+        let mut next = Vec::with_capacity(old.len() + 4);
+        for item in old {
+            match item {
+                SceneObjectRef::Stroke(id) => {
+                    if let Some(frags) = tombstoned_stroke_ids.get(&id) {
+                        for &fid in frags {
+                            next.push(SceneObjectRef::Stroke(fid));
+                        }
+                    } else {
+                        next.push(item);
+                    }
+                }
+                SceneObjectRef::Shape(id) => {
+                    if !tombstoned_shape_ids.contains(&id) {
+                        next.push(item);
+                    }
+                }
+                SceneObjectRef::Image(_) | SceneObjectRef::Text(_) => next.push(item),
+            }
+        }
+        self.z_order = next;
+    }
+
+    /// Apply a unified z-order adjustment (`BringForward`, `SendBackward`, `BringToFront`,
+    /// `SendToBack`) to all objects in `selected` belonging to this layer.
+    /// Returns `true` if the layer's visual z-order actually changed.
+    pub fn reorder_objects(
+        &mut self,
+        selected: &std::collections::HashSet<SceneObjectRef>,
+        op: ZOrderOp,
+    ) -> bool {
+        if selected.is_empty() || self.object_count() < 2 {
+            return false;
+        }
+        let any_here = self
+            .strokes
+            .iter()
+            .any(|s| selected.contains(&SceneObjectRef::Stroke(s.id)))
+            || self
+                .shapes
+                .iter()
+                .any(|sh| selected.contains(&SceneObjectRef::Shape(sh.id)))
+            || self
+                .images
+                .iter()
+                .any(|im| selected.contains(&SceneObjectRef::Image(im.id)))
+            || self
+                .texts
+                .iter()
+                .any(|t| selected.contains(&SceneObjectRef::Text(t.id)));
+        if !any_here {
+            return false;
+        }
+
+        let was_empty = self.z_order.is_empty();
+        self.ensure_z_order_populated();
+        let before = self.z_order.clone();
+        let n = self.z_order.len();
+
+        match op {
+            ZOrderOp::BringToFront => {
+                let mut rest = Vec::with_capacity(n);
+                let mut moved = Vec::new();
+                for &r in &self.z_order {
+                    if selected.contains(&r) {
+                        moved.push(r);
+                    } else {
+                        rest.push(r);
+                    }
+                }
+                rest.extend(moved);
+                self.z_order = rest;
+            }
+            ZOrderOp::SendToBack => {
+                let mut moved = Vec::new();
+                let mut rest = Vec::with_capacity(n);
+                for &r in &self.z_order {
+                    if selected.contains(&r) {
+                        moved.push(r);
+                    } else {
+                        rest.push(r);
+                    }
+                }
+                moved.extend(rest);
+                self.z_order = moved;
+            }
+            ZOrderOp::BringForward => {
+                if n >= 2 {
+                    for i in (0..(n - 1)).rev() {
+                        if selected.contains(&self.z_order[i])
+                            && !selected.contains(&self.z_order[i + 1])
+                        {
+                            self.z_order.swap(i, i + 1);
+                        }
+                    }
+                }
+            }
+            ZOrderOp::SendBackward => {
+                if n >= 2 {
+                    for i in 1..n {
+                        if selected.contains(&self.z_order[i])
+                            && !selected.contains(&self.z_order[i - 1])
+                        {
+                            self.z_order.swap(i, i - 1);
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.z_order == before {
+            if was_empty {
+                self.z_order.clear();
+            }
+            false
+        } else {
+            true
+        }
     }
 }
 
@@ -1187,6 +1720,10 @@ pub struct Document {
     pub layers: Vec<Layer>,
     pub active_layer: usize,
     pub next_id: u64,
+    /// Embedded original image assets (encoded PNG/JPEG/WebP bytes). Kept OUTSIDE `Layer` so
+    /// undo/redo snapshots never clone or duplicate pixel data.
+    #[serde(default)]
+    pub assets: ImageAssetStore,
 }
 
 impl Document {
@@ -1203,6 +1740,7 @@ impl Document {
             ],
             active_layer: 1,
             next_id: 10,
+            assets: ImageAssetStore::default(),
         }
     }
 
@@ -1212,7 +1750,7 @@ impl Document {
         id
     }
 
-    /// Ensure `next_id` is strictly greater than every layer, stroke, and shape ID in this document.
+    /// Ensure `next_id` is strictly greater than every layer, stroke, shape, image, and text ID.
     pub fn ensure_next_id_valid(&mut self) {
         let mut max_id = 0u64;
         for layer in &self.layers {
@@ -1223,14 +1761,22 @@ impl Document {
             for sh in &layer.shapes {
                 max_id = max_id.max(sh.id);
             }
+            for img in &layer.images {
+                max_id = max_id.max(img.id);
+            }
+            for t in &layer.texts {
+                max_id = max_id.max(t.id);
+            }
         }
         if self.next_id <= max_id {
             self.next_id = max_id + 1;
         }
+        self.assets.ensure_next_id_valid();
     }
 
-    /// Normalize all strokes, shapes, and ID counters after deserializing from disk.
+    /// Normalize all strokes, shapes, image objects, text objects, assets, and ID counters after deserialization.
     pub fn normalize_loaded(&mut self) {
+        self.assets.normalize_loaded();
         for layer in &mut self.layers {
             layer.opacity = if layer.opacity.is_finite() {
                 layer.opacity.clamp(0.01, 1.0)
@@ -1243,6 +1789,13 @@ impl Document {
             for shape in &mut layer.shapes {
                 shape.normalize_loaded();
             }
+            for image in &mut layer.images {
+                image.normalize_loaded();
+            }
+            for text in &mut layer.texts {
+                text.normalize_loaded();
+            }
+            layer.sync_z_order();
         }
         if !self.layers.is_empty() && self.active_layer >= self.layers.len() {
             self.active_layer = self.layers.len() - 1;
@@ -1260,8 +1813,31 @@ impl Document {
     }
 
     #[allow(dead_code)]
+    pub fn total_images(&self) -> usize {
+        self.layers.iter().map(|l| l.images.len()).sum()
+    }
+
+    #[allow(dead_code)]
+    pub fn total_texts(&self) -> usize {
+        self.layers.iter().map(|l| l.texts.len()).sum()
+    }
+
+    #[allow(dead_code)]
     pub fn total_objects(&self) -> usize {
-        self.total_strokes() + self.total_shapes()
+        self.total_strokes() + self.total_shapes() + self.total_images() + self.total_texts()
+    }
+
+    /// Count image objects whose asset reference cannot be resolved (corrupt/hand-edited docs).
+    pub fn missing_image_asset_count(&self) -> usize {
+        let mut missing = 0usize;
+        for layer in &self.layers {
+            for image in &layer.images {
+                if self.assets.get(image.asset_id).is_none() {
+                    missing += 1;
+                }
+            }
+        }
+        missing
     }
 }
 

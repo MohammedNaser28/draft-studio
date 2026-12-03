@@ -3,10 +3,11 @@ use crate::brush::{
     ActiveStrokeMeshBuilder,
 };
 use crate::canvas::{
-    draw_active_polyline_preview, draw_eraser_cursor, draw_measurement_pill,
-    draw_polyline_vertex_overlay, draw_precision_guide, draw_selection_overlay, draw_shape,
-    draw_shape_hover_outline, draw_slice_cursor, draw_stroke, draw_stroke_hover_outline,
-    draw_stroke_run_batched, draw_stroke_selection_halo, polyline_vertex_handles,
+    draw_active_polyline_preview, draw_eraser_cursor, draw_image_cpu, draw_image_crop_overlay,
+    draw_image_selection_overlay, draw_measurement_pill, draw_polyline_vertex_overlay,
+    draw_precision_guide, draw_selection_overlay, draw_shape, draw_shape_hover_outline,
+    draw_slice_cursor, draw_stroke, draw_stroke_hover_outline, draw_stroke_run_batched,
+    draw_stroke_selection_halo, image_selection_handles, polyline_vertex_handles,
     selection_handles, CanvasGridCache, SelectionHandleHover,
 };
 use crate::clipboard::{
@@ -26,6 +27,11 @@ use crate::geometry::{
     LayerSpatialIndex,
 };
 use crate::gpu_canvas::{is_gpu_mesh_stroke, GpuCanvasRenderer};
+use crate::image::{
+    decode_image_bytes, placement_scale, DecodedImage, ImageAsset, ImageCrop, ImageFormat,
+    ImageObject,
+};
+use crate::image_renderer::{GpuImageRenderer, TextureKey};
 #[cfg(target_os = "linux")]
 use crate::input::TabletEvent;
 use crate::input::{BackendKind, InputCollector, StylusTool, TabletDeviceId};
@@ -43,22 +49,23 @@ use crate::shapes::{
 };
 use crate::starter::{
     architectural_pavilion_doc, brushes_showcase_doc, handwriting_verification_doc,
-    industrial_lamp_doc, shapes_verification_doc,
+    images_showcase_doc, industrial_lamp_doc, shapes_verification_doc,
 };
 use crate::theme::Theme;
 use crate::ui::{
     draw_bottom_bar, draw_brush_dynamics_popover, draw_color_wheel_popover, draw_gallery_overlay,
     draw_layers_drawer, draw_settings_popover, draw_shape_picker_popover, draw_tool_wheel,
-    draw_top_left_bar, draw_top_right_bar, SelectedShapeInspector, SelectionSummary,
-    ShapeColorTarget, TabletDiagnostics, TopBarState, UiAction,
+    draw_top_left_bar, draw_top_right_bar, SelectedImageInspector, SelectedShapeInspector,
+    SelectionSummary, ShapeColorTarget, TabletDiagnostics, TopBarState, UiAction,
 };
+use cosmic_text::Edit;
 use egui::{
     Color32, Context, CursorIcon, Key, PointerButton, Pos2, Rect, Sense, Stroke as EguiStroke, Vec2,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "linux"))]
@@ -80,6 +87,85 @@ enum GuideDrag {
 struct SelectedTransformSnapshot {
     shapes: Vec<(usize, usize, Transform)>,
     strokes: Vec<(usize, usize, Vec<StrokePoint>)>,
+    images: Vec<(usize, usize, Transform)>,
+    texts: Vec<(usize, usize, crate::shapes::Transform, f32, f32)>, // (layer, idx, transform, box_w, box_h)
+}
+
+/// Fully decoded image ready to be inserted into the active document (worker -> app channel).
+#[derive(Debug, Clone)]
+struct ImportedImage {
+    name: String,
+    format: ImageFormat,
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+    decoded: DecodedImage,
+}
+
+/// Background import request payload: files are read + decoded off the UI thread.
+enum ImageImportRequest {
+    Files(Vec<PathBuf>),
+    Encoded {
+        name: String,
+        format: ImageFormat,
+        bytes: Vec<u8>,
+    },
+}
+
+struct ImageImportBatch {
+    anchor: Option<Pos2>,
+    items: Vec<Result<ImportedImage, String>>,
+}
+
+/// Read + validate + decode one image file (runs on the import worker thread).
+fn read_image_file(path: &std::path::Path) -> Result<ImportedImage, String> {
+    let display = path.display().to_string();
+    let bytes = std::fs::read(path).map_err(|e| format!("{display}: {e}"))?;
+    let format = ImageFormat::from_extension(path)
+        .or_else(|| ImageFormat::detect(&bytes))
+        .ok_or_else(|| format!("{display}: unsupported image format (PNG/JPEG/WebP only)"))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("image.{}", format.extension()));
+    decode_imported(&name, format, bytes)
+}
+
+/// Validate + decode already-read encoded bytes.
+fn decode_imported(
+    name: &str,
+    format: ImageFormat,
+    bytes: Vec<u8>,
+) -> Result<ImportedImage, String> {
+    let (width, height, decoded) = decode_image_bytes(format, &bytes)?;
+    Ok(ImportedImage {
+        name: name.to_string(),
+        format,
+        width,
+        height,
+        bytes,
+        decoded,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CropDrag {
+    None,
+    Corner {
+        idx: usize,
+        start_crop: ImageCrop,
+    },
+    Move {
+        start_uv: [f32; 2],
+        start_crop: ImageCrop,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CropEditState {
+    image_id: u64,
+    drag: CropDrag,
+    pushed_undo: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +183,13 @@ enum SelectDrag {
         orig_corner: Pos2,
         corner_idx: usize,
         snapshot: SelectedTransformSnapshot,
+        pushed_undo: bool,
+    },
+    ImageResize {
+        image_id: u64,
+        asset_id: u64,
+        corner_idx: usize,
+        orig_transform: Transform,
         pushed_undo: bool,
     },
     Rotate {
@@ -166,6 +259,7 @@ pub enum PasteMode {
 const TOOL_IDX_SELECT: usize = 7;
 const TOOL_IDX_SLICE: usize = 8;
 const TOOL_IDX_ERASER: usize = 9;
+const TOOL_IDX_TEXT: usize = 10;
 
 /// Optional CLI showcase preset for automated visual verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,12 +277,33 @@ pub enum ShowcasePreset {
     Handwriting100,
     Handwriting320,
     Handwriting55,
+    ImagesShowcase,
+    ImageSelectionTransform,
+    ImageCrop,
+    ImagesMixed,
+    ImagesZoom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextEditMode {
+    CreatePoint,
+    CreateBox,
+    EditExisting,
+}
+
+struct TextEditState {
+    layer_idx: usize,
+    text_id: u64,
+    editor: cosmic_text::Editor<'static>,
+    mode: TextEditMode,
+    drag_start_world: Option<Pos2>,
+    box_width_world: f32,
 }
 
 pub struct DraftStudioApp {
     docs: Vec<Document>,
     active_doc: usize,
-    tools: [ToolSlot; 10],
+    tools: [ToolSlot; 11],
     active_tool: usize,
     ui_theme: UiTheme,
 
@@ -233,6 +348,18 @@ pub struct DraftStudioApp {
     // Retained GPU stroke batch renderer + cached grid mesh + scene revision counter
     gl: Option<Arc<eframe::glow::Context>>,
     gpu_canvas: Option<Arc<Mutex<GpuCanvasRenderer>>>,
+    /// Retained GPU raster-image renderer (texture cache only; document remains source of truth).
+    gpu_images: Option<Arc<Mutex<GpuImageRenderer>>>,
+    /// CPU fallback / crop-ghost egui textures keyed by `(asset_id, revision)`.
+    image_textures: HashMap<TextureKey, egui::TextureHandle>,
+    /// Background image decode pipeline (never blocks the UI thread on large files).
+    image_import_tx: mpsc::Sender<ImageImportBatch>,
+    image_import_rx: mpsc::Receiver<ImageImportBatch>,
+    repaint_ctx: Option<Context>,
+    /// Non-destructive crop editor session for one image object.
+    crop_edit: Option<CropEditState>,
+    /// Last canvas viewport in screen points (used for import placement + fit).
+    last_canvas_viewport: Rect,
     grid_cache: CanvasGridCache,
     scene_revision: u64,
     /// Cached `(scene_revision, zoom_tier_bits, cam_bucket_x, cam_bucket_y)` to skip full-doc LOD scans
@@ -242,6 +369,9 @@ pub struct DraftStudioApp {
     /// When false and no selection overlays are active, the entire layer submits in O(1) without scanning strokes.
     layer_has_non_gpu: Vec<bool>,
     layer_run_cache_rev: u64,
+    /// Phase 3 font discovery, shaping, layout, and glyph atlas infrastructure.
+    text_engine: crate::text::TextEngine,
+    text_edit: Option<TextEditState>,
 
     // Unified mixed selection (strokes + vector shapes)
     selected_objects: HashSet<SceneObjectRef>,
@@ -327,6 +457,15 @@ impl DraftStudioApp {
                 handwriting_verification_doc(0.55, [-40.0, 24.0]),
                 architectural_pavilion_doc(),
             ]
+        } else if matches!(
+            preset,
+            ShowcasePreset::ImagesShowcase
+                | ShowcasePreset::ImageSelectionTransform
+                | ShowcasePreset::ImageCrop
+                | ShowcasePreset::ImagesMixed
+                | ShowcasePreset::ImagesZoom
+        ) {
+            vec![images_showcase_doc(preset), architectural_pavilion_doc()]
         } else if use_shapes_doc {
             vec![shapes_verification_doc(), architectural_pavilion_doc()]
         } else if screenshot_path.is_some() {
@@ -347,6 +486,7 @@ impl DraftStudioApp {
             ToolKind::Select.default_slot(),
             ToolKind::Slice.default_slot(),
             ToolKind::Eraser.default_slot(),
+            ToolKind::Text.default_slot(),
         ];
         if screenshot_path.is_none() {
             if let Some(saved) = load_brush_slots() {
@@ -371,7 +511,11 @@ impl DraftStudioApp {
         let mut input_collector = if screenshot_path.is_some() {
             InputCollector::mouse_only()
         } else {
-            create_linux_input_collector(x11_window_id, wayland_tablet.is_some(), repaint_ctx)
+            create_linux_input_collector(
+                x11_window_id,
+                wayland_tablet.is_some(),
+                repaint_ctx.clone(),
+            )
         };
         #[cfg(target_os = "linux")]
         if let Some(ref mut wl) = wayland_tablet {
@@ -385,6 +529,7 @@ impl DraftStudioApp {
             let _ = (x11_window_id, repaint_ctx);
             InputCollector::mouse_only()
         };
+        let repaint_for_images = repaint_ctx.clone();
 
         let open_shapes_ui = preset == ShowcasePreset::ShapesPicker;
         let show_color_wheel = preset == ShowcasePreset::ColorPalette;
@@ -461,7 +606,7 @@ impl DraftStudioApp {
                 render_cache: StrokeRenderCache::default(),
             };
             refresh_stroke_cache(&mut stroke);
-            docs[0].layers[active_l].strokes.push(stroke);
+            docs[0].layers[active_l].push_stroke(stroke);
             selected_objects.insert(SceneObjectRef::Stroke(stroke_id));
             for layer in &docs[0].layers {
                 for sh in &layer.shapes {
@@ -471,6 +616,21 @@ impl DraftStudioApp {
                     ) {
                         selected_objects.insert(SceneObjectRef::Shape(sh.id));
                     }
+                }
+            }
+        } else if matches!(
+            preset,
+            ShowcasePreset::ImagesShowcase
+                | ShowcasePreset::ImageSelectionTransform
+                | ShowcasePreset::ImageCrop
+                | ShowcasePreset::ImagesMixed
+                | ShowcasePreset::ImagesZoom
+        ) {
+            active_tool = TOOL_IDX_SELECT;
+            // Select first image for transform/crop screenshots.
+            if let Some(layer) = docs[0].layers.iter().find(|l| !l.images.is_empty()) {
+                if let Some(img) = layer.images.first() {
+                    selected_objects.insert(SceneObjectRef::Image(img.id));
                 }
             }
         }
@@ -484,6 +644,18 @@ impl DraftStudioApp {
                 }
             }
         });
+        let gpu_images = gl
+            .as_ref()
+            .and_then(|gl_ctx| match GpuImageRenderer::new(gl_ctx) {
+                Ok(renderer) => Some(Arc::new(Mutex::new(renderer))),
+                Err(e) => {
+                    eprintln!(
+                        "GPU image renderer init failed (falling back to egui textured mesh): {e}"
+                    );
+                    None
+                }
+            });
+        let (image_import_tx, image_import_rx) = mpsc::channel();
 
         Self {
             docs,
@@ -522,11 +694,34 @@ impl DraftStudioApp {
             frame_eraser_moves: Vec::with_capacity(32),
             gl,
             gpu_canvas,
+            gpu_images,
+            image_textures: HashMap::new(),
+            image_import_tx,
+            image_import_rx,
+            repaint_ctx: repaint_for_images,
+            crop_edit: if preset == ShowcasePreset::ImageCrop {
+                selected_objects.iter().find_map(|r| {
+                    if let SceneObjectRef::Image(id) = r {
+                        Some(CropEditState {
+                            image_id: *id,
+                            drag: CropDrag::None,
+                            pushed_undo: false,
+                        })
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            },
+            last_canvas_viewport: egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0)),
             grid_cache: CanvasGridCache::default(),
             scene_revision: 1,
             last_lod_scan_key: (0, 0, i32::MIN, i32::MIN),
             layer_has_non_gpu: Vec::new(),
             layer_run_cache_rev: 0,
+            text_engine: crate::text::TextEngine::new(),
+            text_edit: None,
             selected_objects,
             selected_vertex,
             select_drag: SelectDrag::None,
@@ -650,6 +845,12 @@ impl DraftStudioApp {
                     valid.insert(r);
                 }
             }
+            for image in &layer.images {
+                let r = SceneObjectRef::Image(image.id);
+                if self.selected_objects.contains(&r) {
+                    valid.insert(r);
+                }
+            }
         }
         self.selected_objects = valid;
         self.sync_selected_vertex();
@@ -691,6 +892,367 @@ impl DraftStudioApp {
             }
         }
         None
+    }
+
+    fn find_image(&self, id: u64) -> Option<&ImageObject> {
+        for layer in &self.doc().layers {
+            if !layer.visible {
+                continue;
+            }
+            if let Some(image) = layer.images.iter().find(|i| i.id == id) {
+                return Some(image);
+            }
+        }
+        None
+    }
+
+    fn find_image_mut(&mut self, id: u64) -> Option<&mut ImageObject> {
+        for layer in &mut self.doc_mut().layers {
+            if !layer.is_editable() {
+                continue;
+            }
+            if let Some(image) = layer.images.iter_mut().find(|i| i.id == id) {
+                return Some(image);
+            }
+        }
+        None
+    }
+
+    /// Reorder currently selected objects within their layers using the unified z-order.
+    fn reorder_selected_objects(&mut self, op: crate::model::ZOrderOp) {
+        if self.selected_objects.is_empty() {
+            return;
+        }
+        // Determine which layers contain selected objects before mutating.
+        let mut affected: Vec<usize> = Vec::new();
+        for (li, layer) in self.doc().layers.iter().enumerate() {
+            if !layer.is_editable() {
+                continue;
+            }
+            let has_any = layer.strokes.iter().any(|s| {
+                self.selected_objects
+                    .contains(&SceneObjectRef::Stroke(s.id))
+            }) || layer.shapes.iter().any(|sh| {
+                self.selected_objects
+                    .contains(&SceneObjectRef::Shape(sh.id))
+            }) || layer.images.iter().any(|im| {
+                self.selected_objects
+                    .contains(&SceneObjectRef::Image(im.id))
+            });
+            if has_any {
+                affected.push(li);
+            }
+        }
+        if affected.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let mut changed = false;
+        let selected = self.selected_objects.clone();
+        for li in affected {
+            if let Some(layer) = self.doc_mut().layers.get_mut(li) {
+                if layer.reorder_objects(&selected, op) {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.mark_scene_dirty();
+        } else {
+            // No-op reorder: drop the undo snapshot we just pushed.
+            self.undo_stack.pop();
+        }
+    }
+
+    fn single_selected_image_id(&self) -> Option<u64> {
+        if self.selected_objects.len() != 1 {
+            return None;
+        }
+        let Some(&SceneObjectRef::Image(id)) = self.selected_objects.iter().next() else {
+            return None;
+        };
+        self.find_image(id).map(|_| id)
+    }
+
+    /// Ensure decoded pixel buffers and (for the CPU path) egui textures exist for every image
+    /// referenced by a visible layer. Runs once per frame before painting.
+    fn prepare_image_assets(&mut self, ctx: &Context) {
+        let mut live: Vec<(u64, u64)> = Vec::new();
+        for layer in &self.doc().layers {
+            if !layer.visible {
+                continue;
+            }
+            for image in &layer.images {
+                if let Some(asset) = self.doc().assets.get(image.asset_id) {
+                    let key = (asset.id, asset.revision);
+                    if !live.contains(&key) {
+                        live.push(key);
+                    }
+                }
+            }
+        }
+        let need_cpu = self.gpu_images.is_none() || self.crop_edit.is_some();
+        for &(asset_id, revision) in &live {
+            let decoded = {
+                let doc = &mut self.docs[self.active_doc];
+                match doc.assets.get_mut(asset_id) {
+                    Some(asset) => match asset.ensure_decoded() {
+                        Ok(d) => Some(Arc::clone(d)),
+                        Err(e) => {
+                            eprintln!("image asset {asset_id} decode failed: {e}");
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            };
+            if !need_cpu {
+                continue;
+            }
+            let key = TextureKey::new(asset_id, revision);
+            if self.image_textures.contains_key(&key) {
+                continue;
+            }
+            if let Some(decoded) = decoded {
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [decoded.width as usize, decoded.height as usize],
+                    &decoded.rgba,
+                );
+                let handle = ctx.load_texture(
+                    format!("image_asset_{asset_id}_v{revision}"),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.image_textures.insert(key, handle);
+            }
+        }
+        // Release egui textures for assets/revisions no longer referenced by the document.
+        if !self.image_textures.is_empty() {
+            let live_keys: HashSet<TextureKey> = live
+                .iter()
+                .map(|&(id, rev)| TextureKey::new(id, rev))
+                .collect();
+            self.image_textures.retain(|key, _| live_keys.contains(key));
+        }
+    }
+
+    /// World-space anchor for newly imported images: cursor when over the canvas, else viewport
+    /// center.
+    fn image_import_anchor(&self) -> Option<Pos2> {
+        let vp = self.last_canvas_viewport;
+        if vp.width() > 1.0 && vp.contains(self.cursor_world_to_screen()) {
+            Some(self.cursor_world)
+        } else {
+            None
+        }
+    }
+
+    fn cursor_world_to_screen(&self) -> Pos2 {
+        crate::geometry::world_to_screen(
+            self.cursor_world,
+            &self.doc().camera,
+            self.last_canvas_viewport,
+        )
+    }
+
+    /// Insert one decoded image: embed its asset (de-duplicated) and place the instance near
+    /// `anchor` (or the viewport center), scaled to a comfortable fraction of the viewport.
+    fn insert_imported_image(
+        &mut self,
+        item: ImportedImage,
+        anchor: Option<Pos2>,
+        push_undo: bool,
+    ) -> Option<u64> {
+        let active = self.doc().active_layer;
+        let editable = self
+            .doc()
+            .layers
+            .get(active)
+            .map(|l| l.is_editable())
+            .unwrap_or(false);
+        if !editable {
+            self.set_toast("Active layer is locked or hidden");
+            return None;
+        }
+
+        if push_undo {
+            self.push_undo();
+        }
+
+        let cam = self.doc().camera;
+        let vp = self.last_canvas_viewport;
+        let anchor_world = anchor.unwrap_or_else(|| Pos2::new(cam.center[0], cam.center[1]));
+        let view_w = (vp.width() / cam.zoom.max(0.05)).max(64.0);
+        let view_h = (vp.height() / cam.zoom.max(0.05)).max(64.0);
+        let max_side = (view_w.min(view_h) * 0.45).clamp(48.0, 20_000.0);
+        let scale = placement_scale(item.width, item.height, max_side);
+
+        // Reserve a document ID for the asset slot, then let the store dedupe/assign.
+        let provisional = self.doc_mut().alloc_id();
+        let mut asset = ImageAsset::from_encoded(
+            provisional,
+            item.name,
+            item.format,
+            item.width,
+            item.height,
+            Arc::new(item.bytes),
+        );
+        asset.decoded = Some(Arc::new(item.decoded));
+        let (asset_id, _reused) = self.doc_mut().assets.insert(asset);
+
+        let image_id = self.doc_mut().alloc_id();
+        let transform = crate::shapes::Transform {
+            position: [anchor_world.x, anchor_world.y],
+            rotation: 0.0,
+            scale: [scale, scale],
+        };
+        let image = ImageObject::new(image_id, asset_id, transform);
+        if let Some(layer) = self.doc_mut().layers.get_mut(active) {
+            layer.push_image(image);
+        }
+        self.selected_objects.clear();
+        self.selected_objects
+            .insert(SceneObjectRef::Image(image_id));
+        self.selected_vertex = None;
+        self.mark_scene_dirty();
+        Some(image_id)
+    }
+
+    /// Spawn a background worker that reads + decodes images off the UI thread.
+    fn spawn_image_import(&mut self, anchor: Option<Pos2>, requests: Vec<ImageImportRequest>) {
+        if requests.is_empty() {
+            return;
+        }
+        let tx = self.image_import_tx.clone();
+        let repaint = self.repaint_ctx.clone();
+        std::thread::spawn(move || {
+            let mut items: Vec<Result<ImportedImage, String>> = Vec::new();
+            for req in requests {
+                match req {
+                    ImageImportRequest::Files(paths) => {
+                        for path in paths {
+                            items.push(read_image_file(&path));
+                        }
+                    }
+                    ImageImportRequest::Encoded {
+                        name,
+                        format,
+                        bytes,
+                    } => items.push(decode_imported(&name, format, bytes)),
+                }
+            }
+            let _ = tx.send(ImageImportBatch { anchor, items });
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+        self.set_toast("Importing image…");
+    }
+
+    /// Drain completed background imports and insert them through the document/undo system.
+    fn poll_image_imports(&mut self) {
+        loop {
+            let batch = match self.image_import_rx.try_recv() {
+                Ok(b) => b,
+                Err(_) => break,
+            };
+            let ok_count = batch.items.iter().filter(|r| r.is_ok()).count();
+            if ok_count == 0 {
+                if let Some(Err(e)) = batch.items.into_iter().next() {
+                    self.set_toast(e);
+                }
+                continue;
+            }
+            let mut first_error: Option<String> = None;
+            let mut placed = 0usize;
+            let mut undo_ready = false;
+            for item in batch.items {
+                match item {
+                    Ok(img) => {
+                        if self
+                            .insert_imported_image(img, batch.anchor, !undo_ready)
+                            .is_some()
+                        {
+                            undo_ready = true;
+                            placed += 1;
+                        }
+                    }
+                    Err(e) => {
+                        if first_error.is_none() {
+                            first_error = Some(e);
+                        }
+                    }
+                }
+            }
+            if placed > 0 {
+                self.set_toast(format!(
+                    "Imported {placed} image{}",
+                    if placed == 1 { "" } else { "s" }
+                ));
+            } else if let Some(e) = first_error {
+                self.set_toast(e);
+            }
+        }
+    }
+
+    /// Accept image files dropped onto the window (native drag-and-drop).
+    fn handle_image_drag_drop(&mut self, ctx: &Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        let anchor = self.image_import_anchor();
+        let mut file_paths: Vec<PathBuf> = Vec::new();
+        let mut encoded: Vec<ImageImportRequest> = Vec::new();
+        for file in dropped {
+            if let Some(path) = file.path {
+                if ImageFormat::from_extension(&path).is_some() {
+                    file_paths.push(path);
+                }
+            } else if let Some(bytes) = file.bytes {
+                let bytes = bytes.to_vec();
+                if let Some(format) = ImageFormat::detect(&bytes) {
+                    let name = if file.name.is_empty() {
+                        format!("dropped.{}", format.extension())
+                    } else {
+                        file.name.clone()
+                    };
+                    encoded.push(ImageImportRequest::Encoded {
+                        name,
+                        format,
+                        bytes,
+                    });
+                }
+            }
+        }
+        if !file_paths.is_empty() {
+            self.spawn_image_import(anchor, vec![ImageImportRequest::Files(file_paths)]);
+        }
+        if !encoded.is_empty() {
+            self.spawn_image_import(anchor, encoded);
+        }
+    }
+
+    fn selected_image_inspector(&self) -> Option<SelectedImageInspector> {
+        let id = self.single_selected_image_id()?;
+        let image = self.find_image(id)?;
+        let asset = self.doc().assets.get(image.asset_id);
+        Some(SelectedImageInspector {
+            name: asset
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| "Missing image".to_string()),
+            format_label: asset.map(|a| a.format.label()).unwrap_or("—").to_string(),
+            width: asset.map(|a| a.width).unwrap_or(0),
+            height: asset.map(|a| a.height).unwrap_or(0),
+            opacity: image.opacity,
+            lock_aspect: image.lock_aspect,
+            is_cropped: !image.crop.is_full(),
+            cropping: self
+                .crop_edit
+                .as_ref()
+                .map(|c| c.image_id == id)
+                .unwrap_or(false),
+        })
     }
 
     fn sync_selected_vertex(&mut self) {
@@ -740,14 +1302,61 @@ impl DraftStudioApp {
             if !layer.is_editable() {
                 continue;
             }
-            for sh in layer.shapes.iter().rev() {
-                if sh.hit_test(wp, tol) {
-                    return Some(SceneObjectRef::Shape(sh.id));
+            if layer.has_custom_z_order() {
+                for &obj in layer.z_order.iter().rev() {
+                    match obj {
+                        SceneObjectRef::Image(id) => {
+                            if let Some(image) = layer.images.iter().find(|im| im.id == id) {
+                                let asset = self.doc().assets.get(image.asset_id);
+                                if image.hit_test(asset, wp, tol) {
+                                    return Some(obj);
+                                }
+                            }
+                        }
+                        SceneObjectRef::Shape(id) => {
+                            if let Some(sh) = layer.shapes.iter().find(|sh| sh.id == id) {
+                                if sh.hit_test(wp, tol) {
+                                    return Some(obj);
+                                }
+                            }
+                        }
+                        SceneObjectRef::Stroke(id) => {
+                            if let Some(s) = layer.strokes.iter().find(|s| s.id == id) {
+                                if hit_test_stroke(s, wp, tol) {
+                                    return Some(obj);
+                                }
+                            }
+                        }
+                        SceneObjectRef::Text(id) => {
+                            if let Some(t) = layer.texts.iter().find(|t| t.id == id) {
+                                if t.world_bounds().expand(tol).contains(wp) {
+                                    return Some(obj);
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            for s in layer.strokes.iter().rev() {
-                if hit_test_stroke(s, wp, tol) {
-                    return Some(SceneObjectRef::Stroke(s.id));
+            } else {
+                for t in layer.texts.iter().rev() {
+                    if t.world_bounds().expand(tol).contains(wp) {
+                        return Some(SceneObjectRef::Text(t.id));
+                    }
+                }
+                for image in layer.images.iter().rev() {
+                    let asset = self.doc().assets.get(image.asset_id);
+                    if image.hit_test(asset, wp, tol) {
+                        return Some(SceneObjectRef::Image(image.id));
+                    }
+                }
+                for sh in layer.shapes.iter().rev() {
+                    if sh.hit_test(wp, tol) {
+                        return Some(SceneObjectRef::Shape(sh.id));
+                    }
+                }
+                for s in layer.strokes.iter().rev() {
+                    if hit_test_stroke(s, wp, tol) {
+                        return Some(SceneObjectRef::Stroke(s.id));
+                    }
                 }
             }
         }
@@ -761,14 +1370,62 @@ impl DraftStudioApp {
             if !layer.is_editable() {
                 continue;
             }
-            for sh in layer.shapes.iter().rev() {
-                if sh.hit_test(wp, tol) {
-                    hits.push(SceneObjectRef::Shape(sh.id));
+            if layer.has_custom_z_order() {
+                for &obj in layer.z_order.iter().rev() {
+                    let hit = match obj {
+                        SceneObjectRef::Image(id) => layer
+                            .images
+                            .iter()
+                            .find(|im| im.id == id)
+                            .map(|image| {
+                                let asset = self.doc().assets.get(image.asset_id);
+                                image.hit_test(asset, wp, tol)
+                            })
+                            .unwrap_or(false),
+                        SceneObjectRef::Shape(id) => layer
+                            .shapes
+                            .iter()
+                            .find(|sh| sh.id == id)
+                            .map(|sh| sh.hit_test(wp, tol))
+                            .unwrap_or(false),
+                        SceneObjectRef::Stroke(id) => layer
+                            .strokes
+                            .iter()
+                            .find(|s| s.id == id)
+                            .map(|s| hit_test_stroke(s, wp, tol))
+                            .unwrap_or(false),
+                        SceneObjectRef::Text(id) => layer
+                            .texts
+                            .iter()
+                            .find(|t| t.id == id)
+                            .map(|t| t.world_bounds().expand(tol).contains(wp))
+                            .unwrap_or(false),
+                    };
+                    if hit {
+                        hits.push(obj);
+                    }
                 }
-            }
-            for s in layer.strokes.iter().rev() {
-                if hit_test_stroke(s, wp, tol) {
-                    hits.push(SceneObjectRef::Stroke(s.id));
+            } else {
+                for t in layer.texts.iter().rev() {
+                    if t.world_bounds().expand(tol).contains(wp) {
+                        hits.push(SceneObjectRef::Text(t.id));
+                    }
+                }
+                for image in layer.images.iter().rev() {
+                    let asset = self.doc().assets.get(image.asset_id);
+                    if image.hit_test(asset, wp, tol) {
+                        hits.push(SceneObjectRef::Image(image.id));
+                    }
+                }
+                for sh in layer.shapes.iter().rev() {
+                    if sh.hit_test(wp, tol) {
+                        hits.push(SceneObjectRef::Shape(sh.id));
+                    }
+                }
+                for s in layer.strokes.iter().rev() {
+                    if hit_test_stroke(s, wp, tol) {
+                        hits.push(SceneObjectRef::Stroke(s.id));
+                    }
                 }
             }
         }
@@ -815,6 +1472,8 @@ impl DraftStudioApp {
     fn capture_selected_transform_snapshot(&self) -> SelectedTransformSnapshot {
         let mut shapes = Vec::new();
         let mut strokes = Vec::new();
+        let mut images = Vec::new();
+        let mut texts = Vec::new();
         for (l_idx, layer) in self.doc().layers.iter().enumerate() {
             if layer.locked {
                 continue;
@@ -835,16 +1494,37 @@ impl DraftStudioApp {
                     strokes.push((l_idx, s_idx, s.points.clone()));
                 }
             }
+            for (i_idx, image) in layer.images.iter().enumerate() {
+                if self
+                    .selected_objects
+                    .contains(&SceneObjectRef::Image(image.id))
+                {
+                    images.push((l_idx, i_idx, image.transform));
+                }
+            }
+            for (t_idx, t) in layer.texts.iter().enumerate() {
+                if self.selected_objects.contains(&SceneObjectRef::Text(t.id)) {
+                    texts.push((l_idx, t_idx, t.transform, t.box_width, t.box_height));
+                }
+            }
         }
-        SelectedTransformSnapshot { shapes, strokes }
+        SelectedTransformSnapshot {
+            shapes,
+            strokes,
+            images,
+            texts,
+        }
     }
 
     fn selection_summary(&self) -> SelectionSummary {
         let mut stroke_count = 0usize;
         let mut shape_count = 0usize;
+        let mut image_count = 0usize;
+        let mut text_count = 0usize;
         let mut any_shape_filled = false;
         let mut any_shape_supports_fill = false;
         let mut single_shape: Option<&VectorShape> = None;
+        let mut single_text: Option<&crate::model::TextObject> = None;
 
         for layer in &self.doc().layers {
             if !layer.visible {
@@ -873,7 +1553,42 @@ impl DraftStudioApp {
                     }
                 }
             }
+            for image in &layer.images {
+                if self
+                    .selected_objects
+                    .contains(&SceneObjectRef::Image(image.id))
+                {
+                    image_count += 1;
+                }
+            }
+            for t in &layer.texts {
+                if self.selected_objects.contains(&SceneObjectRef::Text(t.id)) {
+                    text_count += 1;
+                    single_text = Some(t);
+                }
+            }
         }
+
+        let single_text_inspector =
+            if text_count == 1 && stroke_count == 0 && shape_count == 0 && image_count == 0 {
+                single_text.map(|t| crate::ui::SelectedTextInspector {
+                    font_family: t.typography.font_family.clone(),
+                    font_size: t.typography.font_size_px,
+                    weight: t.typography.weight,
+                    italic: !matches!(
+                        t.typography.font_style,
+                        crate::text::FontStyleSetting::Normal
+                    ),
+                    line_height: t.typography.line_height,
+                    letter_spacing: t.typography.letter_spacing_px,
+                    align: t.typography.align,
+                    direction: t.typography.direction,
+                    color: t.color,
+                    opacity: t.opacity,
+                })
+            } else {
+                None
+            };
 
         let (
             single_shape_kind,
@@ -908,6 +1623,8 @@ impl DraftStudioApp {
         SelectionSummary {
             stroke_count,
             shape_count,
+            image_count,
+            text_count,
             any_shape_filled,
             any_shape_supports_fill,
             single_shape_kind,
@@ -916,6 +1633,7 @@ impl DraftStudioApp {
             single_polyline_min_vertices,
             selected_vertex_index,
             has_copied_style: self.clipboard.has_copied_style(),
+            single_text: single_text_inspector,
         }
     }
 
@@ -953,6 +1671,28 @@ impl DraftStudioApp {
                     });
                 }
             }
+            for image in &layer.images {
+                if self
+                    .selected_objects
+                    .contains(&SceneObjectRef::Image(image.id))
+                {
+                    let asset = self.doc().assets.get(image.asset_id);
+                    let sb = image.world_aabb(asset);
+                    bounds = Some(match bounds {
+                        Some(b) => b.union(sb),
+                        None => sb,
+                    });
+                }
+            }
+            for t in &layer.texts {
+                if self.selected_objects.contains(&SceneObjectRef::Text(t.id)) {
+                    let sb = t.world_bounds();
+                    bounds = Some(match bounds {
+                        Some(b) => b.union(sb),
+                        None => sb,
+                    });
+                }
+            }
         }
         bounds
     }
@@ -973,6 +1713,14 @@ impl DraftStudioApp {
             }
             for sh in &layer.shapes {
                 let sb = sh.world_bounds();
+                bounds = Some(match bounds {
+                    Some(b) => b.union(sb),
+                    None => sb,
+                });
+            }
+            for image in &layer.images {
+                let asset = self.doc().assets.get(image.asset_id);
+                let sb = image.world_aabb(asset);
                 bounds = Some(match bounds {
                     Some(b) => b.union(sb),
                     None => sb,
@@ -1017,7 +1765,7 @@ impl DraftStudioApp {
         let shape = build_polyline_shape(id, &pts, &self.shape_cfg);
         self.push_undo();
         if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
-            layer.shapes.push(shape);
+            layer.push_shape(shape);
         }
     }
 
@@ -1121,6 +1869,9 @@ impl DraftStudioApp {
             }
             if ctrl && i.key_pressed(Key::E) {
                 actions.push(UiAction::ExportSvg);
+            }
+            if ctrl && i.key_pressed(Key::I) {
+                actions.push(UiAction::ImportImage);
             }
 
             if !ctrl {
@@ -1227,7 +1978,9 @@ impl DraftStudioApp {
                     }
                 }
                 if i.key_pressed(Key::Escape) {
-                    if !self.active_polyline.is_empty() {
+                    if self.crop_edit.is_some() {
+                        self.crop_edit = None;
+                    } else if !self.active_polyline.is_empty() {
                         cancel_poly = true;
                     } else if self.show_gallery {
                         actions.push(UiAction::CloseGallery);
@@ -1749,6 +2502,178 @@ impl DraftStudioApp {
                 UiAction::SelectionClear => {
                     self.selected_objects.clear();
                     self.selected_vertex = None;
+                    self.crop_edit = None;
+                }
+                UiAction::ImportImage => {
+                    let anchor = self.image_import_anchor();
+                    if let Some(files) = rfd::FileDialog::new()
+                        .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                        .set_title("Import Image")
+                        .pick_files()
+                    {
+                        if !files.is_empty() {
+                            self.spawn_image_import(anchor, vec![ImageImportRequest::Files(files)]);
+                        }
+                    }
+                }
+                UiAction::ToggleImageCrop => {
+                    if let Some(id) = self.single_selected_image_id() {
+                        if self.crop_edit.as_ref().map(|c| c.image_id) == Some(id) {
+                            self.crop_edit = None;
+                        } else {
+                            self.crop_edit = Some(CropEditState {
+                                image_id: id,
+                                drag: CropDrag::None,
+                                pushed_undo: false,
+                            });
+                        }
+                    }
+                }
+                UiAction::ToggleImageAspect => {
+                    if let Some(id) = self.single_selected_image_id() {
+                        self.push_undo();
+                        if let Some(image) = self.find_image_mut(id) {
+                            image.lock_aspect = !image.lock_aspect;
+                        }
+                    }
+                }
+                UiAction::EditSelectedImageOpacity {
+                    opacity,
+                    continuous,
+                } => {
+                    if let Some(id) = self.single_selected_image_id() {
+                        let will_change = self
+                            .find_image(id)
+                            .map(|i| (i.opacity - opacity).abs() > 1e-4)
+                            .unwrap_or(false);
+                        if will_change {
+                            self.ensure_param_undo(continuous);
+                            if let Some(image) = self.find_image_mut(id) {
+                                image.opacity = if opacity.is_finite() {
+                                    opacity.clamp(0.02, 1.0)
+                                } else {
+                                    1.0
+                                };
+                            }
+                            self.mark_scene_dirty();
+                        }
+                    }
+                }
+                UiAction::EditSelectedTextFontFamily { family } => {
+                    for li in 0..self.docs[self.active_doc].layers.len() {
+                        for t in &mut self.docs[self.active_doc].layers[li].texts {
+                            if self.selected_objects.contains(&SceneObjectRef::Text(t.id)) {
+                                t.typography.font_family = family.clone();
+                            }
+                        }
+                    }
+                    self.mark_scene_dirty();
+                }
+                UiAction::EditSelectedTextFontSize { size, continuous } => {
+                    self.ensure_param_undo(continuous);
+                    for li in 0..self.docs[self.active_doc].layers.len() {
+                        for t in &mut self.docs[self.active_doc].layers[li].texts {
+                            if self.selected_objects.contains(&SceneObjectRef::Text(t.id)) {
+                                t.typography.font_size_px = size.clamp(6.0, 200.0);
+                            }
+                        }
+                    }
+                    self.mark_scene_dirty();
+                }
+                UiAction::EditSelectedTextWeight { weight, continuous } => {
+                    self.ensure_param_undo(continuous);
+                    for li in 0..self.docs[self.active_doc].layers.len() {
+                        for t in &mut self.docs[self.active_doc].layers[li].texts {
+                            if self.selected_objects.contains(&SceneObjectRef::Text(t.id)) {
+                                t.typography.weight = weight.clamp(1, 1000);
+                            }
+                        }
+                    }
+                    self.mark_scene_dirty();
+                }
+                UiAction::EditSelectedTextLineHeight {
+                    line_height,
+                    continuous,
+                } => {
+                    self.ensure_param_undo(continuous);
+                    for li in 0..self.docs[self.active_doc].layers.len() {
+                        for t in &mut self.docs[self.active_doc].layers[li].texts {
+                            if self.selected_objects.contains(&SceneObjectRef::Text(t.id)) {
+                                t.typography.line_height = line_height.clamp(0.5, 4.0);
+                            }
+                        }
+                    }
+                    self.mark_scene_dirty();
+                }
+                UiAction::EditSelectedTextLetterSpacing {
+                    spacing,
+                    continuous,
+                } => {
+                    self.ensure_param_undo(continuous);
+                    for li in 0..self.docs[self.active_doc].layers.len() {
+                        for t in &mut self.docs[self.active_doc].layers[li].texts {
+                            if self.selected_objects.contains(&SceneObjectRef::Text(t.id)) {
+                                t.typography.letter_spacing_px = spacing;
+                            }
+                        }
+                    }
+                    self.mark_scene_dirty();
+                }
+                UiAction::EditSelectedTextAlign { align } => {
+                    for li in 0..self.docs[self.active_doc].layers.len() {
+                        for t in &mut self.docs[self.active_doc].layers[li].texts {
+                            if self.selected_objects.contains(&SceneObjectRef::Text(t.id)) {
+                                t.typography.align = align;
+                            }
+                        }
+                    }
+                    self.mark_scene_dirty();
+                }
+                UiAction::EditSelectedTextDirection { direction } => {
+                    for li in 0..self.docs[self.active_doc].layers.len() {
+                        for t in &mut self.docs[self.active_doc].layers[li].texts {
+                            if self.selected_objects.contains(&SceneObjectRef::Text(t.id)) {
+                                t.typography.direction = direction;
+                            }
+                        }
+                    }
+                    self.mark_scene_dirty();
+                }
+                UiAction::EditSelectedTextColor { color } => {
+                    for li in 0..self.docs[self.active_doc].layers.len() {
+                        for t in &mut self.docs[self.active_doc].layers[li].texts {
+                            if self.selected_objects.contains(&SceneObjectRef::Text(t.id)) {
+                                t.color = color;
+                            }
+                        }
+                    }
+                    self.mark_scene_dirty();
+                }
+                UiAction::EditSelectedTextItalic { italic } => {
+                    for li in 0..self.docs[self.active_doc].layers.len() {
+                        for t in &mut self.docs[self.active_doc].layers[li].texts {
+                            if self.selected_objects.contains(&SceneObjectRef::Text(t.id)) {
+                                t.typography.font_style = if italic {
+                                    crate::text::FontStyleSetting::Italic
+                                } else {
+                                    crate::text::FontStyleSetting::Normal
+                                };
+                            }
+                        }
+                    }
+                    self.mark_scene_dirty();
+                }
+                UiAction::SelectionBringForward => {
+                    self.reorder_selected_objects(crate::model::ZOrderOp::BringForward);
+                }
+                UiAction::SelectionSendBackward => {
+                    self.reorder_selected_objects(crate::model::ZOrderOp::SendBackward);
+                }
+                UiAction::SelectionBringToFront => {
+                    self.reorder_selected_objects(crate::model::ZOrderOp::BringToFront);
+                }
+                UiAction::SelectionSendToBack => {
+                    self.reorder_selected_objects(crate::model::ZOrderOp::SendToBack);
                 }
                 UiAction::EditSelectedCornerRadius { radius, continuous } => {
                     if let Some(id) = self.single_selected_shape_id() {
@@ -2027,7 +2952,13 @@ impl DraftStudioApp {
                     sh.translate(delta);
                 }
             }
+            for image in &mut layer.images {
+                if sel.contains(&SceneObjectRef::Image(image.id)) {
+                    image.translate(delta);
+                }
+            }
         }
+        self.mark_scene_dirty();
     }
 
     fn cycle_selected_vertex(&mut self, dir: i32) {
@@ -2103,6 +3034,12 @@ impl DraftStudioApp {
                     editable_selected.insert(r);
                 }
             }
+            for im in &layer.images {
+                let r = SceneObjectRef::Image(im.id);
+                if self.selected_objects.contains(&r) {
+                    editable_selected.insert(r);
+                }
+            }
         }
         let Some(payload) = ClipboardPayload::from_selection(self.doc(), &editable_selected) else {
             self.set_toast("Selected layer is locked or hidden");
@@ -2130,8 +3067,12 @@ impl DraftStudioApp {
                 layer
                     .shapes
                     .retain(|sh| !editable_selected.contains(&SceneObjectRef::Shape(sh.id)));
+                layer
+                    .images
+                    .retain(|im| !editable_selected.contains(&SceneObjectRef::Image(im.id)));
             }
         }
+        self.mark_scene_dirty();
         self.selected_objects
             .retain(|r| !editable_selected.contains(r));
         self.selected_vertex = None;
@@ -2215,6 +3156,7 @@ impl DraftStudioApp {
                 match payload.instantiate(self.doc_mut(), target_layer, delta) {
                     Ok(inserted) => {
                         let count = inserted.len();
+                        self.mark_scene_dirty();
                         self.selected_objects = inserted.into_iter().collect();
                         self.selected_vertex = None;
                         self.shapes_active = false;
@@ -2249,11 +3191,24 @@ impl DraftStudioApp {
                     }
                 }
             }
-            DecodedClipboardContent::PngImage { width, height, .. } => {
-                self.set_toast(format!(
-                    "PNG image ({width}×{height}) recognized — image paste arrives in Phase 2"
-                ));
-                false
+            DecodedClipboardContent::PngImage { bytes, .. } => {
+                let anchor = match mode {
+                    PasteMode::AtCursor(wp) => Some(wp),
+                    PasteMode::InPlace => Some(Pos2::new(
+                        self.doc().camera.center[0],
+                        self.doc().camera.center[1],
+                    )),
+                    PasteMode::Standard => self.image_import_anchor(),
+                };
+                self.spawn_image_import(
+                    anchor,
+                    vec![ImageImportRequest::Encoded {
+                        name: "Pasted image.png".to_string(),
+                        format: ImageFormat::Png,
+                        bytes,
+                    }],
+                );
+                true
             }
             DecodedClipboardContent::PlainText(_) => {
                 self.set_toast("Clipboard contains plain text (text objects not yet supported)");
@@ -2309,6 +3264,9 @@ impl DraftStudioApp {
                 }) || layer.shapes.iter().any(|sh| {
                     self.selected_objects
                         .contains(&SceneObjectRef::Shape(sh.id))
+                }) || layer.images.iter().any(|im| {
+                    self.selected_objects
+                        .contains(&SceneObjectRef::Image(im.id))
                 }))
         });
         if !has_editable {
@@ -2350,8 +3308,23 @@ impl DraftStudioApp {
                 }
             }
             layer.shapes.extend(shape_dupes);
+
+            // Images share the same asset (`asset_id` stays valid) but get fresh object IDs.
+            let mut image_dupes = Vec::new();
+            for image in &layer.images {
+                if selected.contains(&SceneObjectRef::Image(image.id)) {
+                    let mut copy = image.clone();
+                    copy.id = next_id;
+                    next_id += 1;
+                    copy.translate(offset);
+                    new_sel.insert(SceneObjectRef::Image(copy.id));
+                    image_dupes.push(copy);
+                }
+            }
+            layer.images.extend(image_dupes);
         }
         self.doc_mut().next_id = next_id;
+        self.mark_scene_dirty();
         self.selected_objects = new_sel;
         self.selected_vertex = None;
     }
@@ -2385,7 +3358,17 @@ impl DraftStudioApp {
                     }
                 }
             }
+            for image in &mut layer.images {
+                if selected.contains(&SceneObjectRef::Image(image.id)) {
+                    if horizontal {
+                        image.flip_horizontal_around(pivot.x);
+                    } else {
+                        image.flip_vertical_around(pivot.y);
+                    }
+                }
+            }
         }
+        self.mark_scene_dirty();
     }
 
     fn rotate_selection(&mut self, angle_rad: f32) {
@@ -2409,7 +3392,13 @@ impl DraftStudioApp {
                     sh.rotate_around(pivot, angle_rad);
                 }
             }
+            for image in &mut layer.images {
+                if selected.contains(&SceneObjectRef::Image(image.id)) {
+                    image.rotate_around(pivot, angle_rad);
+                }
+            }
         }
+        self.mark_scene_dirty();
     }
 
     fn scale_selection(&mut self, sx: f32, sy: f32) {
@@ -2433,7 +3422,13 @@ impl DraftStudioApp {
                     sh.scale_around(pivot, sx, sy);
                 }
             }
+            for image in &mut layer.images {
+                if selected.contains(&SceneObjectRef::Image(image.id)) {
+                    image.scale_around(pivot, sx, sy);
+                }
+            }
         }
+        self.mark_scene_dirty();
     }
 
     fn delete_selection(&mut self) {
@@ -2450,10 +3445,19 @@ impl DraftStudioApp {
                 layer
                     .shapes
                     .retain(|sh| !sel.contains(&SceneObjectRef::Shape(sh.id)));
+                layer
+                    .images
+                    .retain(|im| !sel.contains(&SceneObjectRef::Image(im.id)));
+                layer
+                    .texts
+                    .retain(|t| !sel.contains(&SceneObjectRef::Text(t.id)));
+                layer.remove_from_z_order(&sel);
             }
         }
+        self.mark_scene_dirty();
         self.selected_objects.clear();
         self.selected_vertex = None;
+        self.crop_edit = None;
     }
 
     fn handle_canvas_interaction(
@@ -2601,8 +3605,378 @@ impl DraftStudioApp {
             ToolKind::Eraser => {
                 self.handle_eraser_tool(ctx, response, viewport, active_slot.width);
             }
+            ToolKind::Text => {
+                self.handle_text_tool(ctx, response, viewport);
+            }
             _ => {
                 self.handle_drawing_tool(ctx, response, viewport, active_slot, now_ms);
+            }
+        }
+    }
+
+    fn commit_text_edit(&mut self) {
+        let Some(state) = self.text_edit.take() else {
+            return;
+        };
+        let Some(layer) = self.docs[self.active_doc].layers.get_mut(state.layer_idx) else {
+            return;
+        };
+        let Some(text_obj) = layer.texts.iter_mut().find(|t| t.id == state.text_id) else {
+            return;
+        };
+        let text = state.editor.with_buffer(|buf| {
+            let mut s = String::new();
+            for (i, line) in buf.lines.iter().enumerate() {
+                if i > 0 {
+                    s.push('\n');
+                }
+                s.push_str(line.text());
+            }
+            s
+        });
+        text_obj.set_plain_text(text);
+        if matches!(text_obj.box_mode, crate::model::TextBoxMode::Bounded) {
+            text_obj.box_width = state.box_width_world.max(20.0);
+        }
+        text_obj.normalize_loaded();
+        self.docs[self.active_doc].ensure_next_id_valid();
+        self.scene_revision = self.scene_revision.wrapping_add(1);
+    }
+
+    fn enter_text_edit_for_object(&mut self, layer_idx: usize, text_id: u64, mode: TextEditMode) {
+        self.commit_text_edit();
+        let Some(layer) = self.docs[self.active_doc].layers.get(layer_idx) else {
+            return;
+        };
+        let Some(text_obj) = layer.texts.iter().find(|t| t.id == text_id) else {
+            return;
+        };
+        let mut buffer = cosmic_text::Buffer::new(
+            self.text_engine.font_system(),
+            cosmic_text::Metrics::new(
+                text_obj.typography.font_size_px.max(1.0),
+                (text_obj.typography.font_size_px * text_obj.typography.line_height).max(1.0),
+            ),
+        );
+        buffer.set_wrap(cosmic_text::Wrap::WordOrGlyph);
+        let width = match text_obj.box_mode {
+            crate::model::TextBoxMode::Bounded => Some(text_obj.box_width.max(20.0)),
+            crate::model::TextBoxMode::Point => None,
+        };
+        buffer.set_size(width, None);
+        let family = cosmic_text::Family::Name(text_obj.typography.font_family.as_str());
+        let style = match text_obj.typography.font_style {
+            crate::text::FontStyleSetting::Normal => cosmic_text::Style::Normal,
+            crate::text::FontStyleSetting::Italic => cosmic_text::Style::Italic,
+            crate::text::FontStyleSetting::Oblique => cosmic_text::Style::Oblique,
+        };
+        let mut attrs = cosmic_text::Attrs::new()
+            .family(family)
+            .weight(cosmic_text::Weight(text_obj.typography.weight))
+            .style(style);
+        if text_obj.typography.letter_spacing_px.abs() > f32::EPSILON {
+            attrs = attrs.letter_spacing(text_obj.typography.letter_spacing_px);
+        }
+        let align = match text_obj.typography.align {
+            crate::text::TextAlign::Left => Some(cosmic_text::Align::Left),
+            crate::text::TextAlign::Center => Some(cosmic_text::Align::Center),
+            crate::text::TextAlign::Right => Some(cosmic_text::Align::Right),
+            crate::text::TextAlign::Justify => Some(cosmic_text::Align::Justified),
+        };
+        buffer.set_text(
+            &text_obj.plain_text(),
+            &attrs,
+            cosmic_text::Shaping::Advanced,
+            align,
+        );
+        let mut editor = cosmic_text::Editor::new(buffer);
+        editor.set_cursor(cosmic_text::Cursor::new(0, text_obj.plain_text().len()));
+        self.text_edit = Some(TextEditState {
+            layer_idx,
+            text_id,
+            editor,
+            mode,
+            drag_start_world: None,
+            box_width_world: text_obj.box_width,
+        });
+        self.selected_objects.clear();
+        self.selected_objects.insert(SceneObjectRef::Text(text_id));
+    }
+
+    fn handle_text_tool(&mut self, ctx: &Context, response: &egui::Response, viewport: Rect) {
+        let active_layer_idx = self.doc().active_layer;
+        let can_edit = self.docs[self.active_doc]
+            .layers
+            .get(active_layer_idx)
+            .map(|l| l.is_editable())
+            .unwrap_or(false);
+
+        // Escape commits editing
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.text_edit.is_some() {
+            self.commit_text_edit();
+            return;
+        }
+
+        if !can_edit {
+            return;
+        }
+
+        // If editing, handle text input/keys and clicks
+        if self.text_edit.is_some() {
+            // Handle keyboard input via egui events
+            let mut actions: Vec<cosmic_text::Action> = Vec::new();
+            let mut inserted_text = String::new();
+            let mut select_all = false;
+            let mut copy_sel = false;
+            let mut cut_sel = false;
+            let mut paste_req = false;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    match ev {
+                        egui::Event::Text(t) => {
+                            if !t.is_empty() && !i.modifiers.command && !i.modifiers.ctrl {
+                                inserted_text.push_str(t);
+                            }
+                        }
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } => {
+                            let cmd = modifiers.command || modifiers.ctrl;
+                            match key {
+                                egui::Key::Backspace => {
+                                    actions.push(cosmic_text::Action::Backspace)
+                                }
+                                egui::Key::Delete => actions.push(cosmic_text::Action::Delete),
+                                egui::Key::Enter => actions.push(cosmic_text::Action::Enter),
+                                egui::Key::ArrowLeft => {
+                                    actions.push(cosmic_text::Action::Motion(if cmd {
+                                        cosmic_text::Motion::LeftWord
+                                    } else {
+                                        cosmic_text::Motion::Left
+                                    }));
+                                }
+                                egui::Key::ArrowRight => {
+                                    actions.push(cosmic_text::Action::Motion(if cmd {
+                                        cosmic_text::Motion::RightWord
+                                    } else {
+                                        cosmic_text::Motion::Right
+                                    }));
+                                }
+                                egui::Key::ArrowUp => actions
+                                    .push(cosmic_text::Action::Motion(cosmic_text::Motion::Up)),
+                                egui::Key::ArrowDown => actions
+                                    .push(cosmic_text::Action::Motion(cosmic_text::Motion::Down)),
+                                egui::Key::Home => actions
+                                    .push(cosmic_text::Action::Motion(cosmic_text::Motion::Home)),
+                                egui::Key::End => actions
+                                    .push(cosmic_text::Action::Motion(cosmic_text::Motion::End)),
+                                egui::Key::A if cmd => {
+                                    select_all = true;
+                                }
+                                egui::Key::C if cmd => {
+                                    copy_sel = true;
+                                }
+                                egui::Key::X if cmd => {
+                                    cut_sel = true;
+                                }
+                                egui::Key::V if cmd => {
+                                    paste_req = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            // capture paste events
+            let mut paste_text = String::new();
+            ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Paste(t) = ev {
+                        if !t.is_empty() {
+                            paste_text.push_str(t);
+                        }
+                    }
+                }
+            });
+            if paste_req && paste_text.is_empty() {
+                // fallback to clipboard text
+                paste_text = ctx
+                    .input(|i| {
+                        i.events.iter().find_map(|e| {
+                            if let egui::Event::Paste(t) = e {
+                                Some(t.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .unwrap_or_default();
+            }
+
+            if !inserted_text.is_empty()
+                || !actions.is_empty()
+                || select_all
+                || copy_sel
+                || cut_sel
+                || !paste_text.is_empty()
+            {
+                self.push_undo();
+                if let Some(state) = self.text_edit.as_mut() {
+                    let font_system = self.text_engine.font_system();
+                    if select_all {
+                        let end = state.editor.with_buffer(|b| {
+                            let last = b.lines.len().saturating_sub(1);
+                            let idx = b.lines.get(last).map(|l| l.text().len()).unwrap_or(0);
+                            cosmic_text::Cursor::new(last, idx)
+                        });
+                        state.editor.set_selection(cosmic_text::Selection::Normal(
+                            cosmic_text::Cursor::new(0, 0),
+                        ));
+                        state.editor.set_cursor(end);
+                    }
+                    for a in actions {
+                        state.editor.action(font_system, a);
+                    }
+                    if copy_sel || cut_sel {
+                        if let Some(sel) = state.editor.copy_selection() {
+                            ctx.copy_text(sel);
+                        }
+                        if cut_sel {
+                            state.editor.delete_selection();
+                        }
+                    }
+                    if !paste_text.is_empty() {
+                        state.editor.insert_string(&paste_text, None);
+                    } else if !inserted_text.is_empty() {
+                        state.editor.insert_string(&inserted_text, None);
+                    }
+                    state.editor.shape_as_needed(font_system, false);
+                }
+                // sync to object
+                if let Some(state) = &self.text_edit {
+                    let text_id = state.text_id;
+                    let layer_idx = state.layer_idx;
+                    let text = state.editor.with_buffer(|buf| {
+                        let mut s = String::new();
+                        for (i, line) in buf.lines.iter().enumerate() {
+                            if i > 0 {
+                                s.push('\n');
+                            }
+                            s.push_str(line.text());
+                        }
+                        s
+                    });
+                    if let Some(layer) = self.docs[self.active_doc].layers.get_mut(layer_idx) {
+                        if let Some(obj) = layer.texts.iter_mut().find(|t| t.id == text_id) {
+                            obj.set_plain_text(text);
+                        }
+                    }
+                    self.scene_revision = self.scene_revision.wrapping_add(1);
+                }
+            }
+
+            // Click while editing: if click inside same text -> reposition caret, else commit
+            if response.clicked() {
+                if let Some(sp) = response.interact_pointer_pos() {
+                    let wp = screen_to_world(sp, &self.doc().camera, viewport);
+                    let editing_id = self.text_edit.as_ref().map(|s| s.text_id);
+                    let hit_text = self.hit_test_topmost_object(wp, 4.0 / self.doc().camera.zoom);
+                    if let Some(SceneObjectRef::Text(id)) = hit_text {
+                        if Some(id) == editing_id {
+                            // reposition caret - approximate by converting to local coords
+                            // TODO: proper pointer-to-caret mapping
+                        } else {
+                            self.commit_text_edit();
+                            let layer_idx = self.doc().active_layer;
+                            self.enter_text_edit_for_object(
+                                layer_idx,
+                                id,
+                                TextEditMode::EditExisting,
+                            );
+                        }
+                    } else {
+                        self.commit_text_edit();
+                    }
+                }
+            }
+            return;
+        }
+
+        // Not editing: click/drag to create text
+        if response.drag_started_by(PointerButton::Primary) {
+            if let Some(sp) = response.interact_pointer_pos() {
+                let wp = screen_to_world(sp, &self.doc().camera, viewport);
+                self.text_edit = Some(TextEditState {
+                    layer_idx: active_layer_idx,
+                    text_id: 0,
+                    editor: cosmic_text::Editor::new(cosmic_text::Buffer::new(
+                        self.text_engine.font_system(),
+                        cosmic_text::Metrics::new(24.0, 32.0),
+                    )),
+                    mode: TextEditMode::CreateBox,
+                    drag_start_world: Some(wp),
+                    box_width_world: 200.0,
+                });
+            }
+        }
+        if response.drag_stopped_by(PointerButton::Primary) {
+            if let Some(mut state) = self.text_edit.take() {
+                if let Some(start) = state.drag_start_world.take() {
+                    if let Some(sp) = response.interact_pointer_pos() {
+                        let end = screen_to_world(sp, &self.doc().camera, viewport);
+                        let w = (end.x - start.x).abs();
+                        let h = (end.y - start.y).abs();
+                        self.push_undo();
+                        let id = self.docs[self.active_doc].alloc_id();
+                        let mut obj = crate::model::TextObject::new(
+                            id,
+                            Pos2::new(start.x.min(end.x), start.y.min(end.y)),
+                        );
+                        if w > 10.0 && h > 10.0 {
+                            obj.box_mode = crate::model::TextBoxMode::Bounded;
+                            obj.box_width = w.max(20.0);
+                            obj.box_height = h.max(20.0);
+                        } else {
+                            obj.box_mode = crate::model::TextBoxMode::Point;
+                        }
+                        let li = self.doc().active_layer;
+                        self.docs[self.active_doc].layers[li].push_text(obj);
+                        self.enter_text_edit_for_object(
+                            li,
+                            id,
+                            if w > 10.0 {
+                                TextEditMode::CreateBox
+                            } else {
+                                TextEditMode::CreatePoint
+                            },
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        // Simple click (no drag) - create point text
+        if response.clicked() {
+            if let Some(sp) = response.interact_pointer_pos() {
+                let wp = screen_to_world(sp, &self.doc().camera, viewport);
+                let hit = self.hit_test_topmost_object(wp, 4.0 / self.doc().camera.zoom);
+                if let Some(SceneObjectRef::Text(id)) = hit {
+                    let layer_idx = self.doc().active_layer;
+                    self.enter_text_edit_for_object(layer_idx, id, TextEditMode::EditExisting);
+                } else {
+                    self.push_undo();
+                    let id = self.docs[self.active_doc].alloc_id();
+                    let obj = crate::model::TextObject::new(id, wp);
+                    let li = self.doc().active_layer;
+                    self.docs[self.active_doc].layers[li].push_text(obj);
+                    self.enter_text_edit_for_object(li, id, TextEditMode::CreatePoint);
+                }
             }
         }
     }
@@ -2695,7 +4069,7 @@ impl DraftStudioApp {
                     self.push_undo();
                     let idx = self.doc().active_layer;
                     if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
-                        layer.shapes.push(finished);
+                        layer.push_shape(finished);
                     }
                 } else {
                     let _ = anchor;
@@ -2989,7 +4363,7 @@ impl DraftStudioApp {
                     self.push_undo();
                     let idx = self.doc().active_layer;
                     if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
-                        layer.strokes.push(finished);
+                        layer.push_stroke(finished);
                     }
                     self.mark_scene_dirty();
                 }
@@ -3018,13 +4392,184 @@ impl DraftStudioApp {
         wp
     }
 
+    /// Screen-space selection handles for a single selected image (rotated quad aware).
+    fn image_handles_for(
+        &self,
+        image_id: u64,
+        camera: &crate::model::Camera,
+        viewport: Rect,
+    ) -> Option<([Pos2; 4], crate::canvas::ImageSelectionHandles)> {
+        let image = self.find_image(image_id)?;
+        let asset = self.doc().assets.get(image.asset_id);
+        let quad = image.world_quad(asset);
+        Some((quad, image_selection_handles(quad, camera, viewport)))
+    }
+
+    fn handle_crop_edit(&mut self, ctx: &Context, response: &egui::Response, viewport: Rect) {
+        let cam = self.doc().camera;
+        let Some(state) = self.crop_edit.clone() else {
+            return;
+        };
+        let Some(image) = self.find_image(state.image_id).cloned() else {
+            self.crop_edit = None;
+            return;
+        };
+        let asset = self.doc().assets.get(image.asset_id).cloned();
+        let (full_w, full_h) = asset
+            .as_ref()
+            .map(|a| (a.width.max(1) as f32, a.height.max(1) as f32))
+            .unwrap_or((160.0, 100.0));
+        let crop_quad = image.world_quad(asset.as_ref());
+        let crop_handles = image_selection_handles(crop_quad, &cam, viewport);
+        let pointer = response
+            .interact_pointer_pos()
+            .or_else(|| ctx.input(|i| i.pointer.hover_pos()));
+
+        let nearest_corner = |sp: Pos2| -> Option<usize> {
+            let mut best: Option<(usize, f32)> = None;
+            for (i, c) in crop_handles.corners.iter().enumerate() {
+                let d = sp.distance_sq(*c);
+                if d <= 14.0 * 14.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                    best = Some((i, d));
+                }
+            }
+            best.map(|(i, _)| i)
+        };
+
+        // Hover feedback + cursor
+        self.select_hover = SelectionHandleHover::None;
+        if response.hovered() {
+            if let Some(sp) = ctx.input(|i| i.pointer.hover_pos()) {
+                if let Some(idx) = nearest_corner(sp) {
+                    self.select_hover = SelectionHandleHover::Corner(idx);
+                    ctx.set_cursor_icon(if idx == 0 || idx == 2 {
+                        CursorIcon::ResizeNwSe
+                    } else {
+                        CursorIcon::ResizeNeSw
+                    });
+                } else if image.hit_test(asset.as_ref(), screen_to_world(sp, &cam, viewport), 0.0) {
+                    self.select_hover = SelectionHandleHover::MoveInterior;
+                    ctx.set_cursor_icon(CursorIcon::Move);
+                }
+            }
+        }
+
+        if response.drag_started_by(PointerButton::Primary) {
+            if let Some(sp) = response.interact_pointer_pos() {
+                let wp = screen_to_world(sp, &cam, viewport);
+                let start_crop = image.crop;
+                let drag = if let Some(idx) = nearest_corner(sp) {
+                    CropDrag::Corner { idx, start_crop }
+                } else if image.hit_test(asset.as_ref(), wp, 0.0) {
+                    let uv = image
+                        .transform
+                        .world_to_local(wp)
+                        .map(|local| image.local_to_uv(local, full_w, full_h))
+                        .unwrap_or([image.crop.x, image.crop.y]);
+                    CropDrag::Move {
+                        start_uv: uv,
+                        start_crop,
+                    }
+                } else {
+                    CropDrag::None
+                };
+                if drag != CropDrag::None {
+                    if let Some(state) = self.crop_edit.as_mut() {
+                        state.drag = drag;
+                        state.pushed_undo = false;
+                    }
+                }
+            }
+        }
+
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
+        let drag = self
+            .crop_edit
+            .as_ref()
+            .map(|s| s.drag)
+            .unwrap_or(CropDrag::None);
+        if primary_down && drag != CropDrag::None {
+            if let Some(sp) = pointer {
+                let wp = screen_to_world(sp, &cam, viewport);
+                if let Some(local) = image.transform.world_to_local(wp) {
+                    let uv = image.local_to_uv(local, full_w, full_h);
+                    let next = match drag {
+                        CropDrag::Corner { idx, start_crop } => {
+                            let fixed = match idx {
+                                0 => [start_crop.x + start_crop.w, start_crop.y + start_crop.h],
+                                1 => [start_crop.x, start_crop.y + start_crop.h],
+                                2 => [start_crop.x, start_crop.y],
+                                _ => [start_crop.x + start_crop.w, start_crop.y],
+                            };
+                            ImageCrop::from_uv_corners(fixed, uv)
+                        }
+                        CropDrag::Move {
+                            start_uv,
+                            start_crop,
+                        } => {
+                            let dx = uv[0] - start_uv[0];
+                            let dy = uv[1] - start_uv[1];
+                            let x = (start_crop.x + dx).clamp(0.0, 1.0 - start_crop.w);
+                            let y = (start_crop.y + dy).clamp(0.0, 1.0 - start_crop.h);
+                            ImageCrop {
+                                x,
+                                y,
+                                w: start_crop.w,
+                                h: start_crop.h,
+                            }
+                        }
+                        CropDrag::None => image.crop,
+                    };
+                    let changed = (next.x - image.crop.x).abs() > 1e-5
+                        || (next.y - image.crop.y).abs() > 1e-5
+                        || (next.w - image.crop.w).abs() > 1e-5
+                        || (next.h - image.crop.h).abs() > 1e-5;
+                    if changed {
+                        let need_undo = self
+                            .crop_edit
+                            .as_ref()
+                            .map(|s| !s.pushed_undo)
+                            .unwrap_or(false);
+                        if need_undo {
+                            self.push_undo();
+                            if let Some(state) = self.crop_edit.as_mut() {
+                                state.pushed_undo = true;
+                            }
+                        }
+                        if let Some(obj) = self.find_image_mut(image.id) {
+                            obj.crop = next;
+                            obj.crop.normalize();
+                        }
+                        self.mark_scene_dirty();
+                    }
+                }
+            }
+        }
+
+        if response.drag_stopped_by(PointerButton::Primary) || !primary_down {
+            if let Some(state) = self.crop_edit.as_mut() {
+                state.drag = CropDrag::None;
+            }
+        }
+    }
+
     fn handle_select_tool(&mut self, ctx: &Context, response: &egui::Response, viewport: Rect) {
         self.sync_selected_vertex();
+        if self.crop_edit.is_some() {
+            self.handle_crop_edit(ctx, response, viewport);
+            return;
+        }
         let cam = self.doc().camera;
         let tol = 10.0 / cam.zoom;
         let shift = ctx.input(|i| i.modifiers.shift);
         let alt = ctx.input(|i| i.modifiers.alt);
         let primary_down = ctx.input(|i| i.pointer.primary_down());
+
+        // Single-selected image: rotated-quad handles take priority over the AABB box handles.
+        let single_image_id = self.single_selected_image_id();
+        let image_handles =
+            single_image_id.and_then(|id| self.image_handles_for(id, &cam, viewport));
+        let _image_quad = image_handles.map(|(quad, _)| quad);
 
         // Single-selected polyline info for priority vertex & midpoint manipulation
         let single_poly_id = self.single_selected_shape_id().filter(|&id| {
@@ -3091,7 +4636,24 @@ impl DraftStudioApp {
                 }
 
                 if found_handle == SelectionHandleHover::None {
-                    if let (Some(bounds), Some(handles)) = (sel_bounds, box_handles) {
+                    if let (Some(image_id), Some((_quad, ih))) = (single_image_id, image_handles) {
+                        if sp.distance(ih.rotate) <= 14.0 {
+                            found_handle = SelectionHandleHover::Rotate;
+                        } else if let Some(c_idx) = nearest_corner(sp, &ih.corners, 13.0) {
+                            found_handle = SelectionHandleHover::Corner(c_idx);
+                        } else {
+                            let inside = self
+                                .find_image(image_id)
+                                .map(|img| {
+                                    let asset = self.doc().assets.get(img.asset_id);
+                                    img.hit_test(asset, wp, 0.0)
+                                })
+                                .unwrap_or(false);
+                            if inside {
+                                found_handle = SelectionHandleHover::MoveInterior;
+                            }
+                        }
+                    } else if let (Some(bounds), Some(handles)) = (sel_bounds, box_handles) {
                         if sp.distance(handles.rotate) <= 14.0 {
                             found_handle = SelectionHandleHover::Rotate;
                         } else if let Some(c_idx) = nearest_corner(sp, &handles.corners, 13.0) {
@@ -3121,6 +4683,10 @@ impl DraftStudioApp {
                     | SelectDrag::Rotate { .. }
                     | SelectDrag::Move { .. } => Some(CursorIcon::Grabbing),
                     SelectDrag::Resize { corner_idx, .. } => Some(match corner_idx {
+                        0 | 2 => CursorIcon::ResizeNwSe,
+                        _ => CursorIcon::ResizeNeSw,
+                    }),
+                    SelectDrag::ImageResize { corner_idx, .. } => Some(match corner_idx {
                         0 | 2 => CursorIcon::ResizeNwSe,
                         _ => CursorIcon::ResizeNeSw,
                     }),
@@ -3241,6 +4807,55 @@ impl DraftStudioApp {
                                     vertex_idx: new_idx,
                                     shift_anchor,
                                     pushed_undo: true,
+                                };
+                                started = true;
+                            }
+                        }
+                    }
+                }
+
+                // Priority 2: Single selected image — rotated-quad rotate / corner resize / move
+                if !started {
+                    if let (Some(image_id), Some((quad, ih))) = (single_image_id, image_handles) {
+                        if sp.distance(ih.rotate) <= 14.0 {
+                            let pivot = Pos2::new(
+                                quad.iter().map(|p| p.x).sum::<f32>() * 0.25,
+                                quad.iter().map(|p| p.y).sum::<f32>() * 0.25,
+                            );
+                            let start_angle = (wp.y - pivot.y).atan2(wp.x - pivot.x);
+                            let snapshot = self.capture_selected_transform_snapshot();
+                            self.select_drag = SelectDrag::Rotate {
+                                pivot,
+                                start_angle,
+                                snapshot,
+                                pushed_undo: false,
+                                current_deg: 0.0,
+                            };
+                            started = true;
+                        } else if let Some(idx) = nearest_corner(sp, &ih.corners, 13.0) {
+                            if let Some(image) = self.find_image(image_id) {
+                                self.select_drag = SelectDrag::ImageResize {
+                                    image_id,
+                                    asset_id: image.asset_id,
+                                    corner_idx: idx,
+                                    orig_transform: image.transform,
+                                    pushed_undo: false,
+                                };
+                                started = true;
+                            }
+                        } else {
+                            let inside = self
+                                .find_image(image_id)
+                                .map(|img| {
+                                    let asset = self.doc().assets.get(img.asset_id);
+                                    img.hit_test(asset, wp, 0.0)
+                                })
+                                .unwrap_or(false);
+                            if inside {
+                                self.select_drag = SelectDrag::Move {
+                                    start_wp: wp,
+                                    applied_delta: Vec2::ZERO,
+                                    pushed_undo: false,
                                 };
                                 started = true;
                             }
@@ -3397,6 +5012,16 @@ impl DraftStudioApp {
                                         sh.translate(step);
                                     }
                                 }
+                                for image in &mut layer.images {
+                                    if sel.contains(&SceneObjectRef::Image(image.id)) {
+                                        image.translate(step);
+                                    }
+                                }
+                                for t in &mut layer.texts {
+                                    if sel.contains(&SceneObjectRef::Text(t.id)) {
+                                        t.translate(step);
+                                    }
+                                }
                             }
                             self.mark_scene_dirty();
                             *applied_delta = target_delta;
@@ -3469,6 +5094,75 @@ impl DraftStudioApp {
                                     scale_stroke_around(s, active_pivot, sx, sy);
                                 }
                             }
+                            for &(l_idx, i_idx, orig_tf) in &snapshot.images {
+                                if let Some(img) =
+                                    layers.get_mut(l_idx).and_then(|l| l.images.get_mut(i_idx))
+                                {
+                                    img.transform = orig_tf;
+                                    img.scale_around(active_pivot, sx, sy);
+                                }
+                            }
+                            for &(l_idx, t_idx, orig_tf, bw, bh) in &snapshot.texts {
+                                if let Some(t) =
+                                    layers.get_mut(l_idx).and_then(|l| l.texts.get_mut(t_idx))
+                                {
+                                    t.transform = orig_tf;
+                                    t.transform.position[0] =
+                                        (t.transform.position[0] - active_pivot.x) * sx
+                                            + active_pivot.x;
+                                    t.transform.position[1] =
+                                        (t.transform.position[1] - active_pivot.y) * sy
+                                            + active_pivot.y;
+                                    t.box_width = (bw * sx.abs()).max(20.0);
+                                    t.box_height = (bh * sy.abs()).max(20.0);
+                                }
+                            }
+                            self.mark_scene_dirty();
+                        }
+                    }
+                    self.select_drag = next_drag;
+                }
+            }
+            SelectDrag::ImageResize {
+                image_id,
+                asset_id,
+                corner_idx,
+                orig_transform,
+                pushed_undo,
+            } => {
+                if primary_down {
+                    if let Some(sp) = response
+                        .interact_pointer_pos()
+                        .or_else(|| ctx.input(|i| i.pointer.hover_pos()))
+                    {
+                        let mut wp = screen_to_world(sp, &cam, viewport);
+                        if self.doc().settings.snap_to_grid {
+                            wp = snap_to_grid_point(
+                                wp,
+                                self.doc().settings.grid,
+                                self.doc().settings.grid_spacing,
+                            );
+                        }
+                        let lock_aspect = self
+                            .find_image(*image_id)
+                            .map(|i| i.lock_aspect)
+                            .unwrap_or(true);
+                        if self.find_image(*image_id).is_some() {
+                            if !*pushed_undo {
+                                self.push_undo();
+                                *pushed_undo = true;
+                            }
+                            let asset = self.doc().assets.get(*asset_id).cloned();
+                            if let Some(image) = self.find_image_mut(*image_id) {
+                                image.transform = *orig_transform;
+                                image.resize_from_corner(
+                                    asset.as_ref(),
+                                    orig_transform,
+                                    *corner_idx,
+                                    wp,
+                                    lock_aspect || shift,
+                                );
+                            }
                             self.mark_scene_dirty();
                         }
                     }
@@ -3522,6 +5216,30 @@ impl DraftStudioApp {
                                     rotate_stroke_around(s, *pivot, delta);
                                 }
                             }
+                            for &(l_idx, i_idx, orig_tf) in &snapshot.images {
+                                if let Some(img) =
+                                    layers.get_mut(l_idx).and_then(|l| l.images.get_mut(i_idx))
+                                {
+                                    img.transform = orig_tf;
+                                    img.rotate_around(*pivot, delta);
+                                }
+                            }
+                            for &(l_idx, t_idx, orig_tf, bw, bh) in &snapshot.texts {
+                                if let Some(t) =
+                                    layers.get_mut(l_idx).and_then(|l| l.texts.get_mut(t_idx))
+                                {
+                                    t.transform = orig_tf;
+                                    t.transform.rotation += delta;
+                                    let p = t.transform.position;
+                                    let dx = p[0] - pivot.x;
+                                    let dy = p[1] - pivot.y;
+                                    let (s, c) = delta.sin_cos();
+                                    t.transform.position[0] = pivot.x + dx * c - dy * s;
+                                    t.transform.position[1] = pivot.y + dx * s + dy * c;
+                                    t.box_width = bw;
+                                    t.box_height = bh;
+                                }
+                            }
                             self.mark_scene_dirty();
                         }
                     }
@@ -3554,6 +5272,12 @@ impl DraftStudioApp {
                             for sh in &layer.shapes {
                                 if sh.intersects_rect(rect) {
                                     hits.push(SceneObjectRef::Shape(sh.id));
+                                }
+                            }
+                            for image in &layer.images {
+                                let asset = self.doc().assets.get(image.asset_id);
+                                if image.intersects_rect(asset, rect) {
+                                    hits.push(SceneObjectRef::Image(image.id));
                                 }
                             }
                         }
@@ -3816,6 +5540,36 @@ impl DraftStudioApp {
                 .zip(session.live_fragments.into_iter())
                 .collect();
             frag_pairs.sort_by_key(|(src_idx, _)| *src_idx);
+
+            // Build z-order replacement maps before consuming strokes/shapes.
+            let mut tombstoned_stroke_ids: std::collections::HashMap<u64, Vec<u64>> =
+                std::collections::HashMap::new();
+            let mut tombstoned_shape_ids: std::collections::HashSet<u64> =
+                std::collections::HashSet::new();
+            for (src_idx, frag) in &frag_pairs {
+                if let Some(orig) = layer.strokes.get(*src_idx) {
+                    tombstoned_stroke_ids
+                        .entry(orig.id)
+                        .or_default()
+                        .push(frag.id);
+                }
+            }
+            // Ensure tombstoned strokes with no fragments are still removed from z-order.
+            for (orig_idx, tomb) in session.tombstoned_strokes.iter().enumerate() {
+                if *tomb {
+                    if let Some(orig) = layer.strokes.get(orig_idx) {
+                        tombstoned_stroke_ids.entry(orig.id).or_default();
+                    }
+                }
+            }
+            for (orig_idx, tomb) in session.tombstoned_shapes.iter().enumerate() {
+                if *tomb {
+                    if let Some(sh) = layer.shapes.get(orig_idx) {
+                        tombstoned_shape_ids.insert(sh.id);
+                    }
+                }
+            }
+
             let mut frag_iter = frag_pairs.into_iter().peekable();
 
             let old_strokes = std::mem::take(&mut layer.strokes);
@@ -3860,6 +5614,10 @@ impl DraftStudioApp {
                     }
                 }
                 layer.shapes = new_shapes;
+            }
+
+            if !tombstoned_stroke_ids.is_empty() || !tombstoned_shape_ids.is_empty() {
+                layer.replace_strokes_in_z_order(&tombstoned_stroke_ids, &tombstoned_shape_ids);
             }
         }
 
@@ -4064,7 +5822,16 @@ impl DraftStudioApp {
 
         self.doc_mut().next_id = next_id;
         if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
+            let mut tombstoned_stroke_ids: std::collections::HashMap<u64, Vec<u64>> =
+                std::collections::HashMap::new();
+            let tombstoned_shape_ids: std::collections::HashSet<u64> =
+                hit_shape_ids.iter().copied().collect();
             if !hit_stroke_replacements.is_empty() {
+                for (idx_rep, frags) in &hit_stroke_replacements {
+                    if let Some(orig) = layer.strokes.get(*idx_rep) {
+                        tombstoned_stroke_ids.insert(orig.id, frags.iter().map(|f| f.id).collect());
+                    }
+                }
                 // Move-only z-order-preserving splice (zero clones of untouched strokes!)
                 let old_strokes = std::mem::take(&mut layer.strokes);
                 let mut new_strokes =
@@ -4083,6 +5850,9 @@ impl DraftStudioApp {
             }
             if !hit_shape_ids.is_empty() {
                 layer.shapes.retain(|sh| !hit_shape_ids.contains(&sh.id));
+            }
+            if !tombstoned_stroke_ids.is_empty() || !tombstoned_shape_ids.is_empty() {
+                layer.replace_strokes_in_z_order(&tombstoned_stroke_ids, &tombstoned_shape_ids);
             }
         }
         self.mark_scene_dirty();
@@ -4268,6 +6038,8 @@ impl eframe::App for DraftStudioApp {
 
         let mut actions = Vec::new();
         self.handle_shortcuts(ctx, &mut actions);
+        self.handle_image_drag_drop(ctx);
+        self.poll_image_imports();
 
         let mut canvas_viewport = ctx.screen_rect();
 
@@ -4277,6 +6049,7 @@ impl eframe::App for DraftStudioApp {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 canvas_viewport = rect;
+                self.last_canvas_viewport = rect;
                 let response = ui.allocate_rect(rect, Sense::click_and_drag());
 
                 self.handle_canvas_interaction(ctx, &response, rect);
@@ -4354,6 +6127,14 @@ impl eframe::App for DraftStudioApp {
                     }
                 }
 
+                // Phase 2: image texture/decode prep + per-frame GPU image begin
+                if let Some(ref gpu) = self.gpu_images {
+                    if let Ok(mut guard) = gpu.lock() {
+                        guard.begin_frame();
+                    }
+                }
+                self.prepare_image_assets(ctx);
+
                 // Refresh O(1) per-layer non-GPU flag cache only when committed document changed
                 if self.layer_run_cache_rev != self.scene_revision {
                     self.layer_has_non_gpu.clear();
@@ -4364,11 +6145,11 @@ impl eframe::App for DraftStudioApp {
                     self.layer_run_cache_rev = self.scene_revision;
                 }
 
-                // Draw all visible layers bottom-to-top, preserving exact stroke/shape z-order
+                // Draw all visible layers bottom-to-top, preserving exact interleaved z-order.
                 let check_overlays =
                     self.hovered_object.is_some() || !self.selected_objects.is_empty();
                 let active_eraser_layer = self.eraser_session.as_ref().map(|s| s.layer_idx);
-                for (layer_idx, layer) in self.doc().layers.iter().enumerate() {
+                for (layer_idx, layer) in self.docs[self.active_doc].layers.iter().enumerate() {
                     if !layer.visible {
                         continue;
                     }
@@ -4380,162 +6161,480 @@ impl eframe::App for DraftStudioApp {
                         .copied()
                         .unwrap_or(true);
 
-                    // Fast O(1) path: pure GPU-mesh layer without selection overlays submits in a
-                    // single call (zero per-stroke loop in app.rs during drawing & erasing!).
-                    if !has_non_gpu && !check_overlays && self.gpu_canvas.is_some() {
-                        if let Some(ref gpu) = self.gpu_canvas {
-                            if let Some(cb) = GpuCanvasRenderer::build_layer_run_paint_callback(
-                                gpu,
-                                layer_idx,
-                                0..n_strokes,
-                                cam,
-                                rect,
-                            ) {
-                                painter.add(cb);
+                    if layer.has_custom_z_order() {
+                        // Unified z-order: render objects in explicit back-to-front order.
+                        let mut i = 0usize;
+                        let z = &layer.z_order;
+                        while i < z.len() {
+                            match z[i] {
+                                SceneObjectRef::Stroke(stroke_id) => {
+                                    // Batch consecutive GPU-mesh strokes that are contiguous in the stroke array.
+                                    let Some(s_idx) = layer.strokes.iter().position(|s| s.id == stroke_id) else {
+                                        i += 1;
+                                        continue;
+                                    };
+                                    let stroke_tombstoned = eraser_on_layer
+                                        && self
+                                            .eraser_session
+                                            .as_ref()
+                                            .and_then(|s| s.tombstoned_strokes.get(s_idx).copied())
+                                            .unwrap_or(false);
+                                    if stroke_tombstoned {
+                                        if eraser_on_layer && self.active_stroke.is_none() {
+                                            if let Some(ref session) = self.eraser_session {
+                                                let mut frags: Vec<&Stroke> = Vec::new();
+                                                for (fi, frag) in session.live_fragments.iter().enumerate() {
+                                                    if session.live_fragment_sources.get(fi).copied() == Some(s_idx) {
+                                                        frags.push(frag);
+                                                    }
+                                                }
+                                                if !frags.is_empty() {
+                                                    // Render fragments in-place to preserve z-order.
+                                                    let frag_owned: Vec<Stroke> = frags.into_iter().cloned().collect();
+                                                    if let Some(ref gpu) = self.gpu_canvas {
+                                                        if let Some(cb) = GpuCanvasRenderer::build_dynamic_strokes_callback(
+                                                            gpu,
+                                                            &frag_owned,
+                                                            layer.opacity,
+                                                            cam,
+                                                            rect,
+                                                        ) {
+                                                            painter.add(cb);
+                                                        } else {
+                                                            draw_stroke_run_batched(&painter, &frag_owned, layer.opacity, &cam, rect);
+                                                        }
+                                                    } else {
+                                                        draw_stroke_run_batched(&painter, &frag_owned, layer.opacity, &cam, rect);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        i += 1;
+                                        continue;
+                                    }
+
+                                    let is_gpu = is_gpu_mesh_stroke(layer.strokes[s_idx].tool);
+                                    if is_gpu {
+                                        let run_start_z = i;
+                                        let mut run_indices: Vec<usize> = Vec::new();
+                                        while i < z.len() {
+                                            if let SceneObjectRef::Stroke(sid) = z[i] {
+                                                let Some(si) = layer.strokes.iter().position(|s| s.id == sid) else {
+                                                    break;
+                                                };
+                                                let tomb = eraser_on_layer
+                                                    && self.eraser_session.as_ref().and_then(|s| s.tombstoned_strokes.get(si).copied()).unwrap_or(false);
+                                                if tomb {
+                                                    break;
+                                                }
+                                                if !is_gpu_mesh_stroke(layer.strokes[si].tool) {
+                                                    break;
+                                                }
+                                                if let Some(&last) = run_indices.last() {
+                                                    if si != last + 1 {
+                                                        break; // non-contiguous in VBO, flush run
+                                                    }
+                                                }
+                                                run_indices.push(si);
+                                                if check_overlays {
+                                                    let stroke = &layer.strokes[si];
+                                                    let r = SceneObjectRef::Stroke(stroke.id);
+                                                    if self.hovered_object == Some(r) {
+                                                        draw_stroke_hover_outline(&painter, stroke, &cam, rect);
+                                                    }
+                                                    if self.selected_objects.contains(&r) {
+                                                        draw_stroke_selection_halo(&painter, stroke, &cam, rect);
+                                                    }
+                                                }
+                                                i += 1;
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        if !run_indices.is_empty() {
+                                            let range = *run_indices.first().unwrap()..(*run_indices.last().unwrap() + 1);
+                                            if let Some(ref gpu) = self.gpu_canvas {
+                                                if let Some(cb) = GpuCanvasRenderer::build_layer_run_paint_callback(gpu, layer_idx, range.clone(), cam, rect) {
+                                                    painter.add(cb);
+                                                }
+                                            } else {
+                                                draw_stroke_run_batched(&painter, &layer.strokes[range], layer.opacity, &cam, rect);
+                                            }
+                                        } else {
+                                            i = run_start_z + 1;
+                                        }
+                                    } else {
+                                        let stroke = &layer.strokes[s_idx];
+                                        let r = SceneObjectRef::Stroke(stroke.id);
+                                        if self.hovered_object == Some(r) {
+                                            draw_stroke_hover_outline(&painter, stroke, &cam, rect);
+                                        }
+                                        let is_sel = self.selected_objects.contains(&r);
+                                        draw_stroke(&painter, stroke, layer.opacity, &cam, rect, is_sel);
+                                        i += 1;
+                                    }
+                                }
+                                SceneObjectRef::Shape(shape_id) => {
+                                    let Some(sh_idx) = layer.shapes.iter().position(|sh| sh.id == shape_id) else {
+                                        i += 1;
+                                        continue;
+                                    };
+                                    let is_tombstoned = eraser_on_layer
+                                        && self
+                                            .eraser_session
+                                            .as_ref()
+                                            .and_then(|s| s.tombstoned_shapes.get(sh_idx).copied())
+                                            .unwrap_or(false);
+                                    if !is_tombstoned {
+                                        let shape = &layer.shapes[sh_idx];
+                                        let r = SceneObjectRef::Shape(shape.id);
+                                        if self.hovered_object == Some(r) {
+                                            draw_shape_hover_outline(&painter, shape, &cam, rect);
+                                        }
+                                        let is_sel = self.selected_objects.contains(&r);
+                                        draw_shape(&painter, shape, layer.opacity, &cam, rect, is_sel);
+                                    }
+                                    i += 1;
+                                }
+                                SceneObjectRef::Image(image_id) => {
+                                    let Some(img_idx) = layer.images.iter().position(|im| im.id == image_id) else {
+                                        i += 1;
+                                        continue;
+                                    };
+                                    let image = &layer.images[img_idx];
+                                    let cropping_id = self.crop_edit.as_ref().map(|c| c.image_id);
+                                    let editing = cropping_id == Some(image.id);
+                                    let asset = self.docs[self.active_doc].assets.get(image.asset_id);
+                                    let key = asset.map(|a| TextureKey::new(a.id, a.revision));
+                                    let tex = key.and_then(|k| self.image_textures.get(&k));
+                                    let uv0 = Pos2::new(image.crop.x, image.crop.y);
+                                    let uv1 = Pos2::new(image.crop.x + image.crop.w, image.crop.y + image.crop.h);
+                                    if editing {
+                                        let full_q = image.world_quad_full(asset);
+                                        draw_image_cpu(&painter, full_q, tex, Pos2::ZERO, Pos2::new(1.0, 1.0), Color32::from_white_alpha(255), &cam, rect, layer.opacity * 0.30);
+                                        let crop_q = image.world_quad(asset);
+                                        draw_image_cpu(&painter, crop_q, tex, uv0, uv1, Color32::WHITE, &cam, rect, image.opacity * layer.opacity);
+                                    } else if self.gpu_images.is_some() && self.crop_edit.is_none() {
+                                        if let Some(ref gpu) = self.gpu_images {
+                                            if let Some(cb) = GpuImageRenderer::build_image_indices_callback(gpu, layer_idx, &[img_idx], &self.docs[self.active_doc], cam, rect) {
+                                                painter.add(cb);
+                                            }
+                                        }
+                                    } else {
+                                        draw_image_cpu(&painter, image.world_quad(asset), tex, uv0, uv1, Color32::WHITE, &cam, rect, image.opacity * layer.opacity);
+                                        if self.hovered_object == Some(SceneObjectRef::Image(image.id)) {
+                                            let q = crate::canvas::image_quad_screen(image.world_quad(asset), &cam, rect);
+                                            painter.add(egui::Shape::closed_line(q.to_vec(), EguiStroke::new(1.3_f32, theme.accent)));
+                                        }
+                                    }
+                                    i += 1;
+                                }
+                                SceneObjectRef::Text(text_id) => {
+                                    let Some(text_obj) = layer.texts.iter().find(|t| t.id == text_id).cloned() else {
+                                        i += 1;
+                                        continue;
+                                    };
+                                    let is_sel = self.selected_objects.contains(&SceneObjectRef::Text(text_id));
+                                    if self.hovered_object == Some(SceneObjectRef::Text(text_id)) {
+                                        let wb = text_obj.world_bounds();
+                                        let smin = world_to_screen(wb.min, &cam, rect);
+                                        let smax = world_to_screen(wb.max, &cam, rect);
+                                        painter.rect_stroke(Rect::from_min_max(smin, smax), 0.0, EguiStroke::new(1.0, theme.accent), egui::StrokeKind::Outside);
+                                    }
+                                    let origin_world = text_obj.transform.pos();
+                                    let origin_screen = world_to_screen(origin_world, &cam, rect);
+                                    let max_w = if matches!(text_obj.box_mode, crate::model::TextBoxMode::Bounded) {
+                                        Some(text_obj.box_width.max(20.0) * cam.zoom)
+                                    } else {
+                                        None
+                                    };
+                                    let mut style = text_obj.typography.clone();
+                                    style.font_size_px = (style.font_size_px * cam.zoom).max(1.0);
+                                    let layout = self.text_engine.layout_text(&text_obj.plain_text(), &style, max_w);
+                                    self.text_engine.ensure_layout_glyphs(&layout);
+                                    let tex_id = self.text_engine.glyph_atlas.sync_egui_texture(ctx).id();
+                                    let base_col = Color32::from_rgba_unmultiplied(text_obj.color[0], text_obj.color[1], text_obj.color[2], ((text_obj.opacity * layer.opacity).clamp(0.0, 1.0) * 255.0) as u8);
+                                    crate::text::paint_text_layout(&painter, &layout, &self.text_engine.glyph_atlas, tex_id, origin_screen, base_col);
+                                    if is_sel {
+                                        let wb = text_obj.world_bounds();
+                                        let smin = world_to_screen(wb.min, &cam, rect);
+                                        let smax = world_to_screen(wb.max, &cam, rect);
+                                        painter.rect_stroke(Rect::from_min_max(smin, smax), 0.0, EguiStroke::new(1.5, theme.accent), egui::StrokeKind::Outside);
+                                    }
+                                    i += 1;
+                                }
                             }
                         }
                     } else {
-                        let mut i = 0usize;
-                        while i < n_strokes {
-                            if is_gpu_mesh_stroke(layer.strokes[i].tool) {
-                                let run_start = i;
-                                if check_overlays {
-                                    while i < n_strokes && is_gpu_mesh_stroke(layer.strokes[i].tool)
-                                    {
+                        // Fast O(1) path: pure GPU-mesh layer without selection overlays submits in a
+                        // single call (zero per-stroke loop in app.rs during drawing & erasing!).
+                        if !has_non_gpu && !check_overlays && self.gpu_canvas.is_some() {
+                            if let Some(ref gpu) = self.gpu_canvas {
+                                if let Some(cb) = GpuCanvasRenderer::build_layer_run_paint_callback(
+                                    gpu,
+                                    layer_idx,
+                                    0..n_strokes,
+                                    cam,
+                                    rect,
+                                ) {
+                                    painter.add(cb);
+                                }
+                            }
+                        } else {
+                            let mut i = 0usize;
+                            while i < n_strokes {
+                                if is_gpu_mesh_stroke(layer.strokes[i].tool) {
+                                    let run_start = i;
+                                    if check_overlays {
+                                        while i < n_strokes && is_gpu_mesh_stroke(layer.strokes[i].tool)
+                                        {
+                                            let stroke = &layer.strokes[i];
+                                            let r = SceneObjectRef::Stroke(stroke.id);
+                                            if self.hovered_object == Some(r) {
+                                                draw_stroke_hover_outline(&painter, stroke, &cam, rect);
+                                            }
+                                            if self.selected_objects.contains(&r) {
+                                                draw_stroke_selection_halo(
+                                                    &painter, stroke, &cam, rect,
+                                                );
+                                            }
+                                            i += 1;
+                                        }
+                                    } else {
+                                        while i < n_strokes && is_gpu_mesh_stroke(layer.strokes[i].tool)
+                                        {
+                                            i += 1;
+                                        }
+                                    }
+                                    let run_end = i;
+                                    if let Some(ref gpu) = self.gpu_canvas {
+                                        if let Some(cb) =
+                                            GpuCanvasRenderer::build_layer_run_paint_callback(
+                                                gpu,
+                                                layer_idx,
+                                                run_start..run_end,
+                                                cam,
+                                                rect,
+                                            )
+                                        {
+                                            painter.add(cb);
+                                        }
+                                    } else if eraser_on_layer {
+                                        if let Some(ref session) = self.eraser_session {
+                                            for s_idx in run_start..run_end {
+                                                if !session
+                                                    .tombstoned_strokes
+                                                    .get(s_idx)
+                                                    .copied()
+                                                    .unwrap_or(false)
+                                                {
+                                                    draw_stroke(
+                                                        &painter,
+                                                        &layer.strokes[s_idx],
+                                                        layer.opacity,
+                                                        &cam,
+                                                        rect,
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        draw_stroke_run_batched(
+                                            &painter,
+                                            &layer.strokes[run_start..run_end],
+                                            layer.opacity,
+                                            &cam,
+                                            rect,
+                                        );
+                                    }
+                                } else {
+                                    let is_tombstoned = eraser_on_layer
+                                        && self
+                                            .eraser_session
+                                            .as_ref()
+                                            .and_then(|s| s.tombstoned_strokes.get(i).copied())
+                                            .unwrap_or(false);
+                                    if !is_tombstoned {
                                         let stroke = &layer.strokes[i];
                                         let r = SceneObjectRef::Stroke(stroke.id);
                                         if self.hovered_object == Some(r) {
                                             draw_stroke_hover_outline(&painter, stroke, &cam, rect);
                                         }
-                                        if self.selected_objects.contains(&r) {
-                                            draw_stroke_selection_halo(
-                                                &painter, stroke, &cam, rect,
-                                            );
-                                        }
-                                        i += 1;
-                                    }
-                                } else {
-                                    while i < n_strokes && is_gpu_mesh_stroke(layer.strokes[i].tool)
-                                    {
-                                        i += 1;
-                                    }
-                                }
-                                let run_end = i;
-                                if let Some(ref gpu) = self.gpu_canvas {
-                                    if let Some(cb) =
-                                        GpuCanvasRenderer::build_layer_run_paint_callback(
-                                            gpu,
-                                            layer_idx,
-                                            run_start..run_end,
-                                            cam,
+                                        let is_sel = self.selected_objects.contains(&r);
+                                        draw_stroke(
+                                            &painter,
+                                            stroke,
+                                            layer.opacity,
+                                            &cam,
                                             rect,
-                                        )
-                                    {
-                                        painter.add(cb);
+                                            is_sel,
+                                        );
                                     }
-                                } else if eraser_on_layer {
-                                    if let Some(ref session) = self.eraser_session {
-                                        for s_idx in run_start..run_end {
-                                            if !session
-                                                .tombstoned_strokes
-                                                .get(s_idx)
-                                                .copied()
-                                                .unwrap_or(false)
-                                            {
-                                                draw_stroke(
-                                                    &painter,
-                                                    &layer.strokes[s_idx],
-                                                    layer.opacity,
-                                                    &cam,
-                                                    rect,
-                                                    false,
-                                                );
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    draw_stroke_run_batched(
-                                        &painter,
-                                        &layer.strokes[run_start..run_end],
-                                        layer.opacity,
-                                        &cam,
-                                        rect,
-                                    );
+                                    i += 1;
                                 }
-                            } else {
-                                let is_tombstoned = eraser_on_layer
-                                    && self
-                                        .eraser_session
-                                        .as_ref()
-                                        .and_then(|s| s.tombstoned_strokes.get(i).copied())
-                                        .unwrap_or(false);
-                                if !is_tombstoned {
-                                    let stroke = &layer.strokes[i];
-                                    let r = SceneObjectRef::Stroke(stroke.id);
-                                    if self.hovered_object == Some(r) {
-                                        draw_stroke_hover_outline(&painter, stroke, &cam, rect);
-                                    }
-                                    let is_sel = self.selected_objects.contains(&r);
-                                    draw_stroke(
-                                        &painter,
-                                        stroke,
-                                        layer.opacity,
-                                        &cam,
-                                        rect,
-                                        is_sel,
-                                    );
-                                }
-                                i += 1;
                             }
                         }
-                    }
 
-                    // Render live split eraser fragments via dynamic STREAM_DRAW GPU draw call
-                    // (or batched CPU fallback) without rebuilding static document VBOs.
-                    if eraser_on_layer && self.active_stroke.is_none() {
-                        if let Some(ref session) = self.eraser_session {
-                            if !session.live_fragments.is_empty() {
-                                if let Some(ref gpu) = self.gpu_canvas {
-                                    if let Some(cb) =
-                                        GpuCanvasRenderer::build_dynamic_strokes_callback(
-                                            gpu,
+                        // Render live split eraser fragments via dynamic STREAM_DRAW GPU draw call
+                        // (or batched CPU fallback) without rebuilding static document VBOs.
+                        if eraser_on_layer && self.active_stroke.is_none() {
+                            if let Some(ref session) = self.eraser_session {
+                                if !session.live_fragments.is_empty() {
+                                    if let Some(ref gpu) = self.gpu_canvas {
+                                        if let Some(cb) =
+                                            GpuCanvasRenderer::build_dynamic_strokes_callback(
+                                                gpu,
+                                                &session.live_fragments,
+                                                layer.opacity,
+                                                cam,
+                                                rect,
+                                            )
+                                        {
+                                            painter.add(cb);
+                                        }
+                                    } else {
+                                        draw_stroke_run_batched(
+                                            &painter,
                                             &session.live_fragments,
                                             layer.opacity,
-                                            cam,
+                                            &cam,
                                             rect,
-                                        )
-                                    {
-                                        painter.add(cb);
+                                        );
                                     }
-                                } else {
-                                    draw_stroke_run_batched(
-                                        &painter,
-                                        &session.live_fragments,
-                                        layer.opacity,
-                                        &cam,
-                                        rect,
-                                    );
                                 }
                             }
                         }
-                    }
 
-                    for (sh_idx, shape) in layer.shapes.iter().enumerate() {
-                        let is_tombstoned = eraser_on_layer
-                            && self
-                                .eraser_session
-                                .as_ref()
-                                .and_then(|s| s.tombstoned_shapes.get(sh_idx).copied())
-                                .unwrap_or(false);
-                        if is_tombstoned {
-                            continue;
+                        for (sh_idx, shape) in layer.shapes.iter().enumerate() {
+                            let is_tombstoned = eraser_on_layer
+                                && self
+                                    .eraser_session
+                                    .as_ref()
+                                    .and_then(|s| s.tombstoned_shapes.get(sh_idx).copied())
+                                    .unwrap_or(false);
+                            if is_tombstoned {
+                                continue;
+                            }
+                            let r = SceneObjectRef::Shape(shape.id);
+                            if self.hovered_object == Some(r) {
+                                draw_shape_hover_outline(&painter, shape, &cam, rect);
+                            }
+                            let is_sel = self.selected_objects.contains(&r);
+                            draw_shape(&painter, shape, layer.opacity, &cam, rect, is_sel);
                         }
-                        let r = SceneObjectRef::Shape(shape.id);
-                        if self.hovered_object == Some(r) {
-                            draw_shape_hover_outline(&painter, shape, &cam, rect);
+
+                        // Phase 2: raster images render above strokes & shapes within their layer.
+                        if !layer.images.is_empty() {
+                            let cropping_id = self.crop_edit.as_ref().map(|c| c.image_id);
+                            let use_gpu = self.gpu_images.is_some() && self.crop_edit.is_none();
+                            if use_gpu {
+                                if let Some(ref gpu) = self.gpu_images {
+                                    if let Some(cb) = GpuImageRenderer::build_layer_callback(
+                                        gpu,
+                                        layer_idx,
+                                        &self.docs[self.active_doc],
+                                        cam,
+                                        rect,
+                                    ) {
+                                        painter.add(cb);
+                                    }
+                                }
+                            } else {
+                                for image in &layer.images {
+                                    let asset = self.docs[self.active_doc].assets.get(image.asset_id);
+                                    let editing = cropping_id == Some(image.id);
+                                    let key = asset.map(|a| TextureKey::new(a.id, a.revision));
+                                    let tex = key.and_then(|k| self.image_textures.get(&k));
+                                    let uv0 = Pos2::new(image.crop.x, image.crop.y);
+                                    let uv1 = Pos2::new(
+                                        image.crop.x + image.crop.w,
+                                        image.crop.y + image.crop.h,
+                                    );
+                                    if editing {
+                                        // Dim the full uncropped source so the crop can be extended.
+                                        let full_q = image.world_quad_full(asset);
+                                        draw_image_cpu(
+                                            &painter,
+                                            full_q,
+                                            tex,
+                                            Pos2::ZERO,
+                                            Pos2::new(1.0, 1.0),
+                                            Color32::from_white_alpha(255),
+                                            &cam,
+                                            rect,
+                                            layer.opacity * 0.30,
+                                        );
+                                        let crop_q = image.world_quad(asset);
+                                        draw_image_cpu(
+                                            &painter,
+                                            crop_q,
+                                            tex,
+                                            uv0,
+                                            uv1,
+                                            Color32::WHITE,
+                                            &cam,
+                                            rect,
+                                            image.opacity * layer.opacity,
+                                        );
+                                    } else {
+                                        draw_image_cpu(
+                                            &painter,
+                                            image.world_quad(asset),
+                                            tex,
+                                            uv0,
+                                            uv1,
+                                            Color32::WHITE,
+                                            &cam,
+                                            rect,
+                                            image.opacity * layer.opacity,
+                                        );
+                                        if self.hovered_object == Some(SceneObjectRef::Image(image.id))
+                                        {
+                                            let q = crate::canvas::image_quad_screen(
+                                                image.world_quad(asset),
+                                                &cam,
+                                                rect,
+                                            );
+                                            painter.add(egui::Shape::closed_line(
+                                                q.to_vec(),
+                                                EguiStroke::new(1.3_f32, theme.accent),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        let is_sel = self.selected_objects.contains(&r);
-                        draw_shape(&painter, shape, layer.opacity, &cam, rect, is_sel);
+
+                        // Render text objects in canonical order (after images).
+                        for text_obj in &layer.texts {
+                            let is_sel = self.selected_objects.contains(&SceneObjectRef::Text(text_obj.id));
+                            if self.hovered_object == Some(SceneObjectRef::Text(text_obj.id)) {
+                                let wb = text_obj.world_bounds();
+                                let smin = world_to_screen(wb.min, &cam, rect);
+                                let smax = world_to_screen(wb.max, &cam, rect);
+                                painter.rect_stroke(Rect::from_min_max(smin, smax), 0.0, EguiStroke::new(1.0, theme.accent), egui::StrokeKind::Outside);
+                            }
+                            let origin_screen = world_to_screen(text_obj.transform.pos(), &cam, rect);
+                            let max_w = if matches!(text_obj.box_mode, crate::model::TextBoxMode::Bounded) {
+                                Some(text_obj.box_width.max(20.0) * cam.zoom)
+                            } else {
+                                None
+                            };
+                            let mut style = text_obj.typography.clone();
+                            style.font_size_px = (style.font_size_px * cam.zoom).max(1.0);
+                            let layout = self.text_engine.layout_text(&text_obj.plain_text(), &style, max_w);
+                            self.text_engine.ensure_layout_glyphs(&layout);
+                            let tex_id = self.text_engine.glyph_atlas.sync_egui_texture(ctx).id();
+                            let base_col = Color32::from_rgba_unmultiplied(text_obj.color[0], text_obj.color[1], text_obj.color[2], ((text_obj.opacity * layer.opacity).clamp(0.0, 1.0) * 255.0) as u8);
+                            crate::text::paint_text_layout(&painter, &layout, &self.text_engine.glyph_atlas, tex_id, origin_screen, base_col);
+                            if is_sel {
+                                let wb = text_obj.world_bounds();
+                                let smin = world_to_screen(wb.min, &cam, rect);
+                                let smax = world_to_screen(wb.max, &cam, rect);
+                                painter.rect_stroke(Rect::from_min_max(smin, smax), 0.0, EguiStroke::new(1.5, theme.accent), egui::StrokeKind::Outside);
+                            }
+                        }
                     }
                 }
 
@@ -4544,7 +6643,7 @@ impl eframe::App for DraftStudioApp {
                     let layer_op = self
                         .doc()
                         .layers
-                        .get(self.doc().active_layer)
+                        .get(self.docs[self.active_doc].active_layer)
                         .map(|l| l.opacity)
                         .unwrap_or(1.0);
                     let drew_gpu = if let Some(ref gpu) = self.gpu_canvas {
@@ -4563,7 +6662,7 @@ impl eframe::App for DraftStudioApp {
                         draw_stroke(&painter, stroke, layer_op, &cam, rect, false);
                     }
 
-                    if self.doc().settings.show_measurements && stroke.points.len() >= 2 {
+                    if self.docs[self.active_doc].settings.show_measurements && stroke.points.len() >= 2 {
                         let first = stroke.points[0].pos();
                         let last = stroke.points.last().unwrap().pos();
                         let len = first.distance(last);
@@ -4574,7 +6673,7 @@ impl eframe::App for DraftStudioApp {
                             sp,
                             &format!(
                                 "{}  {:.0}°",
-                                self.doc().settings.unit.format_world_len(len),
+                                self.docs[self.active_doc].settings.unit.format_world_len(len),
                                 ang
                             ),
                             theme.accent,
@@ -4587,12 +6686,12 @@ impl eframe::App for DraftStudioApp {
                     let layer_op = self
                         .doc()
                         .layers
-                        .get(self.doc().active_layer)
+                        .get(self.docs[self.active_doc].active_layer)
                         .map(|l| l.opacity)
                         .unwrap_or(1.0);
                     draw_shape(&painter, preview_shape, layer_op, &cam, rect, false);
 
-                    if self.doc().settings.show_measurements {
+                    if self.docs[self.active_doc].settings.show_measurements {
                         let wb = preview_shape.world_bounds();
                         let s_top = world_to_screen(Pos2::new(wb.center().x, wb.min.y), &cam, rect)
                             + Vec2::new(0.0, -18.0);
@@ -4605,14 +6704,14 @@ impl eframe::App for DraftStudioApp {
                                 let ang = -(p1.y - p0.y).atan2(p1.x - p0.x).to_degrees();
                                 format!(
                                     "{}  {:.0}°",
-                                    self.doc().settings.unit.format_world_len(len),
+                                    self.docs[self.active_doc].settings.unit.format_world_len(len),
                                     ang
                                 )
                             }
                             _ => format!(
                                 "{} × {}",
-                                self.doc().settings.unit.format_world_len(wb.width()),
-                                self.doc().settings.unit.format_world_len(wb.height())
+                                self.docs[self.active_doc].settings.unit.format_world_len(wb.width()),
+                                self.docs[self.active_doc].settings.unit.format_world_len(wb.height())
                             ),
                         };
                         draw_measurement_pill(&painter, s_top, &label, theme.accent);
@@ -4623,11 +6722,11 @@ impl eframe::App for DraftStudioApp {
                 if !self.active_polyline.is_empty() {
                     let shift = ctx.input(|i| i.modifiers.shift);
                     let mut preview_cursor = self.cursor_world;
-                    if self.doc().settings.snap_to_grid {
+                    if self.docs[self.active_doc].settings.snap_to_grid {
                         preview_cursor = snap_to_grid_point(
                             preview_cursor,
-                            self.doc().settings.grid,
-                            self.doc().settings.grid_spacing,
+                            self.docs[self.active_doc].settings.grid,
+                            self.docs[self.active_doc].settings.grid_spacing,
                         );
                     }
                     if shift {
@@ -4655,6 +6754,55 @@ impl eframe::App for DraftStudioApp {
                     self.doc().settings.show_measurements,
                 );
 
+                // Active text-edit caret/selection overlay
+                if let Some(state) = &self.text_edit {
+                    if let Some(layer) = self.docs[self.active_doc].layers.get(state.layer_idx) {
+                        if let Some(text_obj) = layer.texts.iter().find(|t| t.id == state.text_id) {
+                            let origin_screen = world_to_screen(text_obj.transform.pos(), &cam, rect);
+                            let max_w = if matches!(text_obj.box_mode, crate::model::TextBoxMode::Bounded) {
+                                Some(text_obj.box_width.max(20.0) * cam.zoom)
+                            } else { None };
+                            let mut style = text_obj.typography.clone();
+                            style.font_size_px = (style.font_size_px * cam.zoom).max(1.0);
+                            let layout = self.text_engine.layout_text(&text_obj.plain_text(), &style, max_w);
+                            // cursor
+                            let cursor = state.editor.cursor();
+                            let mut byte_idx = 0usize;
+                            for (i, line) in state.editor.with_buffer(|b| b.lines.iter().map(|l| l.text().to_string()).collect::<Vec<_>>()).iter().enumerate() {
+                                if i < cursor.line { byte_idx += line.len() + 1; } else { byte_idx += cursor.index.min(line.len()); break; }
+                            }
+                            if let Some((cx, cy_top, cy_bot)) = layout.cursor_position(byte_idx) {
+                                let p1 = Pos2::new(origin_screen.x + cx, origin_screen.y + cy_top);
+                                let p2 = Pos2::new(origin_screen.x + cx, origin_screen.y + cy_bot);
+                                painter.line_segment([p1, p2], EguiStroke::new(1.5, theme.accent));
+                            }
+                            // selection
+                            if let Some((start, end)) = state.editor.selection_bounds() {
+                                let s_idx = {
+                                    let mut idx = 0usize;
+                                    let lines: Vec<String> = state.editor.with_buffer(|b| b.lines.iter().map(|l| l.text().to_string()).collect());
+                                    for (i, line) in lines.iter().enumerate() {
+                                        if i < start.line { idx += line.len() + 1; } else { idx += start.index.min(line.len()); break; }
+                                    }
+                                    idx
+                                };
+                                let e_idx = {
+                                    let mut idx = 0usize;
+                                    let lines: Vec<String> = state.editor.with_buffer(|b| b.lines.iter().map(|l| l.text().to_string()).collect());
+                                    for (i, line) in lines.iter().enumerate() {
+                                        if i < end.line { idx += line.len() + 1; } else { idx += end.index.min(line.len()); break; }
+                                    }
+                                    idx
+                                };
+                                for r in layout.selection_rects(s_idx, e_idx) {
+                                    let sr = Rect::from_min_max(Pos2::new(origin_screen.x + r.x, origin_screen.y + r.y), Pos2::new(origin_screen.x + r.x + r.w, origin_screen.y + r.y + r.h));
+                                    painter.rect_filled(sr, 0.0, Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 40));
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Unified selection overlay (4 corner resize handles + top rotation handle)
                 // + individual Polyline vertex handles & midpoint "+" badges
                 let single_poly_id = self.single_selected_shape_id().filter(|&id| {
@@ -4662,30 +6810,69 @@ impl eframe::App for DraftStudioApp {
                         .map(|s| s.kind() == ShapeKind::Polyline)
                         .unwrap_or(false)
                 });
-                if let Some(bounds) = self.selection_world_bounds() {
-                    let rotate_pivot = match &self.select_drag {
-                        SelectDrag::Rotate { pivot, .. } => Some(*pivot),
-                        _ => None,
-                    };
-                    draw_selection_overlay(
-                        &painter,
-                        bounds,
-                        &cam,
-                        rect,
-                        self.doc().settings.unit,
-                        self.doc().settings.show_measurements,
-                        self.select_hover,
-                        rotate_pivot,
-                        single_poly_id.is_some(),
-                    );
-                    if let SelectDrag::Rotate { current_deg, .. } = &self.select_drag {
-                        let handles = selection_handles(bounds, &cam, rect);
-                        draw_measurement_pill(
+                let single_image_id = self.single_selected_image_id();
+                if single_image_id.is_none() {
+                    if let Some(bounds) = self.selection_world_bounds() {
+                        let rotate_pivot = match &self.select_drag {
+                            SelectDrag::Rotate { pivot, .. } => Some(*pivot),
+                            _ => None,
+                        };
+                        draw_selection_overlay(
                             &painter,
-                            handles.rotate + Vec2::new(42.0, 0.0),
-                            &format!("{:.1}°", current_deg),
-                            theme.accent,
+                            bounds,
+                            &cam,
+                            rect,
+                            self.doc().settings.unit,
+                            self.doc().settings.show_measurements,
+                            self.select_hover,
+                            rotate_pivot,
+                            single_poly_id.is_some(),
                         );
+                        if let SelectDrag::Rotate { current_deg, .. } = &self.select_drag {
+                            let handles = selection_handles(bounds, &cam, rect);
+                            draw_measurement_pill(
+                                &painter,
+                                handles.rotate + Vec2::new(42.0, 0.0),
+                                &format!("{:.1}°", current_deg),
+                                theme.accent,
+                            );
+                        }
+                    }
+                }
+
+                // Rotated image selection overlay (or crop editor overlay).
+                if let Some(image_id) = single_image_id {
+                    if self.crop_edit.as_ref().map(|c| c.image_id) == Some(image_id) {
+                        if let Some(image) = self.find_image(image_id) {
+                            let asset = self.doc().assets.get(image.asset_id);
+                            draw_image_crop_overlay(
+                                &painter,
+                                image.world_quad(asset),
+                                self.select_hover,
+                                theme.accent,
+                                theme.surface,
+                                &cam,
+                                rect,
+                            );
+                        }
+                    } else if let Some((_, handles)) = self.image_handles_for(image_id, &cam, rect)
+                    {
+                        draw_image_selection_overlay(
+                            &painter,
+                            &handles,
+                            self.select_hover,
+                            theme.accent,
+                            theme.surface,
+                            true,
+                        );
+                        if let SelectDrag::Rotate { current_deg, .. } = &self.select_drag {
+                            draw_measurement_pill(
+                                &painter,
+                                handles.rotate + Vec2::new(42.0, 0.0),
+                                &format!("{:.1}°", current_deg),
+                                theme.accent,
+                            );
+                        }
                     }
                 }
                 if let Some(poly_id) = single_poly_id {
@@ -4805,6 +6992,11 @@ impl eframe::App for DraftStudioApp {
         } else {
             None
         };
+        let selected_image_inspector = if !self.shapes_active && selected_inspector.is_none() {
+            self.selected_image_inspector()
+        } else {
+            None
+        };
 
         let now_ui_ms = monotonic_ms();
         let tablet_diag = TabletDiagnostics {
@@ -4816,6 +7008,7 @@ impl eframe::App for DraftStudioApp {
             backend_note: self.input_collector.backend_note(),
         };
 
+        let font_families = self.text_engine.font_manager.catalog().family_names();
         draw_tool_wheel(
             ctx,
             &theme,
@@ -4829,7 +7022,9 @@ impl eframe::App for DraftStudioApp {
             self.show_brush_dynamics,
             &tablet_diag,
             selected_inspector.as_ref(),
+            selected_image_inspector.as_ref(),
             &sel_summary,
+            &font_families,
             &mut actions,
         );
 
@@ -6884,5 +9079,140 @@ mod tests {
         assert!(paste_ms < 2500.0, "paste too slow: {paste_ms:.2}ms");
         assert!(undo_ms < 250.0, "undo too slow: {undo_ms:.2}ms");
         assert!(redo_ms < 250.0, "redo too slow: {redo_ms:.2}ms");
+    }
+
+    fn make_test_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("png header");
+            writer.write_image_data(rgba).expect("png data");
+        }
+        out
+    }
+
+    #[test]
+    fn image_persistence_roundtrip_preserves_assets_and_refs() {
+        let mut doc = Document::new_blank("img-doc", "Image Doc");
+        let png = make_test_png(16, 10, &vec![120u8; 16 * 10 * 4]);
+        let asset =
+            ImageAsset::from_encoded_bytes(10, "test.png", ImageFormat::Png, png.clone()).unwrap();
+        let (asset_id, _) = doc.assets.insert(asset);
+        let mut img = ImageObject::new(
+            20,
+            asset_id,
+            Transform::from_position(Pos2::new(10.0, 20.0)),
+        );
+        img.crop = ImageCrop {
+            x: 0.1,
+            y: 0.2,
+            w: 0.5,
+            h: 0.4,
+        };
+        img.opacity = 0.75;
+        doc.layers[0].images.push(img);
+        doc.ensure_next_id_valid();
+
+        let json = serde_json::to_string(&doc).expect("serialize");
+        let mut loaded: Document = serde_json::from_str(&json).expect("deserialize");
+        loaded.normalize_loaded();
+
+        assert_eq!(loaded.assets.len(), 1);
+        let asset = loaded.assets.get(asset_id).expect("asset");
+        assert_eq!(asset.encoded.as_slice(), png.as_slice());
+        assert_eq!(loaded.layers[0].images.len(), 1);
+        let loaded_img = &loaded.layers[0].images[0];
+        assert_eq!(loaded_img.asset_id, asset_id);
+        assert!((loaded_img.opacity - 0.75).abs() < 1e-5);
+        assert!((loaded_img.crop.x - 0.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn clipboard_png_paste_inserts_image_object() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        let png = make_test_png(24, 18, &vec![90u8; 24 * 18 * 4]);
+        let (w, h, decoded) = crate::image::decode_image_bytes(ImageFormat::Png, &png).unwrap();
+        let imported = ImportedImage {
+            name: "pasted.png".into(),
+            format: ImageFormat::Png,
+            width: w,
+            height: h,
+            bytes: png,
+            decoded,
+        };
+        let id = app
+            .insert_imported_image(imported, Some(Pos2::new(5.0, -3.0)), true)
+            .expect("insert");
+        assert_eq!(app.doc().total_images(), 1);
+        assert!(app.doc().assets.len() >= 1);
+        assert!(app.selected_objects.contains(&SceneObjectRef::Image(id)));
+        let img = app.find_image(id).expect("image");
+        assert_eq!(
+            img.asset_id,
+            app.doc().assets.assets.keys().next_back().copied().unwrap()
+        );
+    }
+
+    #[test]
+    fn svg_export_embeds_image_and_crop_clip() {
+        let mut doc = Document::new_blank("img-svg", "Image SVG");
+        let png = make_test_png(20, 12, &vec![200u8; 20 * 12 * 4]);
+        let asset = ImageAsset::from_encoded_bytes(1, "a.png", ImageFormat::Png, png).unwrap();
+        let (asset_id, _) = doc.assets.insert(asset);
+        let mut img = ImageObject::new(2, asset_id, Transform::from_position(Pos2::new(0.0, 0.0)));
+        img.crop = ImageCrop {
+            x: 0.1,
+            y: 0.1,
+            w: 0.6,
+            h: 0.5,
+        };
+        doc.layers[0].images.push(img);
+        let svg = render_svg_string(&doc);
+        assert!(svg.contains("<image "));
+        assert!(svg.contains("data:image/png;base64,"));
+        assert!(svg.contains("<clipPath "));
+        assert!(svg.contains("<use href=\"#ds_asset_"));
+    }
+
+    #[test]
+    fn image_import_undo_redo_restores_object() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        let png = make_test_png(12, 12, &vec![50u8; 12 * 12 * 4]);
+        let (w, h, decoded) = crate::image::decode_image_bytes(ImageFormat::Png, &png).unwrap();
+        let imported = ImportedImage {
+            name: "u.png".into(),
+            format: ImageFormat::Png,
+            width: w,
+            height: h,
+            bytes: png,
+            decoded,
+        };
+        app.insert_imported_image(imported, None, true)
+            .expect("insert");
+        assert_eq!(app.doc().total_images(), 1);
+        app.undo();
+        assert_eq!(app.doc().total_images(), 0);
+        app.redo();
+        assert_eq!(app.doc().total_images(), 1);
     }
 }

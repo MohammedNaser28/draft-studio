@@ -1,5 +1,6 @@
 use crate::brush::{build_stroke_render_cache, resample_dense_spine};
 use crate::geometry::refresh_stroke_cache;
+use crate::image::{ImageCrop, ImageObject};
 use crate::model::{Document, StrokeRenderCache, ToolKind, ToolSlot};
 use crate::shapes::{
     arrow_head_segments, regular_polygon_vertices, ShapeGeometry, Transform, VectorShape,
@@ -148,6 +149,85 @@ pub fn format_svg_transform(t: &Transform) -> Option<String> {
     } else {
         Some(parts.join(" "))
     }
+}
+
+/// Source-space crop rectangle `(x, y, w, h)` for an SVG clip path.
+pub fn svg_image_clip_rect(crop: &ImageCrop, asset_w: u32, asset_h: u32) -> (f32, f32, f32, f32) {
+    let w = asset_w.max(1) as f32;
+    let h = asset_h.max(1) as f32;
+    (
+        crop.x.clamp(0.0, 1.0) * w,
+        crop.y.clamp(0.0, 1.0) * h,
+        crop.w.clamp(0.0, 1.0) * w,
+        crop.h.clamp(0.0, 1.0) * h,
+    )
+}
+
+/// Emit one placed raster image as a `<g>` transform + `<use>` of a shared asset definition.
+/// `clip_id` supplies the crop clip path (omitted when the crop is full).
+pub fn write_svg_image_use(
+    out: &mut String,
+    transform: &Transform,
+    opacity: f32,
+    _crop: &ImageCrop,
+    asset_w: u32,
+    asset_h: u32,
+    href: &str,
+    clip_id: Option<&str>,
+) {
+    let w = asset_w.max(1) as f32;
+    let h = asset_h.max(1) as f32;
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    if transform.position[0].abs() > 1e-4 || transform.position[1].abs() > 1e-4 {
+        parts.push(format!(
+            "translate({:.3} {:.3})",
+            transform.position[0], transform.position[1]
+        ));
+    }
+    if transform.rotation.abs() > 1e-5 {
+        parts.push(format!("rotate({:.4})", transform.rotation.to_degrees()));
+    }
+    if (transform.scale[0] - 1.0).abs() > 1e-5 || (transform.scale[1] - 1.0).abs() > 1e-5 {
+        parts.push(format!(
+            "scale({:.5} {:.5})",
+            transform.scale[0], transform.scale[1]
+        ));
+    }
+    // Move origin to the image's top-left so `<use>` of a width/height-tagged image lands exactly.
+    parts.push(format!("translate({:.4} {:.4})", -w * 0.5, -h * 0.5));
+    out.push_str(&format!(
+        "    <g transform=\"{}\" opacity=\"{:.3}\">\n",
+        parts.join(" "),
+        opacity.clamp(0.0, 1.0)
+    ));
+    match clip_id {
+        Some(id) => out.push_str(&format!(
+            "      <g clip-path=\"url(#{id})\"><use href=\"{href}\"/></g>\n"
+        )),
+        None => out.push_str(&format!("      <use href=\"{href}\"/>\n")),
+    }
+    out.push_str("    </g>\n");
+}
+
+/// Convenience wrapper: emits one document image placement using a defs asset reference.
+pub fn write_svg_image_object(
+    out: &mut String,
+    image: &ImageObject,
+    asset_w: u32,
+    asset_h: u32,
+    asset_ref: &str,
+    clip_id: Option<&str>,
+) {
+    write_svg_image_use(
+        out,
+        &image.transform,
+        image.opacity,
+        &image.crop,
+        asset_w,
+        asset_h,
+        asset_ref,
+        clip_id,
+    );
 }
 
 fn svg_style_attrs(shape: &VectorShape, allow_fill: bool) -> String {
@@ -586,9 +666,76 @@ pub(crate) fn write_svg_stroke(svg: &mut String, stroke: &crate::model::Stroke) 
     }
 }
 
+pub(crate) fn write_svg_text(svg: &mut String, text: &crate::model::TextObject) {
+    use crate::text::{FontStyleSetting, TextAlign, TextDirection};
+    let (tx, ty) = (text.transform.position[0], text.transform.position[1]);
+    let rot = text.transform.rotation.to_degrees();
+    let (sx, sy) = (text.transform.scale[0], text.transform.scale[1]);
+    let mut attrs = format!(
+        "    <text x=\"0\" y=\"0\" transform=\"matrix({:.4} 0 0 {:.4} {:.2} {:.2}) rotate({:.3})\"",
+        sx, sy, tx, ty, rot
+    );
+    let col = format!("rgb({},{},{})", text.color[0], text.color[1], text.color[2]);
+    attrs.push_str(&format!(
+        " fill=\"{}\" fill-opacity=\"{:.3}\"",
+        col, text.opacity
+    ));
+    let base = &text.typography;
+    if !base.font_family.trim().is_empty() {
+        attrs.push_str(&format!(
+            " font-family=\"{}\"",
+            base.font_family
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+        ));
+    }
+    attrs.push_str(&format!(" font-size=\"{:.2}\"", base.font_size_px));
+    if base.weight >= 600 {
+        attrs.push_str(&format!(" font-weight=\"{}\"", base.weight));
+    }
+    match base.font_style {
+        FontStyleSetting::Italic => attrs.push_str(" font-style=\"italic\""),
+        FontStyleSetting::Oblique => attrs.push_str(" font-style=\"oblique\""),
+        FontStyleSetting::Normal => {}
+    }
+    let anchor = match base.align {
+        TextAlign::Center => "middle",
+        TextAlign::Right => "end",
+        _ => "start",
+    };
+    attrs.push_str(&format!(" text-anchor=\"{}\"", anchor));
+    let dir = match base.direction {
+        TextDirection::Rtl => "rtl",
+        TextDirection::Ltr => "ltr",
+        TextDirection::Auto => "auto",
+    };
+    attrs.push_str(&format!(
+        " direction=\"{}\" unicode-bidi=\"plaintext\"",
+        dir
+    ));
+    attrs.push_str(">");
+    let content = text.plain_text();
+    // Simple escaping
+    let escaped = content
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    svg.push_str(&attrs);
+    svg.push('\n');
+    for line in escaped.split('\n') {
+        svg.push_str(&format!(
+            "      <tspan x=\"0\" dy=\"{:.2}\">{}</tspan>\n",
+            base.font_size_px * base.line_height,
+            line
+        ));
+    }
+    svg.push_str("    </text>\n");
+}
+
 /// Render the active document to a standards-compliant SVG string (pure, testable, zero rasterization).
 pub fn render_svg_string(doc: &Document) -> String {
-    // Compute world bounding box across all visible strokes and vector shapes
+    // Compute world bounding box across all visible strokes, vector shapes, and images
     let mut bounds: Option<Rect> = None;
     for layer in &doc.layers {
         if !layer.visible {
@@ -604,6 +751,21 @@ pub fn render_svg_string(doc: &Document) -> String {
         }
         for shape in &layer.shapes {
             let sb = shape.world_bounds();
+            bounds = Some(match bounds {
+                Some(b) => b.union(sb),
+                None => sb,
+            });
+        }
+        for image in &layer.images {
+            let asset = doc.assets.get(image.asset_id);
+            let sb = image.world_aabb(asset);
+            bounds = Some(match bounds {
+                Some(b) => b.union(sb),
+                None => sb,
+            });
+        }
+        for text in &layer.texts {
+            let sb = text.world_bounds();
             bounds = Some(match bounds {
                 Some(b) => b.union(sb),
                 None => sb,
@@ -637,8 +799,62 @@ pub fn render_svg_string(doc: &Document) -> String {
         bg.b(),
     ));
 
+    // Embedded raster assets are defined ONCE and referenced from every placement.
+    let mut used_assets: Vec<u64> = Vec::new();
+    let mut cropped_images: Vec<(u64, u64)> = Vec::new(); // (image_id, asset_id)
     for layer in &doc.layers {
-        if !layer.visible || (layer.strokes.is_empty() && layer.shapes.is_empty()) {
+        if !layer.visible {
+            continue;
+        }
+        for image in &layer.images {
+            if doc.assets.get(image.asset_id).is_some() && !used_assets.contains(&image.asset_id) {
+                used_assets.push(image.asset_id);
+            }
+            if !image.crop.is_full() {
+                cropped_images.push((image.id, image.asset_id));
+            }
+        }
+    }
+    if !used_assets.is_empty() {
+        svg.push_str("  <defs>\n");
+        for asset_id in &used_assets {
+            if let Some(asset) = doc.assets.get(*asset_id) {
+                svg.push_str(&format!(
+                    "    <image id=\"ds_asset_{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"{}\"/>\n",
+                    asset.id,
+                    asset.width.max(1),
+                    asset.height.max(1),
+                    asset.data_uri(),
+                ));
+            }
+        }
+        for (image_id, asset_id) in &cropped_images {
+            if let Some(asset) = doc.assets.get(*asset_id) {
+                if let Some(layer) = doc
+                    .layers
+                    .iter()
+                    .find(|l| l.images.iter().any(|i| i.id == *image_id))
+                {
+                    if let Some(image) = layer.images.iter().find(|i| i.id == *image_id) {
+                        let (x, y, w, h) =
+                            svg_image_clip_rect(&image.crop, asset.width, asset.height);
+                        svg.push_str(&format!(
+                            "    <clipPath id=\"ds_clip_{image_id}\"><rect x=\"{x:.4}\" y=\"{y:.4}\" width=\"{w:.4}\" height=\"{h:.4}\"/></clipPath>\n"
+                        ));
+                    }
+                }
+            }
+        }
+        svg.push_str("  </defs>\n");
+    }
+
+    for layer in &doc.layers {
+        if !layer.visible
+            || (layer.strokes.is_empty()
+                && layer.shapes.is_empty()
+                && layer.images.is_empty()
+                && layer.texts.is_empty())
+        {
             continue;
         }
         svg.push_str(&format!(
@@ -646,11 +862,74 @@ pub fn render_svg_string(doc: &Document) -> String {
             sanitize_filename(&layer.name),
             layer.opacity
         ));
-        for stroke in &layer.strokes {
-            write_svg_stroke(&mut svg, stroke);
-        }
-        for shape in &layer.shapes {
-            write_svg_shape(&mut svg, shape);
+        if layer.has_custom_z_order() {
+            for &obj in &layer.z_order {
+                match obj {
+                    crate::model::SceneObjectRef::Stroke(id) => {
+                        if let Some(stroke) = layer.strokes.iter().find(|s| s.id == id) {
+                            write_svg_stroke(&mut svg, stroke);
+                        }
+                    }
+                    crate::model::SceneObjectRef::Shape(id) => {
+                        if let Some(shape) = layer.shapes.iter().find(|sh| sh.id == id) {
+                            write_svg_shape(&mut svg, shape);
+                        }
+                    }
+                    crate::model::SceneObjectRef::Image(id) => {
+                        if let Some(image) = layer.images.iter().find(|im| im.id == id) {
+                            let Some(asset) = doc.assets.get(image.asset_id) else {
+                                continue;
+                            };
+                            let clip_id = if image.crop.is_full() {
+                                None
+                            } else {
+                                Some(format!("ds_clip_{}", image.id))
+                            };
+                            write_svg_image_object(
+                                &mut svg,
+                                image,
+                                asset.width,
+                                asset.height,
+                                &format!("#ds_asset_{}", asset.id),
+                                clip_id.as_deref(),
+                            );
+                        }
+                    }
+                    crate::model::SceneObjectRef::Text(id) => {
+                        if let Some(text) = layer.texts.iter().find(|t| t.id == id) {
+                            write_svg_text(&mut svg, text);
+                        }
+                    }
+                }
+            }
+        } else {
+            for stroke in &layer.strokes {
+                write_svg_stroke(&mut svg, stroke);
+            }
+            for shape in &layer.shapes {
+                write_svg_shape(&mut svg, shape);
+            }
+            for image in &layer.images {
+                let Some(asset) = doc.assets.get(image.asset_id) else {
+                    continue; // missing asset: honestly omitted from export
+                };
+                let clip_id = if image.crop.is_full() {
+                    None
+                } else {
+                    Some(format!("ds_clip_{}", image.id))
+                };
+                write_svg_image_object(
+                    &mut svg,
+                    image,
+                    asset.width,
+                    asset.height,
+                    &format!("#ds_asset_{}", asset.id),
+                    clip_id.as_deref(),
+                );
+            }
+            for text in &layer.texts {
+                write_svg_text(&mut svg, text);
+            }
         }
         svg.push_str("  </g>\n");
     }
