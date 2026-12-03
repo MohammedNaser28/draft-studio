@@ -171,23 +171,91 @@ pub struct CustomFontRecord {
     pub registered_at_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AppFallback;
+
+impl cosmic_text::Fallback for AppFallback {
+    fn common_fallback(&self) -> &'static [&'static str] {
+        static COMMON: std::sync::OnceLock<&'static [&'static str]> = std::sync::OnceLock::new();
+        COMMON.get_or_init(|| {
+            let platform = cosmic_text::PlatformFallback.common_fallback();
+            let mut v: Vec<&'static str> = vec!["IBM Plex Sans"];
+            for name in platform {
+                if !v.iter().any(|x| x.eq_ignore_ascii_case(name)) {
+                    v.push(*name);
+                }
+            }
+            Box::leak(v.into_boxed_slice())
+        })
+    }
+
+    fn forbidden_fallback(&self) -> &'static [&'static str] {
+        cosmic_text::PlatformFallback.forbidden_fallback()
+    }
+
+    fn script_fallback(
+        &self,
+        script: unicode_script::Script,
+        locale: &str,
+    ) -> &'static [&'static str] {
+        use unicode_script::Script;
+        static ARABIC: &[&str] = &[
+            "IBM Plex Sans Arabic",
+            "IBM Plex Sans",
+            "Noto Naskh Arabic",
+            "Noto Sans Arabic",
+        ];
+        static LATIN: &[&str] = &["IBM Plex Sans"];
+        match script {
+            Script::Arabic => ARABIC,
+            Script::Latin | Script::Common | Script::Inherited => {
+                // Prefer IBM Plex Sans, then platform script fallback.
+                static LATIN_COMMON: std::sync::OnceLock<&'static [&'static str]> =
+                    std::sync::OnceLock::new();
+                let _ = (script, locale);
+                LATIN_COMMON.get_or_init(|| {
+                    let platform =
+                        cosmic_text::PlatformFallback.script_fallback(Script::Latin, "en-US");
+                    let mut v: Vec<&'static str> = vec!["IBM Plex Sans"];
+                    for name in platform {
+                        if !v.iter().any(|x| x.eq_ignore_ascii_case(name)) {
+                            v.push(*name);
+                        }
+                    }
+                    Box::leak(v.into_boxed_slice())
+                })
+            }
+            _ => cosmic_text::PlatformFallback.script_fallback(script, locale),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct FontManager {
     font_system: FontSystem,
     custom_fonts: Vec<CustomFontRecord>,
+    bundled_fonts: Vec<&'static [u8]>,
     next_custom_id: u64,
     catalog_revision: u64,
 }
 
 impl FontManager {
     pub fn new() -> Self {
-        let font_system = FontSystem::new();
-        Self {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let locale = "en-US".to_string();
+        let font_system = FontSystem::new_with_locale_and_db_and_fallback(locale, db, AppFallback);
+        let mut mgr = Self {
             font_system,
             custom_fonts: Vec::new(),
+            bundled_fonts: Vec::new(),
             next_custom_id: 1,
             catalog_revision: 1,
-        }
+        };
+        // Bundled fonts must always be available, even without system fonts.
+        let _ = mgr.register_bundled_ibm_plex_fonts();
+        let _ = mgr.register_bundled_handwritten_fonts();
+        mgr
     }
 
     pub fn font_system(&self) -> &FontSystem {
@@ -215,12 +283,16 @@ impl FontManager {
         let locale = self.font_system.locale().to_string();
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
+        // Re-register bundled application fonts.
+        for data in &self.bundled_fonts {
+            db.load_font_data(data.to_vec());
+        }
         // Re-register custom fonts.
         let custom_paths: Vec<PathBuf> = self.custom_fonts.iter().map(|r| r.path.clone()).collect();
         for p in custom_paths {
             let _ = db.load_font_file(&p);
         }
-        self.font_system = FontSystem::new_with_locale_and_db(locale, db);
+        self.font_system = FontSystem::new_with_locale_and_db_and_fallback(locale, db, AppFallback);
         self.rebuild_custom_records();
         self.bump_revision();
     }
@@ -304,6 +376,81 @@ impl FontManager {
         Ok(())
     }
 
+    /// Register a font embedded in the application binary. Bundled fonts are preserved across
+    /// system-font refreshes and do not depend on filesystem paths at runtime.
+    pub fn register_bundled_font_bytes(&mut self, bytes: &'static [u8]) -> Result<(), String> {
+        Self::validate_font_bytes(bytes, None)?;
+        if self.bundled_fonts.iter().any(|b| std::ptr::eq(*b, bytes)) {
+            return Ok(());
+        }
+        self.font_system.db_mut().load_font_data(bytes.to_vec());
+        self.bundled_fonts.push(bytes);
+        let locale = self.font_system.locale().to_string();
+        let db = std::mem::take(self.font_system.db_mut());
+        self.font_system = FontSystem::new_with_locale_and_db_and_fallback(locale, db, AppFallback);
+        self.rebuild_custom_records();
+        self.bump_revision();
+        Ok(())
+    }
+
+    /// Register IBM Plex fonts bundled with the application.
+    /// Register bundled handwritten fonts (Excalifont, Caveat). Kept separate from IBM Plex
+    /// so defaults/fallback are not affected; these are selectable font families.
+    pub fn register_bundled_handwritten_fonts(&mut self) -> Result<(), String> {
+        const EXCALIFONT_REGULAR: &[u8] =
+            include_bytes!("../../assets/fonts/excalifont/Excalifont-Regular.ttf");
+        const CAVEAT_VARIABLE: &[u8] = include_bytes!("../../assets/fonts/caveat/Caveat[wght].ttf");
+        for bytes in [EXCALIFONT_REGULAR, CAVEAT_VARIABLE] {
+            self.register_bundled_font_bytes(bytes)?;
+        }
+        Ok(())
+    }
+
+    pub fn register_bundled_ibm_plex_fonts(&mut self) -> Result<(), String> {
+        const IBM_PLEX_SANS_REGULAR: &[u8] =
+            include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+        const IBM_PLEX_SANS_MEDIUM: &[u8] =
+            include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Medium.ttf");
+        const IBM_PLEX_SANS_SEMIBOLD: &[u8] =
+            include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf");
+        const IBM_PLEX_SANS_BOLD: &[u8] =
+            include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Bold.ttf");
+        const IBM_PLEX_SANS_ITALIC: &[u8] =
+            include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf");
+        const IBM_PLEX_SANS_MEDIUM_ITALIC: &[u8] =
+            include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-MediumItalic.ttf");
+        const IBM_PLEX_SANS_SEMIBOLD_ITALIC: &[u8] =
+            include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf");
+        const IBM_PLEX_SANS_BOLD_ITALIC: &[u8] =
+            include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-BoldItalic.ttf");
+        const IBM_PLEX_SANS_AR_REGULAR: &[u8] =
+            include_bytes!("../../assets/fonts/ibm-plex-sans-arabic/IBMPlexSansArabic-Regular.ttf");
+        const IBM_PLEX_SANS_AR_MEDIUM: &[u8] =
+            include_bytes!("../../assets/fonts/ibm-plex-sans-arabic/IBMPlexSansArabic-Medium.ttf");
+        const IBM_PLEX_SANS_AR_SEMIBOLD: &[u8] = include_bytes!(
+            "../../assets/fonts/ibm-plex-sans-arabic/IBMPlexSansArabic-SemiBold.ttf"
+        );
+        const IBM_PLEX_SANS_AR_BOLD: &[u8] =
+            include_bytes!("../../assets/fonts/ibm-plex-sans-arabic/IBMPlexSansArabic-Bold.ttf");
+        for bytes in [
+            IBM_PLEX_SANS_REGULAR,
+            IBM_PLEX_SANS_MEDIUM,
+            IBM_PLEX_SANS_SEMIBOLD,
+            IBM_PLEX_SANS_BOLD,
+            IBM_PLEX_SANS_ITALIC,
+            IBM_PLEX_SANS_MEDIUM_ITALIC,
+            IBM_PLEX_SANS_SEMIBOLD_ITALIC,
+            IBM_PLEX_SANS_BOLD_ITALIC,
+            IBM_PLEX_SANS_AR_REGULAR,
+            IBM_PLEX_SANS_AR_MEDIUM,
+            IBM_PLEX_SANS_AR_SEMIBOLD,
+            IBM_PLEX_SANS_AR_BOLD,
+        ] {
+            self.register_bundled_font_bytes(bytes)?;
+        }
+        Ok(())
+    }
+
     pub fn register_custom_font_file(
         &mut self,
         path: impl AsRef<Path>,
@@ -359,7 +506,7 @@ impl FontManager {
         // Rebuild FontSystem to flush stale caches after DB mutation.
         let locale = self.font_system.locale().to_string();
         let db = std::mem::take(self.font_system.db_mut());
-        self.font_system = FontSystem::new_with_locale_and_db(locale, db);
+        self.font_system = FontSystem::new_with_locale_and_db_and_fallback(locale, db, AppFallback);
         self.rebuild_custom_records();
         self.bump_revision();
         Ok(rec)
@@ -477,6 +624,7 @@ impl FontManager {
         }
         let catalog = self.catalog();
         for fallback in [
+            "IBM Plex Sans",
             "Inter",
             "Noto Sans",
             "DejaVu Sans",

@@ -351,12 +351,65 @@ impl ClipboardText {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipboardMath {
+    pub latex: String,
+    #[serde(default)]
+    pub display: crate::model::MathDisplayMode,
+    #[serde(default)]
+    pub transform: crate::shapes::Transform,
+    #[serde(default = "default_math_color")]
+    pub color: [u8; 4],
+    #[serde(default = "default_one_f32")]
+    pub opacity: f32,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+fn default_math_color() -> [u8; 4] {
+    [0, 0, 0, 255]
+}
+
+impl ClipboardMath {
+    pub fn from_object(obj: &crate::model::MathObject) -> Self {
+        Self {
+            latex: obj.latex.clone(),
+            display: obj.display,
+            transform: obj.transform,
+            color: obj.color,
+            opacity: obj.opacity,
+            visible: obj.visible,
+            locked: obj.locked,
+        }
+    }
+    pub fn into_object(&self, id: u64, delta: Vec2) -> crate::model::MathObject {
+        let mut t = self.transform;
+        let p = t.pos();
+        t.position = [p.x + delta.x, p.y + delta.y];
+        let mut obj = crate::model::MathObject {
+            id,
+            latex: self.latex.clone(),
+            transform: t,
+            display: self.display,
+            color: self.color,
+            opacity: self.opacity,
+            visible: self.visible,
+            locked: self.locked,
+        };
+        obj.normalize_loaded();
+        obj
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClipboardObject {
     Stroke(ClipboardStroke),
     Shape(ClipboardShape),
     Image(ClipboardImage),
     Text(ClipboardText),
+    Math(ClipboardMath),
 }
 
 fn default_true() -> bool {
@@ -496,6 +549,15 @@ impl ClipboardPayload {
                 };
                 true
             }
+            ClipboardObject::Math(m) => {
+                m.opacity = if m.opacity.is_finite() {
+                    m.opacity.clamp(0.01, 1.0)
+                } else {
+                    1.0
+                };
+                m.transform.normalize();
+                true
+            }
         });
         if entries.is_empty() {
             return None;
@@ -577,6 +639,14 @@ impl ClipboardPayload {
                                 });
                             }
                         }
+                        SceneObjectRef::Math(id) => {
+                            if let Some(m) = layer.maths.iter().find(|m| m.id == id) {
+                                entries.push(ClipboardEntry {
+                                    source_layer_id: layer.id,
+                                    object: ClipboardObject::Math(ClipboardMath::from_object(m)),
+                                });
+                            }
+                        }
                     }
                 }
             } else {
@@ -625,6 +695,14 @@ impl ClipboardPayload {
                         entries.push(ClipboardEntry {
                             source_layer_id: layer.id,
                             object: ClipboardObject::Text(ClipboardText::from_object(text)),
+                        });
+                    }
+                }
+                for m in &layer.maths {
+                    if selected.contains(&SceneObjectRef::Math(m.id)) {
+                        entries.push(ClipboardEntry {
+                            source_layer_id: layer.id,
+                            object: ClipboardObject::Math(ClipboardMath::from_object(m)),
                         });
                     }
                 }
@@ -718,6 +796,7 @@ impl ClipboardPayload {
         let mut new_shapes = Vec::new();
         let mut new_images = Vec::new();
         let mut new_texts = Vec::new();
+        let mut new_maths = Vec::new();
 
         // Re-embed referenced assets once; the document store de-duplicates identical bytes.
         let mut asset_map: HashMap<u64, u64> = HashMap::new();
@@ -764,6 +843,11 @@ impl ClipboardPayload {
                     inserted.push(SceneObjectRef::Text(new_id));
                     new_texts.push(obj);
                 }
+                ClipboardObject::Math(cm) => {
+                    let obj = cm.into_object(new_id, delta);
+                    inserted.push(SceneObjectRef::Math(new_id));
+                    new_maths.push(obj);
+                }
             }
         }
 
@@ -778,6 +862,7 @@ impl ClipboardPayload {
                 SceneObjectRef::Shape(_) => 1,
                 SceneObjectRef::Image(_) => 2,
                 SceneObjectRef::Text(_) => 3,
+                SceneObjectRef::Math(_) => 4,
             };
             if rank < max_kind_rank {
                 interleaved = true;
@@ -786,8 +871,16 @@ impl ClipboardPayload {
             max_kind_rank = rank;
         }
         let placing_below_existing_higher = (!new_strokes.is_empty()
-            && (!layer.shapes.is_empty() || !layer.images.is_empty() || !layer.texts.is_empty()))
-            || (!new_shapes.is_empty() && (!layer.images.is_empty() || !layer.texts.is_empty()))
+            && (!layer.shapes.is_empty()
+                || !layer.images.is_empty()
+                || !layer.texts.is_empty()
+                || !layer.maths.is_empty()))
+            || (!new_shapes.is_empty()
+                && (!layer.images.is_empty()
+                    || !layer.texts.is_empty()
+                    || !layer.maths.is_empty()))
+            || (!new_images.is_empty() && (!layer.texts.is_empty() || !layer.maths.is_empty()))
+            || (!new_texts.is_empty() && !layer.maths.is_empty())
             || (!new_images.is_empty() && !layer.texts.is_empty());
 
         if layer.has_custom_z_order() || interleaved || placing_below_existing_higher {
@@ -796,15 +889,38 @@ impl ClipboardPayload {
             layer.shapes.extend(new_shapes);
             layer.images.extend(new_images);
             layer.texts.extend(new_texts);
+            layer.maths.extend(new_maths);
             layer.z_order.extend(inserted.iter().copied());
         } else {
             layer.strokes.extend(new_strokes);
             layer.shapes.extend(new_shapes);
             layer.images.extend(new_images);
             layer.texts.extend(new_texts);
+            layer.maths.extend(new_maths);
         }
 
         Ok(inserted)
+    }
+}
+
+fn math_world_bounds_clipboard(m: &crate::model::MathObject) -> Rect {
+    let display = matches!(m.display, crate::model::MathDisplayMode::Display);
+    let color = egui::Color32::from_rgba_unmultiplied(m.color[0], m.color[1], m.color[2], 255);
+    match crate::math_poc::layout_latex(&m.latex, display, color) {
+        Ok(dl) => {
+            let b = dl.bounds_em;
+            let p0 = m
+                .transform
+                .local_to_world(egui::Pos2::new(b.min_x * 48.0, -b.max_y * 48.0));
+            let p1 = m
+                .transform
+                .local_to_world(egui::Pos2::new(b.max_x * 48.0, -b.min_y * 48.0));
+            Rect::from_min_max(
+                egui::Pos2::new(p0.x.min(p1.x), p0.y.min(p1.y)),
+                egui::Pos2::new(p0.x.max(p1.x), p0.y.max(p1.y)),
+            )
+        }
+        Err(_) => Rect::from_min_size(m.transform.pos(), egui::vec2(80.0, 24.0)),
     }
 }
 
@@ -816,6 +932,19 @@ fn compute_entries_bounds(entries: &[ClipboardEntry]) -> Option<Rect> {
             ClipboardObject::Shape(sh) => Some(sh.world_bounds()),
             ClipboardObject::Image(img) => Some(img.world_bounds()),
             ClipboardObject::Text(t) => Some(t.world_bounds()),
+            ClipboardObject::Math(m) => {
+                let obj = crate::model::MathObject {
+                    id: 0,
+                    latex: m.latex.clone(),
+                    transform: m.transform,
+                    display: m.display,
+                    color: m.color,
+                    opacity: m.opacity,
+                    visible: m.visible,
+                    locked: m.locked,
+                };
+                Some(math_world_bounds_clipboard(&obj))
+            }
         };
         if let Some(b) = r {
             acc = Some(match acc {
@@ -1627,6 +1756,7 @@ pub fn render_clipboard_svg(payload: &ClipboardPayload) -> String {
     let mut temp_strokes: Vec<(usize, Stroke)> = Vec::new();
     let mut temp_shapes: Vec<(usize, VectorShape)> = Vec::new();
     let mut temp_texts: Vec<(usize, crate::model::TextObject)> = Vec::new();
+    let mut temp_maths: Vec<(usize, crate::model::MathObject)> = Vec::new();
 
     for (idx, entry) in payload.entries.iter().enumerate() {
         match &entry.object {
@@ -1664,6 +1794,15 @@ pub fn render_clipboard_svg(payload: &ClipboardPayload) -> String {
                     None => sb,
                 });
                 temp_texts.push((idx, t));
+            }
+            ClipboardObject::Math(cm) => {
+                let m = cm.into_object((idx as u64) + 1, Vec2::ZERO);
+                let sb = math_world_bounds_clipboard(&m);
+                bounds = Some(match bounds {
+                    Some(b) => b.union(sb),
+                    None => sb,
+                });
+                temp_maths.push((idx, m));
             }
         }
     }
@@ -1713,6 +1852,7 @@ pub fn render_clipboard_svg(payload: &ClipboardPayload) -> String {
     let mut s_cur = 0usize;
     let mut sh_cur = 0usize;
     let mut t_cur = 0usize;
+    let mut m_cur = 0usize;
     for idx in 0..payload.entries.len() {
         if s_cur < temp_strokes.len() && temp_strokes[s_cur].0 == idx {
             write_svg_stroke(&mut svg, &temp_strokes[s_cur].1);
@@ -1723,6 +1863,9 @@ pub fn render_clipboard_svg(payload: &ClipboardPayload) -> String {
         } else if t_cur < temp_texts.len() && temp_texts[t_cur].0 == idx {
             crate::export::write_svg_text(&mut svg, &temp_texts[t_cur].1);
             t_cur += 1;
+        } else if m_cur < temp_maths.len() && temp_maths[m_cur].0 == idx {
+            crate::export::write_svg_math(&mut svg, &temp_maths[m_cur].1);
+            m_cur += 1;
         } else if let ClipboardObject::Image(img) = &payload.entries[idx].object {
             let clip_id = if img.crop.is_full() {
                 None
@@ -4049,6 +4192,7 @@ mod tests {
                 ClipboardObject::Shape(sh) => kinds.push(sh.geometry.kind()),
                 ClipboardObject::Image(_) => {}
                 ClipboardObject::Text(_) => {}
+                ClipboardObject::Math(_) => {}
             }
         }
         assert_eq!(stroke_count, 1);
@@ -4217,5 +4361,31 @@ mod tests {
                 source_format: ClipboardFormat::DraftStudioNative,
             }
         );
+    }
+
+    #[test]
+    fn math_clipboard_roundtrip_preserves_latex_and_transform() {
+        let mut doc = Document::new_blank("d", "d");
+        let mut m = crate::model::MathObject::new(55, Pos2::new(10.0, 20.0));
+        m.latex = "\\int_0^1 x dx".to_string();
+        m.display = crate::model::MathDisplayMode::Display;
+        m.color = [1, 2, 3, 255];
+        m.opacity = 0.8;
+        doc.layers[1].push_math(m);
+        let mut sel = HashSet::new();
+        sel.insert(SceneObjectRef::Math(55));
+        let payload = ClipboardPayload::from_selection(&doc, &sel).expect("payload");
+        let bytes = payload.to_json_bytes().expect("json");
+        let decoded = ClipboardPayload::from_json_bytes(&bytes).expect("decode");
+        let mut doc2 = Document::new_blank("d2", "d2");
+        let inserted = decoded
+            .instantiate(&mut doc2, 1, Vec2::new(5.0, 7.0))
+            .expect("paste");
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(doc2.layers[1].maths.len(), 1);
+        let p = &doc2.layers[1].maths[0];
+        assert_eq!(p.latex, "\\int_0^1 x dx");
+        assert_eq!(p.color, [1, 2, 3, 255]);
+        assert!((p.opacity - 0.8).abs() < 1e-6);
     }
 }

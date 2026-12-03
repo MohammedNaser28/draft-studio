@@ -1,7 +1,7 @@
 use crate::text::typography::{FontStyleSetting, TextAlign, TypographyStyle};
 use cosmic_text::{
-    Align as CtAlign, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style as CtStyle,
-    Weight, Wrap,
+    Align as CtAlign, Attrs, Buffer, Cursor, Family, FontSystem, Metrics, Shaping,
+    Style as CtStyle, Weight, Wrap,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,7 +30,9 @@ pub struct VisualGlyph {
     pub x_offset: f32,
     pub y_offset: f32,
     pub level: u8,
+    /// UTF-8 byte offset from the start of the **document** (not the paragraph).
     pub start_byte: usize,
+    /// UTF-8 byte offset from the start of the **document** (not the paragraph).
     pub end_byte: usize,
     pub cache_key: cosmic_text::CacheKey,
     pub physical_x: i32,
@@ -39,7 +41,10 @@ pub struct VisualGlyph {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutLineMetrics {
+    /// Paragraph index (`LayoutRun::line_i`), not the visual line index.
     pub line_i: usize,
+    /// Document-absolute byte offset of this paragraph's first byte.
+    pub paragraph_start: usize,
     pub text: String,
     pub rtl: bool,
     pub line_y: f32,
@@ -54,6 +59,8 @@ pub struct TextLayoutResult {
     pub lines: Vec<LayoutLineMetrics>,
     pub bounds: LayoutRect,
     pub text: String,
+    /// `(start, end)` byte ranges per paragraph, where `end` excludes the line ending.
+    pub paragraph_ranges: Vec<(usize, usize)>,
 }
 
 impl TextLayoutResult {
@@ -64,122 +71,26 @@ impl TextLayoutResult {
     pub fn glyph_count(&self) -> usize {
         self.lines.iter().map(|l| l.glyphs.len()).sum()
     }
-
-    /// Map a byte index to a visual caret position (x, y_top, y_bottom).
-    pub fn cursor_position(&self, byte_index: usize) -> Option<(f32, f32, f32)> {
-        for line in &self.lines {
-            if line.glyphs.is_empty() {
-                if byte_index == 0 {
-                    return Some((0.0, line.line_top, line.line_top + line.line_height));
-                }
-                continue;
-            }
-            let first_start = line.glyphs.iter().map(|g| g.start_byte).min().unwrap_or(0);
-            let last_end = line.glyphs.iter().map(|g| g.end_byte).max().unwrap_or(0);
-            if byte_index < first_start || byte_index > last_end {
-                continue;
-            }
-            // Find glyph whose cluster contains byte_index.
-            for g in &line.glyphs {
-                if byte_index >= g.start_byte && byte_index < g.end_byte {
-                    let x = if g.level & 1 == 1 { g.x + g.w } else { g.x };
-                    return Some((x, line.line_top, line.line_top + line.line_height));
-                }
-                if byte_index == g.end_byte {
-                    let x = if g.level & 1 == 1 { g.x } else { g.x + g.w };
-                    return Some((x, line.line_top, line.line_top + line.line_height));
-                }
-            }
-            // Fallback: end of line
-            let last = line.glyphs.last()?;
-            let x = if last.level & 1 == 1 {
-                last.x
-            } else {
-                last.x + last.w
-            };
-            return Some((x, line.line_top, line.line_top + line.line_height));
-        }
-        // Fallback to last line end
-        self.lines.last().map(|line| {
-            let x = line.glyphs.last().map(|g| g.x + g.w).unwrap_or(0.0);
-            (x, line.line_top, line.line_top + line.line_height)
-        })
-    }
-
-    /// Map a point to the nearest byte index (simple hit-test).
-    pub fn hit_test(&self, x: f32, y: f32) -> Option<usize> {
-        let line = self.lines.iter().min_by(|a, b| {
-            let da = (y - (a.line_top + a.line_height * 0.5)).abs();
-            let db = (y - (b.line_top + b.line_height * 0.5)).abs();
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        })?;
-        if line.glyphs.is_empty() {
-            return Some(0);
-        }
-        let mut best: Option<(f32, usize)> = None;
-        for g in &line.glyphs {
-            let left = g.x;
-            let right = g.x + g.w;
-            let mid = (left + right) * 0.5;
-            let dist = (x - mid).abs();
-            let idx = if x > mid { g.end_byte } else { g.start_byte };
-            if best.map(|(d, _)| dist < d).unwrap_or(true) {
-                best = Some((dist, idx));
-            }
-            // also consider right edge
-            let dist_r = (x - right).abs();
-            if best.map(|(d, _)| dist_r < d).unwrap_or(true) {
-                best = Some((dist_r, g.end_byte));
-            }
-        }
-        best.map(|(_, idx)| idx)
-            .or_else(|| line.glyphs.first().map(|g| g.start_byte))
-    }
-
-    /// Simple selection rectangles for a byte range (non-BiDi-split, per glyph).
-    pub fn selection_rects(&self, start: usize, end: usize) -> Vec<LayoutRect> {
-        let (start, end) = if start <= end {
-            (start, end)
-        } else {
-            (end, start)
-        };
-        let mut rects = Vec::new();
-        for line in &self.lines {
-            let mut line_min_x = f32::INFINITY;
-            let mut line_max_x = f32::NEG_INFINITY;
-            let mut any = false;
-            for g in &line.glyphs {
-                let g_start = g.start_byte.min(g.end_byte);
-                let g_end = g.start_byte.max(g.end_byte);
-                let overlap = g_end > start && g_start < end;
-                if overlap {
-                    line_min_x = line_min_x.min(g.x);
-                    line_max_x = line_max_x.max(g.x + g.w);
-                    any = true;
-                }
-            }
-            if any {
-                rects.push(LayoutRect::new(
-                    line_min_x,
-                    line.line_top,
-                    (line_max_x - line_min_x).max(0.0),
-                    line.line_height,
-                ));
-            }
-        }
-        rects
-    }
 }
 
+/// Cached cosmic-text buffer plus document-relative byte bookkeeping.
+///
+/// Cursor positions, hit-testing, and selection spans are delegated to cosmic-text's
+/// authoritative [`Buffer`] APIs. This type only translates between document-absolute
+/// byte offsets and cosmic's `(line, index)` paragraph-local cursor coordinates.
 pub struct TextLayoutEngine {
     buffer: Buffer,
+    paragraph_ranges: Vec<(usize, usize)>,
 }
 
 impl TextLayoutEngine {
     pub fn new(font_system: &mut FontSystem, metrics: Metrics) -> Self {
         let mut buffer = Buffer::new(font_system, metrics);
         buffer.set_wrap(Wrap::WordOrGlyph);
-        Self { buffer }
+        Self {
+            buffer,
+            paragraph_ranges: Vec::new(),
+        }
     }
 
     pub fn layout(
@@ -211,16 +122,26 @@ impl TextLayoutEngine {
         if style.letter_spacing_px.is_finite() && style.letter_spacing_px.abs() > f32::EPSILON {
             attrs = attrs.letter_spacing(style.letter_spacing_px);
         }
-        // cosmic-text 0.19 set_text signature: (font_system?, text, attrs, shaping, alignment?) - check carefully
+        // cosmic-text 0.19: set_text(text, attrs, shaping, alignment)
         let align = match style.align {
             TextAlign::Left => Some(CtAlign::Left),
             TextAlign::Center => Some(CtAlign::Center),
             TextAlign::Right => Some(CtAlign::Right),
             TextAlign::Justify => Some(CtAlign::Justified),
         };
-        // In cosmic-text 0.19, set_text is (&mut self, text, attrs, shaping, alignment)
         self.buffer.set_text(text, &attrs, Shaping::Advanced, align);
         self.buffer.shape_until_scroll(font_system, false);
+
+        // Document-absolute base offset for every paragraph. Line endings can be
+        // LF/CRLF/CR/LFCR, so never hard-code `+ 1`.
+        let mut paragraph_ranges = Vec::with_capacity(self.buffer.lines.len());
+        let mut acc = 0usize;
+        for line in &self.buffer.lines {
+            let len = line.text().len();
+            paragraph_ranges.push((acc, acc + len));
+            acc += len + line.ending().as_str().len();
+        }
+        self.paragraph_ranges = paragraph_ranges;
 
         let mut lines = Vec::new();
         let mut min_x = f32::INFINITY;
@@ -229,6 +150,11 @@ impl TextLayoutEngine {
         let mut max_y = f32::NEG_INFINITY;
 
         for run in self.buffer.layout_runs() {
+            let base = self
+                .paragraph_ranges
+                .get(run.line_i)
+                .map(|(start, _)| *start)
+                .unwrap_or(0);
             let mut glyphs = Vec::with_capacity(run.glyphs.len());
             for g in run.glyphs {
                 let physical = g.physical((0.0, run.line_y), 1.0);
@@ -243,8 +169,8 @@ impl TextLayoutEngine {
                     x_offset: g.x_offset,
                     y_offset: g.y_offset,
                     level: g.level.number(),
-                    start_byte: g.start,
-                    end_byte: g.end,
+                    start_byte: base + g.start,
+                    end_byte: base + g.end,
                     cache_key: physical.cache_key,
                     physical_x: physical.x,
                     physical_y: physical.y,
@@ -252,14 +178,21 @@ impl TextLayoutEngine {
             }
             let line_top = run.line_top;
             let line_bottom = run.line_top + run.line_height;
-            let line_left = 0.0f32;
-            let line_right = run.line_w.max(0.0);
-            min_x = min_x.min(line_left);
+            // Alignment can shift glyphs away from x=0, so derive horizontal extents
+            // from both the line width and the actual glyph boxes.
+            let mut line_min_x = 0.0f32;
+            let mut line_max_x = run.line_w.max(0.0);
+            for g in &glyphs {
+                line_min_x = line_min_x.min(g.x);
+                line_max_x = line_max_x.max(g.x + g.w);
+            }
+            min_x = min_x.min(line_min_x);
             min_y = min_y.min(line_top);
-            max_x = max_x.max(line_right);
+            max_x = max_x.max(line_max_x);
             max_y = max_y.max(line_bottom);
             lines.push(LayoutLineMetrics {
                 line_i: run.line_i,
+                paragraph_start: base,
                 text: run.text.to_string(),
                 rtl: run.rtl,
                 line_y: run.line_y,
@@ -286,6 +219,91 @@ impl TextLayoutEngine {
                 (max_y - min_y).max(0.0),
             ),
             text: text.to_string(),
+            paragraph_ranges: self.paragraph_ranges.clone(),
         }
+    }
+
+    /// `(start, end)` document-absolute byte ranges per paragraph (line endings excluded).
+    pub fn paragraph_ranges(&self) -> &[(usize, usize)] {
+        &self.paragraph_ranges
+    }
+
+    /// Convert a paragraph-local cosmic cursor into a document-absolute byte offset.
+    pub fn absolute_byte(&self, cursor: Cursor) -> Option<usize> {
+        let (start, end) = *self.paragraph_ranges.get(cursor.line)?;
+        let text = self.buffer.lines.get(cursor.line)?.text();
+        let mut index = cursor.index.min(end.saturating_sub(start));
+        while index > 0 && !text.is_char_boundary(index) {
+            index -= 1;
+        }
+        Some(start + index)
+    }
+
+    /// Convert a document-absolute byte offset into a paragraph-local cosmic cursor.
+    ///
+    /// Offsets that land inside a UTF-8 sequence or inside a line ending snap to the
+    /// nearest preceding valid boundary.
+    pub fn cursor_for_byte(&self, byte: usize) -> Option<Cursor> {
+        if self.paragraph_ranges.is_empty() {
+            return None;
+        }
+        let mut chosen = 0usize;
+        for (i, &(start, _)) in self.paragraph_ranges.iter().enumerate() {
+            if byte >= start {
+                chosen = i;
+            } else {
+                break;
+            }
+        }
+        let (start, end) = self.paragraph_ranges[chosen];
+        let text = self.buffer.lines.get(chosen)?.text();
+        let mut index = byte.saturating_sub(start).min(end.saturating_sub(start));
+        while index > 0 && !text.is_char_boundary(index) {
+            index -= 1;
+        }
+        Some(Cursor::new(chosen, index))
+    }
+
+    /// Authoritative caret position for a paragraph-local cursor: `(x, line_top, line_height)`.
+    ///
+    /// Delegates to [`cosmic_text::LayoutRun::cursor_position`], which handles grapheme
+    /// clusters, BiDi levels, run boundaries, and cursor affinity.
+    pub fn cursor_position(&self, cursor: Cursor) -> Option<(f32, f32, f32)> {
+        self.buffer
+            .layout_runs()
+            .filter(|run| run.line_i == cursor.line)
+            .find_map(|run| {
+                run.cursor_position(&cursor)
+                    .map(|x| (x, run.line_top, run.line_height))
+            })
+    }
+
+    /// Authoritative hit-testing in layout coordinates. Delegates to [`Buffer::hit`].
+    pub fn hit(&self, x: f32, y: f32) -> Option<Cursor> {
+        self.buffer.hit(x, y)
+    }
+
+    /// Hit-testing that returns a document-absolute byte offset.
+    pub fn hit_absolute(&self, x: f32, y: f32) -> Option<usize> {
+        self.absolute_byte(self.buffer.hit(x, y)?)
+    }
+
+    /// Visual selection spans for a cursor range, split per BiDi run and per visual line.
+    ///
+    /// Delegates to [`cosmic_text::LayoutRun::highlight`], which handles grapheme clusters,
+    /// RTL runs, and mixed-direction runs without collapsing them into one rectangle.
+    pub fn selection_spans(&self, start: Cursor, end: Cursor) -> Vec<LayoutRect> {
+        let (start, end) = if (start.line, start.index) <= (end.line, end.index) {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let mut spans = Vec::new();
+        for run in self.buffer.layout_runs() {
+            for (x, w) in run.highlight(start, end) {
+                spans.push(LayoutRect::new(x, run.line_top, w, run.line_height));
+            }
+        }
+        spans
     }
 }

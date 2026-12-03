@@ -13,7 +13,59 @@ pub use layout::{LayoutLineMetrics, LayoutRect, TextLayoutEngine, TextLayoutResu
 pub use render::{layout_screen_bounds, paint_text_layout};
 pub use typography::{FontStyleSetting, TextAlign, TextDirection, TypographyStyle};
 
-use cosmic_text::{FontSystem, Metrics, SwashCache};
+use cosmic_text::{Cursor, FontSystem, Metrics, SwashCache};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LayoutKey {
+    text: String,
+    font_family: String,
+    font_size_milli: u32,
+    line_height_milli: u32,
+    letter_spacing_milli: i32,
+    word_spacing_milli: i32,
+    weight: u16,
+    font_style: FontStyleSetting,
+    align: TextAlign,
+    direction: TextDirection,
+    max_width_milli: u32, // 0 = None
+}
+
+impl LayoutKey {
+    fn from_style(text: &str, style: &TypographyStyle, max_width: Option<f32>) -> Self {
+        let mut style = style.clone();
+        style.sanitize_in_place();
+        let font_size = quantize_layout_px(style.font_size_px.max(1.0));
+        let line_height = (style.line_height.max(0.1) * 1000.0).round() as u32;
+        let letter_spacing = (style.letter_spacing_px * 1000.0).round() as i32;
+        let word_spacing = (style.word_spacing_px * 1000.0).round() as i32;
+        let max_width_milli = max_width
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| (quantize_layout_px(w) * 1000.0).round().max(1.0) as u32)
+            .unwrap_or(0);
+        Self {
+            text: text.to_string(),
+            font_family: style.font_family,
+            font_size_milli: (font_size * 1000.0).round().max(1.0) as u32,
+            line_height_milli: line_height.max(1),
+            letter_spacing_milli: letter_spacing,
+            word_spacing_milli: word_spacing,
+            weight: style.weight,
+            font_style: style.font_style,
+            align: style.align,
+            direction: style.direction,
+            max_width_milli,
+        }
+    }
+}
+
+#[inline]
+fn quantize_layout_px(v: f32) -> f32 {
+    // Quantize to 0.25px to reduce zoom-induced reshaping/rasterization churn while
+    // preserving near-pixel-sharp rendering. Active editing uses its own unzoomed buffer.
+    (v * 4.0).round() / 4.0
+}
 
 /// High-level text infrastructure combining font discovery, shaping, layout, and glyph rasterization.
 /// Designed to be independent of document rendering and reusable by future text objects.
@@ -22,6 +74,9 @@ pub struct TextEngine {
     pub swash_cache: SwashCache,
     pub glyph_atlas: GlyphAtlas,
     layout_engine: Option<TextLayoutEngine>,
+    layout_cache: HashMap<LayoutKey, TextLayoutResult>,
+    last_layout_key: Option<LayoutKey>,
+    cursor_buffer_key: Option<LayoutKey>,
 }
 
 impl TextEngine {
@@ -37,6 +92,9 @@ impl TextEngine {
             swash_cache: SwashCache::new(),
             glyph_atlas: GlyphAtlas::default(),
             layout_engine,
+            layout_cache: HashMap::new(),
+            last_layout_key: None,
+            cursor_buffer_key: None,
         }
     }
 
@@ -73,6 +131,9 @@ impl TextEngine {
         self.layout_engine = None;
         self.glyph_atlas.clear();
         self.swash_cache = SwashCache::new();
+        self.layout_cache.clear();
+        self.last_layout_key = None;
+        self.cursor_buffer_key = None;
     }
 
     pub fn layout_text(
@@ -81,6 +142,19 @@ impl TextEngine {
         style: &TypographyStyle,
         max_width: Option<f32>,
     ) -> TextLayoutResult {
+        let mut style = style.clone();
+        style.sanitize_in_place();
+        style.font_size_px = quantize_layout_px(style.font_size_px.max(1.0));
+        let max_width = max_width
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(quantize_layout_px);
+        let key = LayoutKey::from_style(text, &style, max_width);
+
+        if let Some(cached) = self.layout_cache.get(&key) {
+            self.last_layout_key = Some(key);
+            return cached.clone();
+        }
+
         if self.layout_engine.is_none() {
             let metrics = Metrics::new(
                 style.font_size_px.max(1.0),
@@ -92,7 +166,60 @@ impl TextEngine {
             ));
         }
         let engine = self.layout_engine.as_mut().expect("layout engine");
-        engine.layout(self.font_manager.font_system_mut(), text, style, max_width)
+        let result = engine.layout(self.font_manager.font_system_mut(), text, &style, max_width);
+        self.cursor_buffer_key = Some(key.clone());
+        self.last_layout_key = Some(key.clone());
+        if self.layout_cache.len() > 512 {
+            self.layout_cache.clear();
+        }
+        self.layout_cache.insert(key, result.clone());
+        result
+    }
+
+    /// Ensure the internal cosmic buffer is shaped for the last layout_text() result so
+    /// cursor/hit/selection query APIs remain authoritative. Rendering-only cache hits skip
+    /// shaping; this reshapes on demand.
+    fn ensure_cursor_buffer(&mut self) {
+        let Some(key) = self.last_layout_key.clone() else {
+            return;
+        };
+        if self.cursor_buffer_key.as_ref() == Some(&key) {
+            return;
+        }
+        let mut style = TypographyStyle::default();
+        style.font_family = key.font_family.clone();
+        style.font_size_px = key.font_size_milli as f32 / 1000.0;
+        style.line_height = key.line_height_milli as f32 / 1000.0;
+        style.letter_spacing_px = key.letter_spacing_milli as f32 / 1000.0;
+        style.word_spacing_px = key.word_spacing_milli as f32 / 1000.0;
+        style.weight = key.weight;
+        style.font_style = key.font_style;
+        style.align = key.align;
+        style.direction = key.direction;
+        style.sanitize_in_place();
+        let max_width = if key.max_width_milli == 0 {
+            None
+        } else {
+            Some(key.max_width_milli as f32 / 1000.0)
+        };
+        if self.layout_engine.is_none() {
+            let metrics = Metrics::new(
+                style.font_size_px.max(1.0),
+                (style.font_size_px * style.line_height).max(1.0),
+            );
+            self.layout_engine = Some(TextLayoutEngine::new(
+                self.font_manager.font_system_mut(),
+                metrics,
+            ));
+        }
+        let engine = self.layout_engine.as_mut().expect("layout engine");
+        let _ = engine.layout(
+            self.font_manager.font_system_mut(),
+            &key.text,
+            &style,
+            max_width,
+        );
+        self.cursor_buffer_key = Some(key);
     }
 
     pub fn ensure_layout_glyphs(&mut self, layout: &TextLayoutResult) {
@@ -113,6 +240,39 @@ impl TextEngine {
             &mut self.swash_cache,
             key,
         )
+    }
+
+    /// Authoritative caret position for the most recent layout: `(x, line_top, line_height)`.
+    pub fn cursor_position(&mut self, cursor: Cursor) -> Option<(f32, f32, f32)> {
+        self.ensure_cursor_buffer();
+        self.layout_engine.as_ref()?.cursor_position(cursor)
+    }
+
+    /// Convert a document-absolute byte offset into a cosmic cursor for the last layout.
+    pub fn cursor_for_byte(&mut self, byte: usize) -> Option<Cursor> {
+        self.ensure_cursor_buffer();
+        self.layout_engine.as_ref()?.cursor_for_byte(byte)
+    }
+
+    /// Convert a cosmic cursor into a document-absolute byte offset for the last layout.
+    pub fn absolute_byte(&mut self, cursor: Cursor) -> Option<usize> {
+        self.ensure_cursor_buffer();
+        self.layout_engine.as_ref()?.absolute_byte(cursor)
+    }
+
+    /// Authoritative hit-testing for the last layout, returning a document-absolute byte.
+    pub fn hit_absolute(&mut self, x: f32, y: f32) -> Option<usize> {
+        self.ensure_cursor_buffer();
+        self.layout_engine.as_ref()?.hit_absolute(x, y)
+    }
+
+    /// Visual selection spans for the last layout.
+    pub fn selection_spans(&mut self, start: Cursor, end: Cursor) -> Vec<LayoutRect> {
+        self.ensure_cursor_buffer();
+        self.layout_engine
+            .as_ref()
+            .map(|engine| engine.selection_spans(start, end))
+            .unwrap_or_default()
     }
 }
 
@@ -422,18 +582,21 @@ mod tests {
         };
         let text = "Hello مرحبا world";
         let layout = engine.layout_text(text, &style, Some(600.0));
-        let hit = layout.hit_test(10.0, 10.0).expect("hit test");
+        assert!(!layout.is_empty());
+        let hit = engine.hit_absolute(10.0, 10.0).expect("hit test");
         assert!(hit <= text.len());
-        let pos0 = layout.cursor_position(0).expect("cursor at 0");
-        let pos5 = layout
-            .cursor_position(5.min(text.len()))
+        let cursor0 = engine.cursor_for_byte(0).expect("cursor at 0");
+        let pos0 = engine.cursor_position(cursor0).expect("cursor at 0");
+        let cursor5 = engine
+            .cursor_for_byte(5.min(text.len()))
             .expect("cursor at 5");
+        let pos5 = engine.cursor_position(cursor5).expect("cursor at 5");
         assert!(pos0.1.is_finite() && pos0.2 >= pos0.1);
         assert!(pos5.0.is_finite());
 
-        let rects = layout.selection_rects(0, 5.min(text.len()));
-        assert!(!rects.is_empty());
-        for r in rects {
+        let spans = engine.selection_spans(Cursor::new(0, 0), cursor5);
+        assert!(!spans.is_empty());
+        for r in spans {
             assert!(r.w >= 0.0);
             assert!(r.h > 0.0);
         }
@@ -517,7 +680,7 @@ mod tests {
             ..Default::default()
         };
         s.sanitize_in_place();
-        assert_eq!(s.font_family, "sans-serif");
+        assert_eq!(s.font_family, "IBM Plex Sans");
         assert!(s.font_size_px.is_finite() && s.font_size_px > 0.0);
         assert!(s.line_height > 0.0);
         assert!(s.letter_spacing_px.is_finite());
@@ -533,5 +696,240 @@ mod tests {
         for fam in &catalog.families {
             let _ = fam.is_variable;
         }
+    }
+
+    fn phase_b_style(engine: &mut TextEngine, size: f32) -> TypographyStyle {
+        TypographyStyle {
+            font_family: any_family(&mut engine.font_manager),
+            font_size_px: size,
+            line_height: 1.3,
+            ..Default::default()
+        }
+    }
+
+    fn assert_cursor_invariants(engine: &mut TextEngine, layout: &TextLayoutResult, text: &str) {
+        // Cursor at every char boundary should resolve and land within layout bounds.
+        let mut boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        boundaries.push(text.len());
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        let min_y = layout.bounds.y - 1.0;
+        let max_y = layout.bounds.y + layout.bounds.h + 1.0;
+        let min_x = layout.bounds.x - 50.0;
+        let max_x = layout.bounds.x + layout.bounds.w + 50.0;
+        for b in boundaries {
+            let cursor = engine.cursor_for_byte(b).expect("cursor for boundary");
+            let abs = engine.absolute_byte(cursor).expect("absolute byte");
+            assert_eq!(abs, b, "round-trip byte for {b} in {text:?}");
+            let (x, top, h) = engine.cursor_position(cursor).expect("cursor pos");
+            assert!(x.is_finite() && top.is_finite() && h.is_finite());
+            assert!(h > 0.0, "caret height at {b}");
+            assert!(x >= min_x && x <= max_x, "caret x {x} at {b}");
+            assert!(top >= min_y && top + h <= max_y + 1.0, "caret y at {b}");
+        }
+    }
+
+    #[test]
+    fn phase_b_document_absolute_offsets_multiline_mixed() {
+        let mut engine = TextEngine::new();
+        let style = phase_b_style(&mut engine, 24.0);
+        let text = "Hello Mohammed\nمرحبا بالعالم\nMixed 123 مرحبا end";
+        let layout = engine.layout_text(text, &style, Some(500.0));
+        assert!(!layout.lines.is_empty());
+        // Every glyph offset must be a valid char boundary in the document and map
+        // to the corresponding source substring in that paragraph.
+        for line in &layout.lines {
+            let (p_start, p_end) = layout
+                .paragraph_ranges
+                .get(line.line_i)
+                .copied()
+                .expect("paragraph range");
+            for g in &line.glyphs {
+                assert!(g.start_byte >= p_start && g.start_byte <= p_end);
+                assert!(g.end_byte >= p_start && g.end_byte <= p_end);
+                assert!(g.end_byte >= g.start_byte);
+                assert!(text.is_char_boundary(g.start_byte));
+                assert!(text.is_char_boundary(g.end_byte));
+            }
+        }
+        // Second paragraph must have non-zero base offsets.
+        let second: Vec<_> = layout.lines.iter().filter(|l| l.line_i == 1).collect();
+        assert!(!second.is_empty(), "expected second paragraph lines");
+        for line in second {
+            for g in &line.glyphs {
+                assert!(
+                    g.start_byte > 0,
+                    "second paragraph glyph should be absolute"
+                );
+            }
+        }
+        assert_cursor_invariants(&mut engine, &layout, text);
+    }
+
+    #[test]
+    fn phase_b_cursor_hit_selection_required_cases() {
+        let mut engine = TextEngine::new();
+        let cases: Vec<(&str, Option<f32>)> = vec![
+            ("Hello World", None),
+            ("Hello Mohammed 123", None),
+            ("مرحبا بالعالم", None),
+            ("Mohammed مرحبا 123", None),
+            ("Hello Mohammed\nمرحبا بالعالم\nMixed 123 مرحبا end", Some(420.0)),
+            (
+                "This is a long wrapped English paragraph that should wrap across multiple lines for layout and cursor testing.",
+                Some(180.0),
+            ),
+            (
+                "مرحبا بالعالم هذا نص عربي طويل يجب أن يلتف على عدة أسطر لاختبار المؤشر والتموضع بشكل صحيح",
+                Some(180.0),
+            ),
+            ("AÀgĝjپ\nDiacritics: مَرْحَبًا بالعالم\nPunct!?,.;:()", Some(320.0)),
+        ];
+        for (text, width) in cases {
+            let style = phase_b_style(&mut engine, 24.0);
+            let layout = engine.layout_text(text, &style, width);
+            assert!(!layout.is_empty(), "layout empty for {text:?}");
+            assert_cursor_invariants(&mut engine, &layout, text);
+
+            // Start/end of every visual line: hit-test near line start/end x should map to a
+            // valid boundary and cursor_position should resolve.
+            for line in &layout.lines {
+                let start_cursor = engine
+                    .cursor_for_byte(line.paragraph_start)
+                    .expect("line start cursor");
+                let start_pos = engine.cursor_position(start_cursor);
+                assert!(
+                    start_pos.is_some(),
+                    "start cursor pos for line {:?}",
+                    line.line_i
+                );
+                let end_byte = layout
+                    .paragraph_ranges
+                    .get(line.line_i)
+                    .map(|(_, e)| *e)
+                    .unwrap_or(line.paragraph_start);
+                let end_cursor = engine.cursor_for_byte(end_byte).expect("line end cursor");
+                let end_pos = engine.cursor_position(end_cursor);
+                assert!(
+                    end_pos.is_some(),
+                    "end cursor pos for line {:?}",
+                    line.line_i
+                );
+
+                let hit_start = engine.hit_absolute(
+                    line.glyphs.first().map(|g| g.x).unwrap_or(0.0) + 0.5,
+                    line.line_top + line.line_height * 0.5,
+                );
+                if let Some(b) = hit_start {
+                    assert!(b <= text.len());
+                    assert!(text.is_char_boundary(b));
+                }
+                let hit_end = engine.hit_absolute(
+                    line.line_w.max(0.0) + 5.0,
+                    line.line_top + line.line_height * 0.5,
+                );
+                if let Some(b) = hit_end {
+                    assert!(b <= text.len());
+                    assert!(text.is_char_boundary(b));
+                }
+            }
+
+            // Selection across mixed-direction runs should produce non-negative spans.
+            let start = Cursor::new(0, 0);
+            let end_line = layout.paragraph_ranges.len().saturating_sub(1);
+            let end_idx = layout
+                .paragraph_ranges
+                .get(end_line)
+                .map(|(s, e)| e.saturating_sub(*s))
+                .unwrap_or(0);
+            let end = Cursor::new(end_line, end_idx);
+            let spans = engine.selection_spans(start, end);
+            for r in &spans {
+                assert!(r.w >= 0.0 && r.h > 0.0, "bad span {r:?} for {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn phase_b_glyph_placement_applied() {
+        use crate::text::render::glyph_screen_rect;
+        let mut engine = TextEngine::new();
+        let style = phase_b_style(&mut engine, 28.0);
+        let layout = engine.layout_text("AÀgĝjپ M", &style, Some(400.0));
+        engine.ensure_layout_glyphs(&layout);
+        let origin = egui::Pos2::new(10.0, 20.0);
+        let mut saw_nonzero_top = false;
+        for line in &layout.lines {
+            for g in &line.glyphs {
+                let Some(p) = engine.glyph_atlas.get(g.cache_key) else {
+                    continue;
+                };
+                if p.width == 0 || p.height == 0 {
+                    continue;
+                }
+                let r = glyph_screen_rect(origin, g.physical_x, g.physical_y, &p);
+                let expected_x = origin.x + g.physical_x as f32 + p.left as f32;
+                let expected_y = origin.y + g.physical_y as f32 - p.top as f32;
+                assert!((r.min.x - expected_x).abs() < 1e-3);
+                assert!((r.min.y - expected_y).abs() < 1e-3);
+                if p.top != 0 {
+                    saw_nonzero_top = true;
+                }
+            }
+        }
+        assert!(
+            saw_nonzero_top,
+            "expected at least one glyph with nonzero top placement"
+        );
+    }
+
+    #[test]
+    fn phase_b_multiline_bounds_grow_with_content() {
+        let mut engine = TextEngine::new();
+        let style = phase_b_style(&mut engine, 24.0);
+        let one = engine.layout_text("One line", &style, Some(300.0));
+        let multi = engine.layout_text("One\nTwo\nThree\nFour", &style, Some(300.0));
+        assert!(
+            multi.bounds.h > one.bounds.h * 2.0,
+            "multiline height should grow"
+        );
+        let wrapped = engine.layout_text(
+            "This is a long line that should wrap into multiple visual lines when width is constrained.",
+            &style,
+            Some(120.0),
+        );
+        assert!(
+            wrapped.bounds.h > one.bounds.h,
+            "wrapped text should grow in height"
+        );
+    }
+
+    #[test]
+    fn phase_c_layout_cache_reuses_unchanged_layout() {
+        let mut engine = TextEngine::new();
+        let style = phase_b_style(&mut engine, 24.0);
+        let a = engine.layout_text("Cache me", &style, Some(300.0));
+        let cache_len = engine.layout_cache.len();
+        assert!(cache_len >= 1);
+        let b = engine.layout_text("Cache me", &style, Some(300.0));
+        assert_eq!(a, b);
+        assert_eq!(
+            engine.layout_cache.len(),
+            cache_len,
+            "unchanged layout should hit cache"
+        );
+    }
+
+    #[test]
+    fn phase_c_layout_cache_invalidates_on_font_change() {
+        let mut engine = TextEngine::new();
+        let style = phase_b_style(&mut engine, 24.0);
+        let _ = engine.layout_text("Cache me", &style, Some(300.0));
+        assert!(!engine.layout_cache.is_empty());
+        engine.invalidate_font_dependent_state();
+        assert!(engine.layout_cache.is_empty());
+        assert!(engine.last_layout_key.is_none());
+        let layout = engine.layout_text("Cache me", &style, Some(300.0));
+        assert!(!layout.is_empty());
     }
 }

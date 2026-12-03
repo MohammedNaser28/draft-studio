@@ -58,6 +58,52 @@ impl ShelfPacker {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct DirtyRect {
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+}
+
+impl DirtyRect {
+    fn is_empty(&self) -> bool {
+        self.max_x <= self.min_x || self.max_y <= self.min_y
+    }
+
+    fn mark_all(width: u32, height: u32) -> Self {
+        Self {
+            min_x: 0,
+            min_y: 0,
+            max_x: width,
+            max_y: height,
+        }
+    }
+
+    fn union(&mut self, x: u32, y: u32, w: u32, h: u32, atlas_w: u32, atlas_h: u32) {
+        let x1 = x.saturating_add(w).min(atlas_w);
+        let y1 = y.saturating_add(h).min(atlas_h);
+        let x0 = x.min(atlas_w);
+        let y0 = y.min(atlas_h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        if self.is_empty() {
+            *self = Self {
+                min_x: x0,
+                min_y: y0,
+                max_x: x1,
+                max_y: y1,
+            };
+        } else {
+            self.min_x = self.min_x.min(x0);
+            self.min_y = self.min_y.min(y0);
+            self.max_x = self.max_x.max(x1);
+            self.max_y = self.max_y.max(y1);
+        }
+    }
+}
+
 /// CPU-side glyph atlas with egui texture for fallback/preview rendering.
 pub struct GlyphAtlas {
     width: u32,
@@ -66,8 +112,11 @@ pub struct GlyphAtlas {
     packer: ShelfPacker,
     placements: HashMap<CacheKey, GlyphPlacement>,
     texture: Option<TextureHandle>,
-    dirty: bool,
+    dirty_rect: DirtyRect,
+    full_upload_needed: bool,
     generation: u64,
+    upload_count: u64,
+    uploaded_bytes: u64,
 }
 
 impl GlyphAtlas {
@@ -81,8 +130,11 @@ impl GlyphAtlas {
             packer: ShelfPacker::new(width, height),
             placements: HashMap::new(),
             texture: None,
-            dirty: true,
+            dirty_rect: DirtyRect::default(),
+            full_upload_needed: true,
             generation: 0,
+            upload_count: 0,
+            uploaded_bytes: 0,
         }
     }
 
@@ -101,12 +153,23 @@ impl GlyphAtlas {
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }
+    pub fn upload_count(&self) -> u64 {
+        self.upload_count
+    }
+    pub fn uploaded_bytes(&self) -> u64 {
+        self.uploaded_bytes
+    }
+    pub fn reset_upload_stats(&mut self) {
+        self.upload_count = 0;
+        self.uploaded_bytes = 0;
+    }
 
     pub fn clear(&mut self) {
         self.pixels.fill(0);
         self.packer = ShelfPacker::new(self.width, self.height);
         self.placements.clear();
-        self.dirty = true;
+        self.dirty_rect = DirtyRect::default();
+        self.full_upload_needed = true;
         self.generation = self.generation.saturating_add(1);
     }
 
@@ -163,7 +226,9 @@ impl GlyphAtlas {
             top: image.placement.top,
         };
         self.placements.insert(key, p);
-        self.dirty = true;
+        if !self.full_upload_needed {
+            self.dirty_rect.union(x, y, w, h, self.width, self.height);
+        }
         Some(p)
     }
 
@@ -201,7 +266,8 @@ impl GlyphAtlas {
             next_y: max_y.min(nh.saturating_sub(1)),
             row_h: 0,
         };
-        self.dirty = true;
+        self.dirty_rect = DirtyRect::default();
+        self.full_upload_needed = true;
         self.generation = self.generation.saturating_add(1);
         true
     }
@@ -255,6 +321,7 @@ impl GlyphAtlas {
     }
 
     pub fn sync_egui_texture(&mut self, ctx: &egui::Context) -> &TextureHandle {
+        let full_bytes = (self.width as usize) * (self.height as usize) * 4;
         if self.texture.is_none() {
             let image = ColorImage::from_rgba_unmultiplied(
                 [self.width as usize, self.height as usize],
@@ -262,8 +329,11 @@ impl GlyphAtlas {
             );
             self.texture =
                 Some(ctx.load_texture("draft_glyph_atlas", image, TextureOptions::LINEAR));
-            self.dirty = false;
-        } else if self.dirty {
+            self.full_upload_needed = false;
+            self.dirty_rect = DirtyRect::default();
+            self.upload_count = self.upload_count.saturating_add(1);
+            self.uploaded_bytes = self.uploaded_bytes.saturating_add(full_bytes as u64);
+        } else if self.full_upload_needed {
             let image = ColorImage::from_rgba_unmultiplied(
                 [self.width as usize, self.height as usize],
                 &self.pixels,
@@ -271,7 +341,32 @@ impl GlyphAtlas {
             if let Some(tex) = &mut self.texture {
                 tex.set(image, TextureOptions::LINEAR);
             }
-            self.dirty = false;
+            self.full_upload_needed = false;
+            self.dirty_rect = DirtyRect::default();
+            self.upload_count = self.upload_count.saturating_add(1);
+            self.uploaded_bytes = self.uploaded_bytes.saturating_add(full_bytes as u64);
+        } else if !self.dirty_rect.is_empty() {
+            let dr = self.dirty_rect;
+            let w = (dr.max_x - dr.min_x) as usize;
+            let h = (dr.max_y - dr.min_y) as usize;
+            let mut sub = Vec::with_capacity(w * h * 4);
+            let stride = self.width as usize * 4;
+            for row in dr.min_y as usize..dr.max_y as usize {
+                let start = row * stride + dr.min_x as usize * 4;
+                let end = start + w * 4;
+                sub.extend_from_slice(&self.pixels[start..end]);
+            }
+            let image = ColorImage::from_rgba_unmultiplied([w, h], &sub);
+            if let Some(tex) = &mut self.texture {
+                tex.set_partial(
+                    [dr.min_x as usize, dr.min_y as usize],
+                    image,
+                    TextureOptions::LINEAR,
+                );
+            }
+            self.dirty_rect = DirtyRect::default();
+            self.upload_count = self.upload_count.saturating_add(1);
+            self.uploaded_bytes = self.uploaded_bytes.saturating_add((w * h * 4) as u64);
         }
         self.texture.as_ref().expect("texture initialized")
     }

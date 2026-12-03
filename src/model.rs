@@ -479,7 +479,8 @@ impl PressureMapping {
             | ToolKind::Select
             | ToolKind::Slice
             | ToolKind::Eraser
-            | ToolKind::Text => Self {
+            | ToolKind::Text
+            | ToolKind::Math => Self {
                 width_enabled: false,
                 width_min_scale: 1.0,
                 width_max_scale: 1.0,
@@ -542,6 +543,7 @@ pub enum ToolKind {
     Slice,
     Eraser,
     Text,
+    Math,
 }
 
 impl ToolKind {
@@ -558,6 +560,7 @@ impl ToolKind {
             ToolKind::Slice => "Slice",
             ToolKind::Eraser => "Eraser",
             ToolKind::Text => "Text",
+            ToolKind::Math => "Math",
         }
     }
 
@@ -574,13 +577,14 @@ impl ToolKind {
             ToolKind::Slice => "Cut or erase vector strokes",
             ToolKind::Eraser => "Erase strokes & shapes",
             ToolKind::Text => "Create and edit text objects",
+            ToolKind::Math => "Create and edit LaTeX math",
         }
     }
 
     pub fn is_drawing_tool(self) -> bool {
         !matches!(
             self,
-            ToolKind::Select | ToolKind::Slice | ToolKind::Eraser | ToolKind::Text
+            ToolKind::Select | ToolKind::Slice | ToolKind::Eraser | ToolKind::Text | ToolKind::Math
         )
     }
 
@@ -704,6 +708,16 @@ impl ToolKind {
                 smoothing: 0.0,
                 stabilization: 0.0,
                 color: [30, 30, 30, 255],
+                pressure_mapping: PressureMapping::for_tool(self),
+                brush_params: BrushParams::for_tool(self),
+            },
+            ToolKind::Math => ToolSlot {
+                kind: self,
+                width: 2.0,
+                opacity: 1.0,
+                smoothing: 0.0,
+                stabilization: 0.0,
+                color: [0, 0, 0, 255],
                 pressure_mapping: PressureMapping::for_tool(self),
                 brush_params: BrushParams::for_tool(self),
             },
@@ -914,6 +928,7 @@ pub enum SceneObjectRef {
     Shape(u64),
     Image(u64),
     Text(u64),
+    Math(u64),
 }
 
 impl SceneObjectRef {
@@ -923,7 +938,8 @@ impl SceneObjectRef {
             SceneObjectRef::Stroke(id)
             | SceneObjectRef::Shape(id)
             | SceneObjectRef::Image(id)
-            | SceneObjectRef::Text(id) => id,
+            | SceneObjectRef::Text(id)
+            | SceneObjectRef::Math(id) => id,
         }
     }
 }
@@ -1009,6 +1025,11 @@ pub struct TextObject {
     /// Height in world units (auto-grown for bounded text; retained for compatibility).
     #[serde(default = "TextObject::default_box_height")]
     pub box_height: f32,
+    /// Cached local-space bounds measured from the actual text layout, stored as
+    /// `[min_x, min_y, width, height]` at zoom 1.0. `None` falls back to a conservative
+    /// content estimate in [`TextObject::local_bounds`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_bounds: Option<[f32; 4]>,
     /// Base typography applied to text unless overridden by spans.
     #[serde(default)]
     pub typography: crate::text::TypographyStyle,
@@ -1021,6 +1042,78 @@ pub struct TextObject {
     pub visible: bool,
     #[serde(default)]
     pub locked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MathDisplayMode {
+    Inline,
+    Display,
+}
+impl Default for MathDisplayMode {
+    fn default() -> Self {
+        Self::Display
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MathObject {
+    pub id: u64,
+    #[serde(default)]
+    pub latex: String,
+    #[serde(default = "MathObject::default_transform")]
+    pub transform: crate::shapes::Transform,
+    #[serde(default)]
+    pub display: MathDisplayMode,
+    #[serde(default = "MathObject::default_color")]
+    pub color: [u8; 4],
+    #[serde(default = "default_one")]
+    pub opacity: f32,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+impl MathObject {
+    fn default_transform() -> crate::shapes::Transform {
+        crate::shapes::Transform::default()
+    }
+    fn default_color() -> [u8; 4] {
+        [0, 0, 0, 255]
+    }
+
+    pub fn new(id: u64, position: Pos2) -> Self {
+        Self {
+            id,
+            latex: "x^2 + y^2".to_string(),
+            transform: crate::shapes::Transform::from_position(position),
+            display: MathDisplayMode::Display,
+            color: Self::default_color(),
+            opacity: 1.0,
+            visible: true,
+            locked: false,
+        }
+    }
+
+    pub fn normalize_loaded(&mut self) {
+        self.transform.normalize();
+        self.opacity = if self.opacity.is_finite() {
+            self.opacity.clamp(0.01, 1.0)
+        } else {
+            1.0
+        };
+        if !matches!(
+            self.display,
+            MathDisplayMode::Inline | MathDisplayMode::Display
+        ) {
+            self.display = MathDisplayMode::Display;
+        }
+    }
+
+    pub fn translate(&mut self, delta: Vec2) {
+        self.transform.position[0] += delta.x;
+        self.transform.position[1] += delta.y;
+    }
 }
 
 impl TextObject {
@@ -1047,6 +1140,7 @@ impl TextObject {
             box_mode: TextBoxMode::Point,
             box_width: Self::default_box_width(),
             box_height: Self::default_box_height(),
+            measured_bounds: None,
             typography: crate::text::TypographyStyle::default(),
             color: Self::default_color(),
             opacity: 1.0,
@@ -1073,6 +1167,11 @@ impl TextObject {
             Self::default_box_height()
         };
         self.typography.sanitize_in_place();
+        if let Some(b) = self.measured_bounds {
+            if !b.iter().all(|v| v.is_finite()) || b[2] <= 0.0 || b[3] <= 0.0 {
+                self.measured_bounds = None;
+            }
+        }
         if self.spans.is_empty() && !self.text.is_empty() {
             self.spans.push(TextSpan::plain(self.text.clone()));
         }
@@ -1100,15 +1199,91 @@ impl TextObject {
         if !text.is_empty() {
             self.spans.push(TextSpan::plain(text));
         }
+        // The previous measurement no longer describes this content.
+        self.measured_bounds = None;
     }
 
-    /// Approximate local-space bounds for hit-testing/selection before layout is available.
-    pub fn local_bounds(&self) -> Rect {
-        let w = self.box_width.max(20.0);
-        let h = self
-            .box_height
-            .max(self.typography.font_size_px * self.typography.line_height);
+    /// Store bounds measured from the real text layout (local space, zoom 1.0).
+    pub fn set_measured_bounds(&mut self, bounds: Rect) {
+        let b = [bounds.min.x, bounds.min.y, bounds.width(), bounds.height()];
+        if b.iter().all(|v| v.is_finite()) && b[2] > 0.0 && b[3] > 0.0 {
+            self.measured_bounds = Some(b);
+        }
+    }
+
+    pub fn clear_measured_bounds(&mut self) {
+        self.measured_bounds = None;
+    }
+
+    /// Conservative local-space estimate used before a real layout measurement exists.
+    fn estimated_local_bounds(&self) -> Rect {
+        let font_size = self.typography.font_size_px.max(1.0);
+        let line_h = (font_size * self.typography.line_height).max(font_size);
+        let text = self.plain_text();
+        let line_count = text.lines().count().max(1) as f32;
+        let longest_chars = text
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0) as f32;
+        // 1.0 em per character plus 2 em of padding is conservative for Latin, Arabic and CJK.
+        let content_w = longest_chars * font_size + font_size * 2.0;
+        let content_h = line_count * line_h + font_size;
+
+        let (w, h) = if matches!(self.box_mode, TextBoxMode::Bounded) {
+            let box_w = self.box_width.max(20.0);
+            let chars_per_line = (box_w / font_size).floor().max(1.0);
+            let wrapped_lines: f32 = text
+                .lines()
+                .map(|line| ((line.chars().count() as f32 / chars_per_line).ceil()).max(1.0))
+                .sum();
+            let wrapped_h = wrapped_lines.max(1.0) * line_h + font_size;
+            (box_w, self.box_height.max(wrapped_h))
+        } else {
+            (content_w.max(20.0), content_h.max(line_h))
+        };
+
         Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(w, h))
+    }
+
+    /// Local-space bounds used for hit-testing and selection.
+    ///
+    /// Uses bounds measured from the actual text layout when available; otherwise falls
+    /// back to a content-aware estimate (never the old fixed 320x64 box).
+    pub fn local_bounds(&self) -> Rect {
+        if let Some(b) = self.measured_bounds {
+            let r = Rect::from_min_size(Pos2::new(b[0], b[1]), egui::vec2(b[2], b[3]));
+            if r.is_finite() && r.width() > 0.0 && r.height() > 0.0 {
+                return r;
+            }
+        }
+        self.estimated_local_bounds()
+    }
+
+    /// Conservative world-space bounds for viewport culling, computed WITHOUT text shaping.
+    ///
+    /// Point-mode text has no declared box, so content extents are estimated from the plain text
+    /// (longest line length at the current font size, line count at the current line height).
+    /// Bounded text uses its declared width and grows the height to cover wrapped lines.
+    /// The estimate is deliberately generous: culling must never drop visible glyphs.
+    pub fn cull_bounds(&self) -> Rect {
+        let local = self.estimated_local_bounds();
+        let corners = [
+            Pos2::new(local.min.x, local.min.y),
+            Pos2::new(local.max.x, local.min.y),
+            Pos2::new(local.max.x, local.max.y),
+            Pos2::new(local.min.x, local.max.y),
+        ];
+        let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
+        let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for c in corners {
+            let p = self.transform.local_to_world(c);
+            min.x = min.x.min(p.x);
+            min.y = min.y.min(p.y);
+            max.x = max.x.max(p.x);
+            max.y = max.y.max(p.y);
+        }
+        Rect::from_min_max(min, max)
     }
 
     pub fn world_bounds(&self) -> Rect {
@@ -1163,9 +1338,12 @@ pub struct Layer {
     /// Editable text objects.
     #[serde(default)]
     pub texts: Vec<TextObject>,
+    /// Editable LaTeX math objects.
+    #[serde(default)]
+    pub maths: Vec<MathObject>,
     /// Optional explicit back-to-front unified z-order across all object types in this layer.
     ///
-    /// When empty (default / legacy documents), canonical order is `strokes -> shapes -> images -> texts`
+    /// When empty (default / legacy documents), canonical order is `strokes -> shapes -> images -> texts -> maths`
     /// with zero per-frame sorting or memory overhead. Once populated via reordering or interleaved
     /// insertion, every renderer (GPU + CPU), hit-tester, SVG exporter, and copy/duplicate path
     /// honors this exact sequence.
@@ -1185,13 +1363,18 @@ impl Layer {
             shapes: Vec::new(),
             images: Vec::new(),
             texts: Vec::new(),
+            maths: Vec::new(),
             z_order: Vec::new(),
         }
     }
 
     #[allow(dead_code)]
     pub fn object_count(&self) -> usize {
-        self.strokes.len() + self.shapes.len() + self.images.len() + self.texts.len()
+        self.strokes.len()
+            + self.shapes.len()
+            + self.images.len()
+            + self.texts.len()
+            + self.maths.len()
     }
 
     #[allow(dead_code)]
@@ -1205,7 +1388,7 @@ impl Layer {
         !self.z_order.is_empty()
     }
 
-    /// Populate `z_order` from canonical `strokes -> shapes -> images -> texts` if not yet populated.
+    /// Populate `z_order` from canonical `strokes -> shapes -> images -> texts -> maths` if not yet populated.
     pub fn ensure_z_order_populated(&mut self) {
         if !self.z_order.is_empty() {
             self.sync_z_order();
@@ -1223,6 +1406,9 @@ impl Layer {
         }
         for t in &self.texts {
             self.z_order.push(SceneObjectRef::Text(t.id));
+        }
+        for m in &self.maths {
+            self.z_order.push(SceneObjectRef::Math(m.id));
         }
     }
 
@@ -1246,6 +1432,9 @@ impl Layer {
         }
         for t in &self.texts {
             live.insert(SceneObjectRef::Text(t.id));
+        }
+        for m in &self.maths {
+            live.insert(SceneObjectRef::Math(m.id));
         }
 
         let mut seen: HashSet<SceneObjectRef> = HashSet::with_capacity(live.len());
@@ -1275,6 +1464,12 @@ impl Layer {
                 self.z_order.push(r);
             }
         }
+        for m in &self.maths {
+            let r = SceneObjectRef::Math(m.id);
+            if seen.insert(r) {
+                self.z_order.push(r);
+            }
+        }
     }
 
     /// Return the resolved back-to-front z-order sequence (canonical when `z_order` is empty).
@@ -1295,6 +1490,9 @@ impl Layer {
         }
         for t in &self.texts {
             out.push(SceneObjectRef::Text(t.id));
+        }
+        for m in &self.maths {
+            out.push(SceneObjectRef::Math(m.id));
         }
         out
     }
@@ -1335,6 +1533,14 @@ impl Layer {
         }
     }
 
+    pub fn push_math(&mut self, math: MathObject) {
+        let id = math.id;
+        self.maths.push(math);
+        if !self.z_order.is_empty() {
+            self.z_order.push(SceneObjectRef::Math(id));
+        }
+    }
+
     /// Remove specific objects from `z_order` (no-op if `z_order` is empty).
     pub fn remove_from_z_order(&mut self, removed: &std::collections::HashSet<SceneObjectRef>) {
         if !self.z_order.is_empty() {
@@ -1370,7 +1576,9 @@ impl Layer {
                         next.push(item);
                     }
                 }
-                SceneObjectRef::Image(_) | SceneObjectRef::Text(_) => next.push(item),
+                SceneObjectRef::Image(_) | SceneObjectRef::Text(_) | SceneObjectRef::Math(_) => {
+                    next.push(item)
+                }
             }
         }
         self.z_order = next;
@@ -1767,6 +1975,9 @@ impl Document {
             for t in &layer.texts {
                 max_id = max_id.max(t.id);
             }
+            for m in &layer.maths {
+                max_id = max_id.max(m.id);
+            }
         }
         if self.next_id <= max_id {
             self.next_id = max_id + 1;
@@ -1794,6 +2005,9 @@ impl Document {
             }
             for text in &mut layer.texts {
                 text.normalize_loaded();
+            }
+            for math in &mut layer.maths {
+                math.normalize_loaded();
             }
             layer.sync_z_order();
         }
@@ -1823,8 +2037,17 @@ impl Document {
     }
 
     #[allow(dead_code)]
+    pub fn total_maths(&self) -> usize {
+        self.layers.iter().map(|l| l.maths.len()).sum()
+    }
+
+    #[allow(dead_code)]
     pub fn total_objects(&self) -> usize {
-        self.total_strokes() + self.total_shapes() + self.total_images() + self.total_texts()
+        self.total_strokes()
+            + self.total_shapes()
+            + self.total_images()
+            + self.total_texts()
+            + self.total_maths()
     }
 
     /// Count image objects whose asset reference cannot be resolved (corrupt/hand-edited docs).
@@ -1844,6 +2067,33 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_cull_bounds_are_conservative_for_point_bounded_and_transformed_text() {
+        let mut point = TextObject::new(1, Pos2::new(100.0, 200.0));
+        point.set_plain_text("Hello\nA much wider line of text");
+        let point_bounds = point.cull_bounds();
+        assert!(point_bounds.contains(Pos2::new(100.0, 200.0)));
+        assert!(point_bounds.width() > point.typography.font_size_px);
+        assert!(point_bounds.height() > point.typography.font_size_px);
+
+        // Rotation and scale must widen the world AABB without losing the text origin.
+        point.transform.rotation = std::f32::consts::FRAC_PI_4;
+        point.transform.scale = [2.0, 2.0];
+        let transformed = point.cull_bounds();
+        assert!(transformed.width() > point_bounds.width());
+        assert!(transformed.contains(point.transform.local_to_world(Pos2::new(10.0, 10.0))));
+
+        // Bounded text must grow vertically to cover wrapped content beyond its declared box.
+        let mut bounded = TextObject::new(2, Pos2::ZERO);
+        bounded.box_mode = TextBoxMode::Bounded;
+        bounded.box_width = 120.0;
+        bounded.box_height = 32.0;
+        bounded.set_plain_text("wrapping ".repeat(200));
+        let bounded_bounds = bounded.cull_bounds();
+        assert!(bounded_bounds.height() > bounded.box_height);
+        assert!(bounded_bounds.width() >= 120.0);
+    }
 
     #[test]
     fn legacy_v1_document_deserializes_cleanly() {
@@ -2121,5 +2371,71 @@ mod tests {
         }
         let next_alloc = decoded.alloc_id();
         assert!(all_ids.insert(next_alloc));
+    }
+
+    #[test]
+    fn math_object_roundtrip_and_normalization() {
+        let mut m = MathObject::new(42, egui::Pos2::new(10.0, 20.0));
+        m.latex = "\\frac{a}{b}".to_string();
+        m.display = MathDisplayMode::Inline;
+        m.color = [10, 20, 30, 255];
+        m.opacity = 0.5;
+        m.normalize_loaded();
+        let j = serde_json::to_string(&m).unwrap();
+        let mut back: MathObject = serde_json::from_str(&j).unwrap();
+        back.normalize_loaded();
+        assert_eq!(back.id, 42);
+        assert_eq!(back.latex, "\\frac{a}{b}");
+        assert_eq!(back.display, MathDisplayMode::Inline);
+        assert_eq!(back.color, [10, 20, 30, 255]);
+        assert!((back.opacity - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn document_with_math_backward_compat_and_stable_ids() {
+        let legacy_json = r#"{
+            "id":"d1","title":"t","camera":{"center":[0.0,0.0],"zoom":1.0},
+            "settings":{"paper":"DraftingPaper","grid":"Dot","grid_spacing":32.0,"snap_to_grid":false,"show_measurements":true,"unit":"Millimeters"},
+            "layers":[{"id":1,"name":"L1","visible":true,"locked":false,"opacity":1.0,"strokes":[],"shapes":[],"images":[],"texts":[]}],
+            "active_layer":0,"next_id":10
+        }"#;
+        let mut doc: Document = serde_json::from_str(legacy_json).unwrap();
+        doc.normalize_loaded();
+        assert_eq!(doc.total_maths(), 0);
+        doc.ensure_next_id_valid();
+        let id = doc.alloc_id();
+        doc.layers[0].push_math(MathObject::new(id, egui::Pos2::new(1.0, 2.0)));
+        doc.normalize_loaded();
+        assert_eq!(doc.total_maths(), 1);
+        assert_eq!(doc.layers[0].maths[0].id, id);
+        let j = serde_json::to_string(&doc).unwrap();
+        let mut doc2: Document = serde_json::from_str(&j).unwrap();
+        doc2.normalize_loaded();
+        assert_eq!(doc2.total_maths(), 1);
+        assert_eq!(doc2.layers[0].maths[0].latex, "x^2 + y^2");
+    }
+
+    #[test]
+    fn math_z_order_is_unified() {
+        let mut layer = Layer::new(1, "L");
+        layer.strokes.push(Stroke {
+            id: 1,
+            tool: ToolKind::Pen,
+            color: [0, 0, 0, 255],
+            width: 2.0,
+            opacity: 1.0,
+            smoothing: 0.0,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::default(),
+            brush_params: BrushParams::default(),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: Vec::new(),
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        });
+        layer.push_math(MathObject::new(2, egui::Pos2::new(0.0, 0.0)));
+        layer.ensure_z_order_populated();
+        let z = layer.resolved_z_order();
+        assert_eq!(z, vec![SceneObjectRef::Stroke(1), SceneObjectRef::Math(2)]);
     }
 }

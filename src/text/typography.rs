@@ -79,7 +79,7 @@ fn default_line_height() -> f32 {
 impl Default for TypographyStyle {
     fn default() -> Self {
         Self {
-            font_family: "sans-serif".to_string(),
+            font_family: "IBM Plex Sans".to_string(),
             font_style: FontStyleSetting::Normal,
             weight: 400,
             font_size_px: 24.0,
@@ -97,7 +97,7 @@ impl Default for TypographyStyle {
 impl TypographyStyle {
     pub fn sanitize_in_place(&mut self) {
         if self.font_family.trim().is_empty() {
-            self.font_family = "sans-serif".to_string();
+            self.font_family = "IBM Plex Sans".to_string();
         }
         self.weight = self.weight.clamp(1, 1000);
         if !self.font_size_px.is_finite() || self.font_size_px <= 0.0 {

@@ -666,6 +666,56 @@ pub(crate) fn write_svg_stroke(svg: &mut String, stroke: &crate::model::Stroke) 
     }
 }
 
+pub(crate) fn write_svg_math(svg: &mut String, math: &crate::model::MathObject) {
+    let display = matches!(math.display, crate::model::MathDisplayMode::Display);
+    let color =
+        egui::Color32::from_rgba_unmultiplied(math.color[0], math.color[1], math.color[2], 255);
+    let t = math.transform;
+    let opacity = math.opacity.clamp(0.01, 1.0);
+    let dl = match crate::math_poc::layout_latex(&math.latex, display, color) {
+        Ok(dl) => dl,
+        Err(e) => {
+            let msg = e
+                .message
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            svg.push_str(&format!(
+                "  <!-- Invalid math export: {} -->\n  <text x=\"{:.3}\" y=\"{:.3}\" fill=\"#cc0000\" font-size=\"12\">Invalid LaTeX</text>\n",
+                msg, t.position[0], t.position[1]
+            ));
+            return;
+        }
+    };
+    let px_per_em = 48.0_f32;
+    svg.push_str(&format!(
+        "  <g transform=\"translate({:.3} {:.3}) rotate({:.3}) scale({:.3} {:.3})\" opacity=\"{:.3}\">\n",
+        t.position[0],
+        t.position[1],
+        t.rotation.to_degrees(),
+        t.scale[0],
+        t.scale[1],
+        opacity
+    ));
+    svg.push_str(&format!(
+        "    <g transform=\"scale({px_per_em:.3} {px_per_em:.3})\">\n"
+    ));
+    let inner = crate::math_poc::drawlist_to_svg(&dl, px_per_em);
+    if let Some(start_g) = inner.find("<g fill-rule=\"nonzero\">") {
+        if let Some(end_g) = inner.rfind("</g>") {
+            let body = &inner[start_g..end_g + 4];
+            for line in body.lines() {
+                svg.push_str("    ");
+                svg.push_str(line);
+                svg.push('\n');
+            }
+        }
+    } else {
+        svg.push_str("    <!-- Empty math drawlist -->\n");
+    }
+    svg.push_str("    </g>\n  </g>\n");
+}
+
 pub(crate) fn write_svg_text(svg: &mut String, text: &crate::model::TextObject) {
     use crate::text::{FontStyleSetting, TextAlign, TextDirection};
     let (tx, ty) = (text.transform.position[0], text.transform.position[1]);
@@ -682,12 +732,28 @@ pub(crate) fn write_svg_text(svg: &mut String, text: &crate::model::TextObject) 
     ));
     let base = &text.typography;
     if !base.font_family.trim().is_empty() {
-        attrs.push_str(&format!(
-            " font-family=\"{}\"",
-            base.font_family
-                .replace('&', "&amp;")
-                .replace('"', "&quot;")
-        ));
+        let primary = base.font_family.trim();
+        let mut families: Vec<String> = vec![primary.to_string()];
+        let primary_lower = primary.to_ascii_lowercase();
+        if primary_lower.contains("ibm plex sans") && !primary_lower.contains("arabic") {
+            families.push("IBM Plex Sans Arabic".to_string());
+        }
+        if !primary_lower.contains("sans-serif") {
+            families.push("sans-serif".to_string());
+        }
+        let ff = families
+            .into_iter()
+            .map(|f| {
+                let escaped = f.replace('&', "&amp;").replace('"', "&quot;");
+                if escaped.contains(' ') {
+                    format!("'{}'", escaped)
+                } else {
+                    escaped
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        attrs.push_str(&format!(" font-family=\"{}\" ", ff.replace('"', "&quot;")));
     }
     attrs.push_str(&format!(" font-size=\"{:.2}\"", base.font_size_px));
     if base.weight >= 600 {
@@ -853,7 +919,8 @@ pub fn render_svg_string(doc: &Document) -> String {
             || (layer.strokes.is_empty()
                 && layer.shapes.is_empty()
                 && layer.images.is_empty()
-                && layer.texts.is_empty())
+                && layer.texts.is_empty()
+                && layer.maths.is_empty())
         {
             continue;
         }
@@ -900,6 +967,11 @@ pub fn render_svg_string(doc: &Document) -> String {
                             write_svg_text(&mut svg, text);
                         }
                     }
+                    crate::model::SceneObjectRef::Math(id) => {
+                        if let Some(math) = layer.maths.iter().find(|m| m.id == id) {
+                            write_svg_math(&mut svg, math);
+                        }
+                    }
                 }
             }
         } else {
@@ -929,6 +1001,9 @@ pub fn render_svg_string(doc: &Document) -> String {
             }
             for text in &layer.texts {
                 write_svg_text(&mut svg, text);
+            }
+            for math in &layer.maths {
+                write_svg_math(&mut svg, math);
             }
         }
         svg.push_str("  </g>\n");
@@ -1422,5 +1497,22 @@ mod tests {
         doc.layers[0].strokes[0].render_cache.clear();
         let svg_uncached = render_svg_string(&doc);
         assert_eq!(svg_canonical, svg_uncached);
+    }
+
+    #[test]
+    fn svg_export_includes_math_object() {
+        let mut doc = Document::new_blank("m", "Math");
+        let mut m = crate::model::MathObject::new(99, egui::Pos2::new(10.0, 20.0));
+        m.latex = "x^2".to_string();
+        m.color = [10, 20, 30, 255];
+        m.opacity = 0.7;
+        doc.layers[0].push_math(m);
+        let svg = render_svg_string(&doc);
+        assert!(svg.contains("<g"), "svg should contain groups");
+        assert!(svg.contains("opacity"), "math opacity should be exported");
+        assert!(
+            svg.contains("<path") || svg.contains("<g fill-rule"),
+            "math should export vector content"
+        );
     }
 }
