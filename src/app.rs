@@ -54,9 +54,10 @@ use crate::starter::{
 use crate::theme::Theme;
 use crate::ui::{
     draw_bottom_bar, draw_brush_dynamics_popover, draw_color_wheel_popover, draw_gallery_overlay,
-    draw_layers_drawer, draw_settings_popover, draw_shape_picker_popover, draw_tool_wheel,
-    draw_top_left_bar, draw_top_right_bar, SelectedImageInspector, SelectedShapeInspector,
-    SelectionSummary, ShapeColorTarget, TabletDiagnostics, TopBarState, UiAction,
+    draw_layers_drawer, draw_math_editor_popover, draw_settings_popover, draw_shape_picker_popover,
+    draw_tool_wheel, draw_top_left_bar, draw_top_right_bar, MathEditorUiState,
+    SelectedImageInspector, SelectedShapeInspector, SelectionSummary, ShapeColorTarget,
+    TabletDiagnostics, TopBarState, UiAction,
 };
 use cosmic_text::Edit;
 use egui::{
@@ -89,6 +90,18 @@ struct SelectedTransformSnapshot {
     strokes: Vec<(usize, usize, Vec<StrokePoint>)>,
     images: Vec<(usize, usize, Transform)>,
     texts: Vec<(usize, usize, crate::shapes::Transform, f32, f32)>, // (layer, idx, transform, box_w, box_h)
+    maths: Vec<(usize, usize, crate::shapes::Transform)>,
+}
+
+/// Per-layer ID-to-index lookup for the explicit z-order render path.
+///
+/// Rebuilt only when the document's object identity/order changes (structure revision) or the
+/// layer id/count changes, never per visible object or per frame.
+#[derive(Default)]
+struct LayerRenderIndex {
+    layer_id: u64,
+    object_count: usize,
+    indices: HashMap<SceneObjectRef, usize>,
 }
 
 /// Fully decoded image ready to be inserted into the active document (worker -> app channel).
@@ -298,12 +311,25 @@ struct TextEditState {
     mode: TextEditMode,
     drag_start_world: Option<Pos2>,
     box_width_world: f32,
+    /// True while a mouse drag is extending a selection inside the active editor.
+    drag_selecting: bool,
+}
+
+#[derive(Debug, Clone)]
+struct MathEditState {
+    layer_idx: usize,
+    math_id: u64,
+    latex: String,
+    original_latex: String,
+    last_valid_latex: String,
+    error: Option<String>,
+    is_new: bool,
 }
 
 pub struct DraftStudioApp {
     docs: Vec<Document>,
     active_doc: usize,
-    tools: [ToolSlot; 11],
+    tools: [ToolSlot; 12],
     active_tool: usize,
     ui_theme: UiTheme,
 
@@ -361,17 +387,28 @@ pub struct DraftStudioApp {
     /// Last canvas viewport in screen points (used for import placement + fit).
     last_canvas_viewport: Rect,
     grid_cache: CanvasGridCache,
+    /// General visual/content revision. Invalidates UI caches that depend on any scene content.
     scene_revision: u64,
-    /// Cached `(scene_revision, zoom_tier_bits, cam_bucket_x, cam_bucket_y)` to skip full-doc LOD scans
+    /// Stroke-only geometry revision. This is the sole owner of the static stroke VBO cache.
+    stroke_revision: u64,
+    /// Object identity/order revision. Invalidates the per-layer z-order ID lookup cache.
+    structure_revision: u64,
+    /// Cached `(stroke_revision, zoom_tier_bits, cam_bucket_x, cam_bucket_y)` to skip full-doc LOD scans
     /// during static-camera frames and live drawing.
     last_lod_scan_key: (u64, u32, i32, i32),
     /// Per-layer cached flag indicating whether the layer contains any non-GPU strokes (`FilledStroke`).
     /// When false and no selection overlays are active, the entire layer submits in O(1) without scanning strokes.
     layer_has_non_gpu: Vec<bool>,
     layer_run_cache_rev: u64,
+    /// Per-layer ID-to-index maps for the custom z-order render path.
+    layer_render_indices: Vec<LayerRenderIndex>,
+    layer_render_indices_revision: u64,
+    layer_render_indices_doc: usize,
     /// Phase 3 font discovery, shaping, layout, and glyph atlas infrastructure.
     text_engine: crate::text::TextEngine,
     text_edit: Option<TextEditState>,
+    math_edit: Option<MathEditState>,
+    math_layout_cache: HashMap<(String, bool, [u8; 4]), crate::math_poc::MathDrawList>,
 
     // Unified mixed selection (strokes + vector shapes)
     selected_objects: HashSet<SceneObjectRef>,
@@ -408,6 +445,30 @@ pub struct DraftStudioApp {
     screenshot_frames: u32,
     screenshot_requested: bool,
     screenshot_saved: bool,
+}
+
+fn math_world_bounds(m: &crate::model::MathObject) -> Rect {
+    let display = matches!(m.display, crate::model::MathDisplayMode::Display);
+    let color = Color32::from_rgba_unmultiplied(m.color[0], m.color[1], m.color[2], 255);
+    match crate::math_poc::layout_latex(&m.latex, display, color) {
+        Ok(dl) => {
+            let b = dl.bounds_em;
+            let p0 = m
+                .transform
+                .local_to_world(Pos2::new(b.min_x * 48.0, -b.max_y * 48.0));
+            let p1 = m
+                .transform
+                .local_to_world(Pos2::new(b.max_x * 48.0, -b.min_y * 48.0));
+            Rect::from_min_max(
+                Pos2::new(p0.x.min(p1.x), p0.y.min(p1.y)),
+                Pos2::new(p0.x.max(p1.x), p0.y.max(p1.y)),
+            )
+        }
+        Err(_) => {
+            let p = m.transform.pos();
+            Rect::from_min_size(p, egui::vec2(80.0, 24.0))
+        }
+    }
 }
 
 impl DraftStudioApp {
@@ -487,6 +548,7 @@ impl DraftStudioApp {
             ToolKind::Slice.default_slot(),
             ToolKind::Eraser.default_slot(),
             ToolKind::Text.default_slot(),
+            ToolKind::Math.default_slot(),
         ];
         if screenshot_path.is_none() {
             if let Some(saved) = load_brush_slots() {
@@ -657,7 +719,7 @@ impl DraftStudioApp {
             });
         let (image_import_tx, image_import_rx) = mpsc::channel();
 
-        Self {
+        let mut app = Self {
             docs,
             active_doc: 0,
             tools,
@@ -717,11 +779,18 @@ impl DraftStudioApp {
             last_canvas_viewport: egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0)),
             grid_cache: CanvasGridCache::default(),
             scene_revision: 1,
+            stroke_revision: 1,
+            structure_revision: 1,
             last_lod_scan_key: (0, 0, i32::MIN, i32::MIN),
             layer_has_non_gpu: Vec::new(),
             layer_run_cache_rev: 0,
+            layer_render_indices: Vec::new(),
+            layer_render_indices_revision: 0,
+            layer_render_indices_doc: usize::MAX,
             text_engine: crate::text::TextEngine::new(),
             text_edit: None,
+            math_edit: None,
+            math_layout_cache: HashMap::new(),
             selected_objects,
             selected_vertex,
             select_drag: SelectDrag::None,
@@ -746,7 +815,10 @@ impl DraftStudioApp {
             screenshot_frames: 0,
             screenshot_requested: false,
             screenshot_saved: false,
-        }
+        };
+        // Loaded documents may not carry measured text bounds yet.
+        app.refresh_all_text_bounds();
+        app
     }
 
     fn doc(&self) -> &Document {
@@ -761,13 +833,121 @@ impl DraftStudioApp {
         self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
     }
 
+    /// General visual/content revision. Used by caches that depend on any scene content.
     #[inline]
-    fn mark_scene_dirty(&mut self) {
+    fn mark_visual_dirty(&mut self) {
         self.scene_revision = self.scene_revision.wrapping_add(1);
     }
 
+    /// Stroke geometry changed. Only this revision owns the static stroke VBO cache.
+    #[inline]
+    fn mark_stroke_dirty(&mut self) {
+        self.scene_revision = self.scene_revision.wrapping_add(1);
+        self.stroke_revision = self.stroke_revision.wrapping_add(1);
+    }
+
+    /// Object identity or order changed. Invalidates z-order ID lookup maps.
+    #[inline]
+    fn mark_structure_dirty(&mut self) {
+        self.scene_revision = self.scene_revision.wrapping_add(1);
+        self.structure_revision = self.structure_revision.wrapping_add(1);
+    }
+
+    /// Conservative full invalidation. Use only when the change may affect stroke geometry,
+    /// object identity/order, and visual content together (undo/redo, document swap, eraser).
+    #[inline]
+    fn mark_scene_dirty(&mut self) {
+        self.scene_revision = self.scene_revision.wrapping_add(1);
+        self.stroke_revision = self.stroke_revision.wrapping_add(1);
+        self.structure_revision = self.structure_revision.wrapping_add(1);
+    }
+
+    /// Rebuild the per-layer ID-to-index maps only when object identity/order changed.
+    fn ensure_layer_render_indices(&mut self) {
+        let doc_idx = self.active_doc;
+        let revision = self.structure_revision;
+        let layers = &self.docs[doc_idx].layers;
+        let reusable = self.layer_render_indices_doc == doc_idx
+            && self.layer_render_indices_revision == revision
+            && self.layer_render_indices.len() == layers.len()
+            && self
+                .layer_render_indices
+                .iter()
+                .zip(layers.iter())
+                .all(|(cached, layer)| {
+                    cached.layer_id == layer.id && cached.object_count == layer.object_count()
+                });
+        if reusable {
+            return;
+        }
+
+        self.layer_render_indices.clear();
+        self.layer_render_indices.reserve(layers.len());
+        for layer in layers {
+            let mut indices = HashMap::with_capacity(layer.object_count());
+            for (i, s) in layer.strokes.iter().enumerate() {
+                indices.entry(SceneObjectRef::Stroke(s.id)).or_insert(i);
+            }
+            for (i, sh) in layer.shapes.iter().enumerate() {
+                indices.entry(SceneObjectRef::Shape(sh.id)).or_insert(i);
+            }
+            for (i, im) in layer.images.iter().enumerate() {
+                indices.entry(SceneObjectRef::Image(im.id)).or_insert(i);
+            }
+            for (i, t) in layer.texts.iter().enumerate() {
+                indices.entry(SceneObjectRef::Text(t.id)).or_insert(i);
+            }
+            for (i, m) in layer.maths.iter().enumerate() {
+                indices.entry(SceneObjectRef::Math(m.id)).or_insert(i);
+            }
+            self.layer_render_indices.push(LayerRenderIndex {
+                layer_id: layer.id,
+                object_count: layer.object_count(),
+                indices,
+            });
+        }
+        self.layer_render_indices_doc = doc_idx;
+        self.layer_render_indices_revision = revision;
+    }
+
+    /// Resolve an object reference to its index within its type's vector.
+    ///
+    /// Uses the cached per-layer map and validates that the mapped slot still holds the requested
+    /// id (defensive against any missed structure invalidation). Falls back to a linear scan only
+    /// on a genuine cache miss, never once per visible object.
+    #[inline]
+    fn layer_object_index(
+        &self,
+        layer_idx: usize,
+        obj: SceneObjectRef,
+        layer: &Layer,
+    ) -> Option<usize> {
+        let cached = self
+            .layer_render_indices
+            .get(layer_idx)
+            .and_then(|m| m.indices.get(&obj).copied())
+            .filter(|&idx| match obj {
+                SceneObjectRef::Stroke(id) => layer.strokes.get(idx).is_some_and(|o| o.id == id),
+                SceneObjectRef::Shape(id) => layer.shapes.get(idx).is_some_and(|o| o.id == id),
+                SceneObjectRef::Image(id) => layer.images.get(idx).is_some_and(|o| o.id == id),
+                SceneObjectRef::Text(id) => layer.texts.get(idx).is_some_and(|o| o.id == id),
+                SceneObjectRef::Math(id) => layer.maths.get(idx).is_some_and(|o| o.id == id),
+            });
+        if cached.is_some() {
+            return cached;
+        }
+        match obj {
+            SceneObjectRef::Stroke(id) => layer.strokes.iter().position(|o| o.id == id),
+            SceneObjectRef::Shape(id) => layer.shapes.iter().position(|o| o.id == id),
+            SceneObjectRef::Image(id) => layer.images.iter().position(|o| o.id == id),
+            SceneObjectRef::Text(id) => layer.texts.iter().position(|o| o.id == id),
+            SceneObjectRef::Math(id) => layer.maths.iter().position(|o| o.id == id),
+        }
+    }
+
     fn push_undo(&mut self) {
-        self.mark_scene_dirty();
+        // Taking a snapshot does not change the document yet; do not invalidate stroke geometry.
+        self.mark_visual_dirty();
         let snapshot = UndoSnapshot {
             layers: self.doc().layers.clone(),
             selected: self.selected_objects.clone(),
@@ -957,7 +1137,8 @@ impl DraftStudioApp {
             }
         }
         if changed {
-            self.mark_scene_dirty();
+            // Reordering changes identity order only; stroke vertices are untouched.
+            self.mark_structure_dirty();
         } else {
             // No-op reorder: drop the undo snapshot we just pushed.
             self.undo_stack.pop();
@@ -1114,7 +1295,8 @@ impl DraftStudioApp {
         self.selected_objects
             .insert(SceneObjectRef::Image(image_id));
         self.selected_vertex = None;
-        self.mark_scene_dirty();
+        // Image insertion changes object identity/z-order only, not stroke geometry.
+        self.mark_structure_dirty();
         Some(image_id)
     }
 
@@ -1334,9 +1516,21 @@ impl DraftStudioApp {
                                 }
                             }
                         }
+                        SceneObjectRef::Math(id) => {
+                            if let Some(m) = layer.maths.iter().find(|m| m.id == id) {
+                                if math_world_bounds(m).expand(tol).contains(wp) {
+                                    return Some(obj);
+                                }
+                            }
+                        }
                     }
                 }
             } else {
+                for m in layer.maths.iter().rev() {
+                    if math_world_bounds(m).expand(tol).contains(wp) {
+                        return Some(SceneObjectRef::Math(m.id));
+                    }
+                }
                 for t in layer.texts.iter().rev() {
                     if t.world_bounds().expand(tol).contains(wp) {
                         return Some(SceneObjectRef::Text(t.id));
@@ -1400,12 +1594,23 @@ impl DraftStudioApp {
                             .find(|t| t.id == id)
                             .map(|t| t.world_bounds().expand(tol).contains(wp))
                             .unwrap_or(false),
+                        SceneObjectRef::Math(id) => layer
+                            .maths
+                            .iter()
+                            .find(|m| m.id == id)
+                            .map(|m| math_world_bounds(m).expand(tol).contains(wp))
+                            .unwrap_or(false),
                     };
                     if hit {
                         hits.push(obj);
                     }
                 }
             } else {
+                for m in layer.maths.iter().rev() {
+                    if math_world_bounds(m).expand(tol).contains(wp) {
+                        hits.push(SceneObjectRef::Math(m.id));
+                    }
+                }
                 for t in layer.texts.iter().rev() {
                     if t.world_bounds().expand(tol).contains(wp) {
                         hits.push(SceneObjectRef::Text(t.id));
@@ -1474,6 +1679,7 @@ impl DraftStudioApp {
         let mut strokes = Vec::new();
         let mut images = Vec::new();
         let mut texts = Vec::new();
+        let mut maths = Vec::new();
         for (l_idx, layer) in self.doc().layers.iter().enumerate() {
             if layer.locked {
                 continue;
@@ -1507,12 +1713,18 @@ impl DraftStudioApp {
                     texts.push((l_idx, t_idx, t.transform, t.box_width, t.box_height));
                 }
             }
+            for (m_idx, m) in layer.maths.iter().enumerate() {
+                if self.selected_objects.contains(&SceneObjectRef::Math(m.id)) {
+                    maths.push((l_idx, m_idx, m.transform));
+                }
+            }
         }
         SelectedTransformSnapshot {
             shapes,
             strokes,
             images,
             texts,
+            maths,
         }
     }
 
@@ -1521,10 +1733,12 @@ impl DraftStudioApp {
         let mut shape_count = 0usize;
         let mut image_count = 0usize;
         let mut text_count = 0usize;
+        let mut math_count = 0usize;
         let mut any_shape_filled = false;
         let mut any_shape_supports_fill = false;
         let mut single_shape: Option<&VectorShape> = None;
         let mut single_text: Option<&crate::model::TextObject> = None;
+        let mut single_math: Option<&crate::model::MathObject> = None;
 
         for layer in &self.doc().layers {
             if !layer.visible {
@@ -1567,28 +1781,53 @@ impl DraftStudioApp {
                     single_text = Some(t);
                 }
             }
+            for m in &layer.maths {
+                if self.selected_objects.contains(&SceneObjectRef::Math(m.id)) {
+                    math_count += 1;
+                    single_math = Some(m);
+                }
+            }
         }
 
-        let single_text_inspector =
-            if text_count == 1 && stroke_count == 0 && shape_count == 0 && image_count == 0 {
-                single_text.map(|t| crate::ui::SelectedTextInspector {
-                    font_family: t.typography.font_family.clone(),
-                    font_size: t.typography.font_size_px,
-                    weight: t.typography.weight,
-                    italic: !matches!(
-                        t.typography.font_style,
-                        crate::text::FontStyleSetting::Normal
-                    ),
-                    line_height: t.typography.line_height,
-                    letter_spacing: t.typography.letter_spacing_px,
-                    align: t.typography.align,
-                    direction: t.typography.direction,
-                    color: t.color,
-                    opacity: t.opacity,
-                })
-            } else {
-                None
-            };
+        let single_text_inspector = if text_count == 1
+            && stroke_count == 0
+            && shape_count == 0
+            && image_count == 0
+            && math_count == 0
+        {
+            single_text.map(|t| crate::ui::SelectedTextInspector {
+                font_family: t.typography.font_family.clone(),
+                font_size: t.typography.font_size_px,
+                weight: t.typography.weight,
+                italic: !matches!(
+                    t.typography.font_style,
+                    crate::text::FontStyleSetting::Normal
+                ),
+                line_height: t.typography.line_height,
+                letter_spacing: t.typography.letter_spacing_px,
+                align: t.typography.align,
+                direction: t.typography.direction,
+                color: t.color,
+                opacity: t.opacity,
+            })
+        } else {
+            None
+        };
+        let single_math_inspector = if math_count == 1
+            && stroke_count == 0
+            && shape_count == 0
+            && image_count == 0
+            && text_count == 0
+        {
+            single_math.map(|m| crate::ui::SelectedMathInspector {
+                latex: m.latex.clone(),
+                display: m.display,
+                color: m.color,
+                opacity: m.opacity,
+            })
+        } else {
+            None
+        };
 
         let (
             single_shape_kind,
@@ -1625,6 +1864,7 @@ impl DraftStudioApp {
             shape_count,
             image_count,
             text_count,
+            math_count,
             any_shape_filled,
             any_shape_supports_fill,
             single_shape_kind,
@@ -1634,6 +1874,7 @@ impl DraftStudioApp {
             selected_vertex_index,
             has_copied_style: self.clipboard.has_copied_style(),
             single_text: single_text_inspector,
+            single_math: single_math_inspector,
         }
     }
 
@@ -1693,6 +1934,15 @@ impl DraftStudioApp {
                     });
                 }
             }
+            for m in &layer.maths {
+                if self.selected_objects.contains(&SceneObjectRef::Math(m.id)) {
+                    let sb = math_world_bounds(m);
+                    bounds = Some(match bounds {
+                        Some(b) => b.union(sb),
+                        None => sb,
+                    });
+                }
+            }
         }
         bounds
     }
@@ -1721,6 +1971,20 @@ impl DraftStudioApp {
             for image in &layer.images {
                 let asset = self.doc().assets.get(image.asset_id);
                 let sb = image.world_aabb(asset);
+                bounds = Some(match bounds {
+                    Some(b) => b.union(sb),
+                    None => sb,
+                });
+            }
+            for t in &layer.texts {
+                let sb = t.world_bounds();
+                bounds = Some(match bounds {
+                    Some(b) => b.union(sb),
+                    None => sb,
+                });
+            }
+            for m in &layer.maths {
+                let sb = math_world_bounds(m);
                 bounds = Some(match bounds {
                     Some(b) => b.union(sb),
                     None => sb,
@@ -1767,9 +2031,22 @@ impl DraftStudioApp {
         if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
             layer.push_shape(shape);
         }
+        self.mark_structure_dirty();
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context, actions: &mut Vec<UiAction>) {
+        // Canvas editors own the keyboard while active. Escape is the only global gesture
+        // they accept; everything else (including plain letters that map to tools) must not
+        // run, otherwise typing "else" could switch tools after the first character and
+        // leave the editor alive but unreachable.
+        if self.text_edit.is_some() || self.math_edit.is_some() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.commit_active_editors();
+            }
+            // Drain any Wayland non-text paste flag so it never fires late after leaving an editor
+            let _ = self.clipboard.take_non_text_paste_shortcut();
+            return;
+        }
         if ctx.wants_keyboard_input() || self.show_gallery {
             // Drain any Wayland non-text paste flag so it never fires late after leaving a TextEdit
             let _ = self.clipboard.take_non_text_paste_shortcut();
@@ -2055,6 +2332,7 @@ impl DraftStudioApp {
                 }
                 UiAction::FitCanvas => self.fit_canvas(viewport),
                 UiAction::OpenGallery => {
+                    self.commit_active_editors();
                     self.commit_eraser_session();
                     self.show_gallery = true;
                     self.show_color_wheel = false;
@@ -2067,6 +2345,7 @@ impl DraftStudioApp {
                 }
                 UiAction::SwitchDocument(idx) => {
                     if idx < self.docs.len() {
+                        self.commit_active_editors();
                         self.commit_eraser_session();
                         self.active_doc = idx;
                         self.mark_scene_dirty();
@@ -2076,9 +2355,11 @@ impl DraftStudioApp {
                         self.active_polyline.clear();
                         self.active_shape_drag = None;
                         self.show_gallery = false;
+                        self.refresh_all_text_bounds();
                     }
                 }
                 UiAction::NewDocument => {
+                    self.commit_active_editors();
                     self.commit_eraser_session();
                     let num = self.docs.len() + 1;
                     let doc = Document::new_blank(
@@ -2094,6 +2375,7 @@ impl DraftStudioApp {
                     self.active_polyline.clear();
                     self.active_shape_drag = None;
                     self.show_gallery = false;
+                    self.refresh_all_text_bounds();
                     self.set_toast("Created new infinite canvas");
                 }
                 UiAction::DuplicateDocument(idx) => {
@@ -2107,6 +2389,7 @@ impl DraftStudioApp {
                     }
                 }
                 UiAction::DeleteDocument(idx) => {
+                    self.commit_active_editors();
                     self.commit_eraser_session();
                     if self.docs.len() > 1 && idx < self.docs.len() {
                         self.docs.remove(idx);
@@ -2117,9 +2400,11 @@ impl DraftStudioApp {
                         self.undo_stack.clear();
                         self.redo_stack.clear();
                         self.selected_objects.clear();
+                        self.refresh_all_text_bounds();
                     }
                 }
                 UiAction::SelectTool(i) => {
+                    self.commit_active_editors();
                     self.commit_eraser_session();
                     self.shapes_active = false;
                     self.show_shape_picker = false;
@@ -2140,6 +2425,7 @@ impl DraftStudioApp {
                     }
                 }
                 UiAction::ActivateShapes => {
+                    self.commit_active_editors();
                     self.commit_eraser_session();
                     self.shapes_active = true;
                     self.show_shape_picker = true;
@@ -2150,6 +2436,7 @@ impl DraftStudioApp {
                     self.active_stroke = None;
                 }
                 UiAction::ToggleShapePicker => {
+                    self.commit_active_editors();
                     self.shapes_active = true;
                     self.show_shape_picker = !self.show_shape_picker;
                     if self.show_shape_picker {
@@ -2158,6 +2445,7 @@ impl DraftStudioApp {
                     }
                 }
                 UiAction::SelectShapeKind(kind) => {
+                    self.commit_active_editors();
                     self.shapes_active = true;
                     self.shape_cfg.active_kind = kind;
                     if !kind.supports_fill() {
@@ -2200,6 +2488,10 @@ impl DraftStudioApp {
                         && self.tools[self.active_tool].kind == ToolKind::Select
                     {
                         self.tools[self.active_tool].set_color32(c);
+                        let has_strokes = self
+                            .selected_objects
+                            .iter()
+                            .any(|r| matches!(r, SceneObjectRef::Stroke(_)));
                         self.push_undo();
                         let selected = self.selected_objects.clone();
                         for layer in &mut self.doc_mut().layers {
@@ -2216,6 +2508,9 @@ impl DraftStudioApp {
                                     sh.style.stroke_color = rgba;
                                 }
                             }
+                        }
+                        if has_strokes {
+                            self.mark_stroke_dirty();
                         }
                     } else {
                         self.tools[self.active_tool].set_color32(c);
@@ -2300,6 +2595,7 @@ impl DraftStudioApp {
                         .layers
                         .push(Layer::new(next, format!("Layer {n}")));
                     self.doc_mut().active_layer = self.doc().layers.len() - 1;
+                    self.mark_structure_dirty();
                 }
                 UiAction::DeleteActiveLayer => {
                     self.commit_eraser_session();
@@ -2310,6 +2606,7 @@ impl DraftStudioApp {
                         let new_idx = idx.min(self.doc().layers.len() - 1);
                         self.doc_mut().active_layer = new_idx;
                         self.selected_objects.clear();
+                        self.mark_scene_dirty();
                     }
                 }
                 UiAction::ClearActiveLayer => {
@@ -2321,12 +2618,14 @@ impl DraftStudioApp {
                         layer.shapes.clear();
                     }
                     self.selected_objects.clear();
+                    self.mark_scene_dirty();
                 }
                 UiAction::MoveLayerUp(idx) => {
                     if idx + 1 < self.doc().layers.len() {
                         self.push_undo();
                         self.doc_mut().layers.swap(idx, idx + 1);
                         self.doc_mut().active_layer = idx + 1;
+                        self.mark_structure_dirty();
                     }
                 }
                 UiAction::MoveLayerDown(idx) => {
@@ -2334,6 +2633,7 @@ impl DraftStudioApp {
                         self.push_undo();
                         self.doc_mut().layers.swap(idx, idx - 1);
                         self.doc_mut().active_layer = idx - 1;
+                        self.mark_structure_dirty();
                     }
                 }
                 UiAction::SelectLayer(idx) => {
@@ -2394,6 +2694,10 @@ impl DraftStudioApp {
                 UiAction::SelectionScale(factor) => self.scale_selection(factor, factor),
                 UiAction::SelectionApplyStrokeColor => {
                     if !self.selected_objects.is_empty() {
+                        let has_strokes = self
+                            .selected_objects
+                            .iter()
+                            .any(|r| matches!(r, SceneObjectRef::Stroke(_)));
                         self.push_undo();
                         let selected = self.selected_objects.clone();
                         let col = self.active_swatch_color();
@@ -2411,6 +2715,9 @@ impl DraftStudioApp {
                                     sh.style.stroke_color = col;
                                 }
                             }
+                        }
+                        if has_strokes {
+                            self.mark_stroke_dirty();
                         }
                     }
                 }
@@ -2460,6 +2767,10 @@ impl DraftStudioApp {
                 }
                 UiAction::SelectionAdjustWidth(delta) => {
                     if !self.selected_objects.is_empty() {
+                        let has_strokes = self
+                            .selected_objects
+                            .iter()
+                            .any(|r| matches!(r, SceneObjectRef::Stroke(_)));
                         self.push_undo();
                         let selected = self.selected_objects.clone();
                         for layer in &mut self.doc_mut().layers {
@@ -2479,6 +2790,9 @@ impl DraftStudioApp {
                                 }
                             }
                         }
+                        if has_strokes {
+                            self.mark_stroke_dirty();
+                        }
                     }
                 }
                 UiAction::SelectionSmoothMore => {
@@ -2496,6 +2810,7 @@ impl DraftStudioApp {
                                 }
                             }
                         }
+                        self.mark_stroke_dirty();
                     }
                 }
                 UiAction::SelectionDelete => self.delete_selection(),
@@ -2555,7 +2870,7 @@ impl DraftStudioApp {
                                     1.0
                                 };
                             }
-                            self.mark_scene_dirty();
+                            self.mark_visual_dirty();
                         }
                     }
                 }
@@ -2567,7 +2882,8 @@ impl DraftStudioApp {
                             }
                         }
                     }
-                    self.mark_scene_dirty();
+                    self.refresh_selected_text_bounds();
+                    self.mark_visual_dirty();
                 }
                 UiAction::EditSelectedTextFontSize { size, continuous } => {
                     self.ensure_param_undo(continuous);
@@ -2578,7 +2894,8 @@ impl DraftStudioApp {
                             }
                         }
                     }
-                    self.mark_scene_dirty();
+                    self.refresh_selected_text_bounds();
+                    self.mark_visual_dirty();
                 }
                 UiAction::EditSelectedTextWeight { weight, continuous } => {
                     self.ensure_param_undo(continuous);
@@ -2589,7 +2906,8 @@ impl DraftStudioApp {
                             }
                         }
                     }
-                    self.mark_scene_dirty();
+                    self.refresh_selected_text_bounds();
+                    self.mark_visual_dirty();
                 }
                 UiAction::EditSelectedTextLineHeight {
                     line_height,
@@ -2603,7 +2921,8 @@ impl DraftStudioApp {
                             }
                         }
                     }
-                    self.mark_scene_dirty();
+                    self.refresh_selected_text_bounds();
+                    self.mark_visual_dirty();
                 }
                 UiAction::EditSelectedTextLetterSpacing {
                     spacing,
@@ -2617,7 +2936,8 @@ impl DraftStudioApp {
                             }
                         }
                     }
-                    self.mark_scene_dirty();
+                    self.refresh_selected_text_bounds();
+                    self.mark_visual_dirty();
                 }
                 UiAction::EditSelectedTextAlign { align } => {
                     for li in 0..self.docs[self.active_doc].layers.len() {
@@ -2627,7 +2947,8 @@ impl DraftStudioApp {
                             }
                         }
                     }
-                    self.mark_scene_dirty();
+                    self.refresh_selected_text_bounds();
+                    self.mark_visual_dirty();
                 }
                 UiAction::EditSelectedTextDirection { direction } => {
                     for li in 0..self.docs[self.active_doc].layers.len() {
@@ -2637,7 +2958,7 @@ impl DraftStudioApp {
                             }
                         }
                     }
-                    self.mark_scene_dirty();
+                    self.mark_visual_dirty();
                 }
                 UiAction::EditSelectedTextColor { color } => {
                     for li in 0..self.docs[self.active_doc].layers.len() {
@@ -2647,7 +2968,7 @@ impl DraftStudioApp {
                             }
                         }
                     }
-                    self.mark_scene_dirty();
+                    self.mark_visual_dirty();
                 }
                 UiAction::EditSelectedTextItalic { italic } => {
                     for li in 0..self.docs[self.active_doc].layers.len() {
@@ -2661,7 +2982,171 @@ impl DraftStudioApp {
                             }
                         }
                     }
-                    self.mark_scene_dirty();
+                    self.refresh_selected_text_bounds();
+                    self.mark_visual_dirty();
+                }
+                UiAction::MathEditSetLatex { latex } => {
+                    if let Some(state) = self.math_edit.as_mut() {
+                        state.latex = latex.clone();
+                        if latex.trim().is_empty() {
+                            state.error = Some("LaTeX is empty".to_string());
+                        } else {
+                            match crate::math_poc::layout_latex(&latex, true, Color32::BLACK) {
+                                Ok(_) => {
+                                    state.error = None;
+                                    state.last_valid_latex = latex;
+                                }
+                                Err(e) => {
+                                    state.error = Some(e.message);
+                                }
+                            }
+                        }
+                    }
+                }
+                UiAction::MathEditCommit => {
+                    self.commit_math_edit();
+                }
+                UiAction::MathEditCancel => {
+                    if let Some(state) = self.math_edit.take() {
+                        if state.is_new {
+                            self.push_undo();
+                            let Some(layer) =
+                                self.docs[self.active_doc].layers.get_mut(state.layer_idx)
+                            else {
+                                continue;
+                            };
+                            layer.maths.retain(|m| m.id != state.math_id);
+                            layer
+                                .z_order
+                                .retain(|r| *r != SceneObjectRef::Math(state.math_id));
+                            self.mark_structure_dirty();
+                        } else {
+                            // restore original
+                            let Some(layer) =
+                                self.docs[self.active_doc].layers.get_mut(state.layer_idx)
+                            else {
+                                continue;
+                            };
+                            if let Some(obj) =
+                                layer.maths.iter_mut().find(|m| m.id == state.math_id)
+                            {
+                                obj.latex = state.original_latex;
+                            }
+                            self.mark_visual_dirty();
+                        }
+                    }
+                }
+                UiAction::MathSetDisplay { display } => {
+                    let target_ids: Vec<u64> = if let Some(s) = &self.math_edit {
+                        vec![s.math_id]
+                    } else {
+                        self.selected_objects
+                            .iter()
+                            .filter_map(|r| {
+                                if let SceneObjectRef::Math(id) = *r {
+                                    Some(id)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    };
+                    if !target_ids.is_empty() {
+                        self.push_undo();
+                    }
+                    for li in 0..self.docs[self.active_doc].layers.len() {
+                        for m in &mut self.docs[self.active_doc].layers[li].maths {
+                            if target_ids.contains(&m.id) {
+                                m.display = display;
+                            }
+                        }
+                    }
+                    self.mark_visual_dirty();
+                }
+                UiAction::MathSetColor { color } => {
+                    let target_ids: Vec<u64> = if let Some(s) = &self.math_edit {
+                        vec![s.math_id]
+                    } else {
+                        self.selected_objects
+                            .iter()
+                            .filter_map(|r| {
+                                if let SceneObjectRef::Math(id) = *r {
+                                    Some(id)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    };
+                    if !target_ids.is_empty() {
+                        self.push_undo();
+                    }
+                    for li in 0..self.docs[self.active_doc].layers.len() {
+                        for m in &mut self.docs[self.active_doc].layers[li].maths {
+                            if target_ids.contains(&m.id) {
+                                m.color = color;
+                            }
+                        }
+                    }
+                    self.mark_visual_dirty();
+                }
+                UiAction::MathSetOpacity {
+                    opacity,
+                    continuous,
+                } => {
+                    let target_ids: Vec<u64> = if let Some(s) = &self.math_edit {
+                        vec![s.math_id]
+                    } else {
+                        self.selected_objects
+                            .iter()
+                            .filter_map(|r| {
+                                if let SceneObjectRef::Math(id) = *r {
+                                    Some(id)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    };
+                    if !target_ids.is_empty() {
+                        self.ensure_param_undo(continuous);
+                    }
+                    for li in 0..self.docs[self.active_doc].layers.len() {
+                        for m in &mut self.docs[self.active_doc].layers[li].maths {
+                            if target_ids.contains(&m.id) {
+                                m.opacity = opacity.clamp(0.01, 1.0);
+                            }
+                        }
+                    }
+                    self.mark_visual_dirty();
+                }
+                UiAction::MathSetScale { scale, continuous } => {
+                    let target_ids: Vec<u64> = if let Some(s) = &self.math_edit {
+                        vec![s.math_id]
+                    } else {
+                        self.selected_objects
+                            .iter()
+                            .filter_map(|r| {
+                                if let SceneObjectRef::Math(id) = *r {
+                                    Some(id)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    };
+                    if !target_ids.is_empty() {
+                        self.ensure_param_undo(continuous);
+                    }
+                    for li in 0..self.docs[self.active_doc].layers.len() {
+                        for m in &mut self.docs[self.active_doc].layers[li].maths {
+                            if target_ids.contains(&m.id) {
+                                let s = scale.clamp(0.1, 10.0);
+                                m.transform.scale = [s, s];
+                            }
+                        }
+                    }
+                    self.mark_visual_dirty();
                 }
                 UiAction::SelectionBringForward => {
                     self.reorder_selected_objects(crate::model::ZOrderOp::BringForward);
@@ -2938,6 +3423,7 @@ impl DraftStudioApp {
         }
         self.push_undo();
         let sel = self.selected_objects.clone();
+        let has_strokes = sel.iter().any(|r| matches!(r, SceneObjectRef::Stroke(_)));
         for layer in &mut self.doc_mut().layers {
             if layer.locked {
                 continue;
@@ -2958,7 +3444,11 @@ impl DraftStudioApp {
                 }
             }
         }
-        self.mark_scene_dirty();
+        if has_strokes {
+            self.mark_stroke_dirty();
+        } else {
+            self.mark_visual_dirty();
+        }
     }
 
     fn cycle_selected_vertex(&mut self, dir: i32) {
@@ -3040,6 +3530,18 @@ impl DraftStudioApp {
                     editable_selected.insert(r);
                 }
             }
+            for t in &layer.texts {
+                let r = SceneObjectRef::Text(t.id);
+                if self.selected_objects.contains(&r) {
+                    editable_selected.insert(r);
+                }
+            }
+            for m in &layer.maths {
+                let r = SceneObjectRef::Math(m.id);
+                if self.selected_objects.contains(&r) {
+                    editable_selected.insert(r);
+                }
+            }
         }
         let Some(payload) = ClipboardPayload::from_selection(self.doc(), &editable_selected) else {
             self.set_toast("Selected layer is locked or hidden");
@@ -3070,6 +3572,13 @@ impl DraftStudioApp {
                 layer
                     .images
                     .retain(|im| !editable_selected.contains(&SceneObjectRef::Image(im.id)));
+                layer
+                    .texts
+                    .retain(|t| !editable_selected.contains(&SceneObjectRef::Text(t.id)));
+                layer
+                    .maths
+                    .retain(|m| !editable_selected.contains(&SceneObjectRef::Math(m.id)));
+                layer.remove_from_z_order(&editable_selected);
             }
         }
         self.mark_scene_dirty();
@@ -3152,6 +3661,7 @@ impl DraftStudioApp {
                     },
                 };
 
+                self.commit_active_editors();
                 self.push_undo();
                 match payload.instantiate(self.doc_mut(), target_layer, delta) {
                     Ok(inserted) => {
@@ -3240,9 +3750,16 @@ impl DraftStudioApp {
             self.set_toast("Selected layer is locked or hidden");
             return false;
         }
+        let has_strokes = self
+            .selected_objects
+            .iter()
+            .any(|r| matches!(r, SceneObjectRef::Stroke(_)));
         self.push_undo();
         let active_doc = self.active_doc;
         let count = style.apply_to_selection(&mut self.docs[active_doc], &self.selected_objects);
+        if has_strokes && count > 0 {
+            self.mark_stroke_dirty();
+        }
         self.set_toast(format!(
             "Pasted style to {count} {}",
             if count == 1 { "object" } else { "objects" }
@@ -3267,7 +3784,14 @@ impl DraftStudioApp {
                 }) || layer.images.iter().any(|im| {
                     self.selected_objects
                         .contains(&SceneObjectRef::Image(im.id))
-                }))
+                }) || layer
+                    .texts
+                    .iter()
+                    .any(|t| self.selected_objects.contains(&SceneObjectRef::Text(t.id)))
+                    || layer
+                        .maths
+                        .iter()
+                        .any(|m| self.selected_objects.contains(&SceneObjectRef::Math(m.id))))
         });
         if !has_editable {
             self.set_toast("Selected layer is locked or hidden");
@@ -3279,23 +3803,26 @@ impl DraftStudioApp {
         let mut new_sel = HashSet::new();
         let mut next_id = self.doc().next_id;
         let offset = Vec2::new(22.0, 22.0);
+        let mut duplicated_strokes = false;
         for layer in &mut self.doc_mut().layers {
             if !layer.is_editable() {
                 continue;
             }
+            let mut inserted_refs: Vec<SceneObjectRef> = Vec::new();
             let mut stroke_dupes = Vec::new();
             for s in &layer.strokes {
                 if selected.contains(&SceneObjectRef::Stroke(s.id)) {
                     if let Some(cs) = ClipboardStroke::from_stroke(s) {
                         let copy = cs.into_stroke(next_id, offset);
-                        new_sel.insert(SceneObjectRef::Stroke(copy.id));
+                        let r = SceneObjectRef::Stroke(copy.id);
+                        new_sel.insert(r);
+                        inserted_refs.push(r);
                         next_id += 1;
                         stroke_dupes.push(copy);
+                        duplicated_strokes = true;
                     }
                 }
             }
-            layer.strokes.extend(stroke_dupes);
-
             let mut shape_dupes = Vec::new();
             for sh in &layer.shapes {
                 if selected.contains(&SceneObjectRef::Shape(sh.id)) {
@@ -3303,13 +3830,12 @@ impl DraftStudioApp {
                     copy.id = next_id;
                     next_id += 1;
                     copy.translate(offset);
-                    new_sel.insert(SceneObjectRef::Shape(copy.id));
+                    let r = SceneObjectRef::Shape(copy.id);
+                    new_sel.insert(r);
+                    inserted_refs.push(r);
                     shape_dupes.push(copy);
                 }
             }
-            layer.shapes.extend(shape_dupes);
-
-            // Images share the same asset (`asset_id` stays valid) but get fresh object IDs.
             let mut image_dupes = Vec::new();
             for image in &layer.images {
                 if selected.contains(&SceneObjectRef::Image(image.id)) {
@@ -3317,14 +3843,94 @@ impl DraftStudioApp {
                     copy.id = next_id;
                     next_id += 1;
                     copy.translate(offset);
-                    new_sel.insert(SceneObjectRef::Image(copy.id));
+                    let r = SceneObjectRef::Image(copy.id);
+                    new_sel.insert(r);
+                    inserted_refs.push(r);
                     image_dupes.push(copy);
                 }
             }
-            layer.images.extend(image_dupes);
+            let mut text_dupes = Vec::new();
+            for t in &layer.texts {
+                if selected.contains(&SceneObjectRef::Text(t.id)) {
+                    let mut copy = t.clone();
+                    copy.id = next_id;
+                    next_id += 1;
+                    let p = copy.transform.pos();
+                    copy.transform.position = [p.x + offset.x, p.y + offset.y];
+                    let r = SceneObjectRef::Text(copy.id);
+                    new_sel.insert(r);
+                    inserted_refs.push(r);
+                    text_dupes.push(copy);
+                }
+            }
+            let mut math_dupes = Vec::new();
+            for m in &layer.maths {
+                if selected.contains(&SceneObjectRef::Math(m.id)) {
+                    let mut copy = m.clone();
+                    copy.id = next_id;
+                    next_id += 1;
+                    let p = copy.transform.pos();
+                    copy.transform.position = [p.x + offset.x, p.y + offset.y];
+                    let r = SceneObjectRef::Math(copy.id);
+                    new_sel.insert(r);
+                    inserted_refs.push(r);
+                    math_dupes.push(copy);
+                }
+            }
+
+            let interleaved = {
+                let mut max_rank = 0u8;
+                let mut bad = false;
+                for r in &inserted_refs {
+                    let rank = match r {
+                        SceneObjectRef::Stroke(_) => 0,
+                        SceneObjectRef::Shape(_) => 1,
+                        SceneObjectRef::Image(_) => 2,
+                        SceneObjectRef::Text(_) => 3,
+                        SceneObjectRef::Math(_) => 4,
+                    };
+                    if rank < max_rank {
+                        bad = true;
+                        break;
+                    }
+                    max_rank = rank;
+                }
+                bad
+            };
+            let placing_below = (!stroke_dupes.is_empty()
+                && (!layer.shapes.is_empty()
+                    || !layer.images.is_empty()
+                    || !layer.texts.is_empty()
+                    || !layer.maths.is_empty()))
+                || (!shape_dupes.is_empty()
+                    && (!layer.images.is_empty()
+                        || !layer.texts.is_empty()
+                        || !layer.maths.is_empty()))
+                || (!image_dupes.is_empty()
+                    && (!layer.texts.is_empty() || !layer.maths.is_empty()))
+                || (!text_dupes.is_empty() && !layer.maths.is_empty());
+            if layer.has_custom_z_order() || interleaved || placing_below {
+                layer.ensure_z_order_populated();
+                layer.strokes.extend(stroke_dupes);
+                layer.shapes.extend(shape_dupes);
+                layer.images.extend(image_dupes);
+                layer.texts.extend(text_dupes);
+                layer.maths.extend(math_dupes);
+                layer.z_order.extend(inserted_refs);
+            } else {
+                layer.strokes.extend(stroke_dupes);
+                layer.shapes.extend(shape_dupes);
+                layer.images.extend(image_dupes);
+                layer.texts.extend(text_dupes);
+                layer.maths.extend(math_dupes);
+            }
         }
         self.doc_mut().next_id = next_id;
-        self.mark_scene_dirty();
+        if duplicated_strokes {
+            self.mark_scene_dirty();
+        } else {
+            self.mark_structure_dirty();
+        }
         self.selected_objects = new_sel;
         self.selected_vertex = None;
     }
@@ -3335,6 +3941,9 @@ impl DraftStudioApp {
         };
         self.push_undo();
         let selected = self.selected_objects.clone();
+        let has_strokes = selected
+            .iter()
+            .any(|r| matches!(r, SceneObjectRef::Stroke(_)));
         let pivot = bounds.center();
         for layer in &mut self.doc_mut().layers {
             if layer.locked {
@@ -3368,7 +3977,11 @@ impl DraftStudioApp {
                 }
             }
         }
-        self.mark_scene_dirty();
+        if has_strokes {
+            self.mark_stroke_dirty();
+        } else {
+            self.mark_visual_dirty();
+        }
     }
 
     fn rotate_selection(&mut self, angle_rad: f32) {
@@ -3377,6 +3990,9 @@ impl DraftStudioApp {
         };
         self.push_undo();
         let selected = self.selected_objects.clone();
+        let has_strokes = selected
+            .iter()
+            .any(|r| matches!(r, SceneObjectRef::Stroke(_)));
         let pivot = bounds.center();
         for layer in &mut self.doc_mut().layers {
             if layer.locked {
@@ -3398,7 +4014,11 @@ impl DraftStudioApp {
                 }
             }
         }
-        self.mark_scene_dirty();
+        if has_strokes {
+            self.mark_stroke_dirty();
+        } else {
+            self.mark_visual_dirty();
+        }
     }
 
     fn scale_selection(&mut self, sx: f32, sy: f32) {
@@ -3407,6 +4027,9 @@ impl DraftStudioApp {
         };
         self.push_undo();
         let selected = self.selected_objects.clone();
+        let has_strokes = selected
+            .iter()
+            .any(|r| matches!(r, SceneObjectRef::Stroke(_)));
         let pivot = bounds.center();
         for layer in &mut self.doc_mut().layers {
             if layer.locked {
@@ -3428,7 +4051,11 @@ impl DraftStudioApp {
                 }
             }
         }
-        self.mark_scene_dirty();
+        if has_strokes {
+            self.mark_stroke_dirty();
+        } else {
+            self.mark_visual_dirty();
+        }
     }
 
     fn delete_selection(&mut self) {
@@ -3437,6 +4064,13 @@ impl DraftStudioApp {
         }
         self.push_undo();
         let sel = self.selected_objects.clone();
+        let removing_strokes = self.doc().layers.iter().any(|layer| {
+            !layer.locked
+                && layer
+                    .strokes
+                    .iter()
+                    .any(|s| sel.contains(&SceneObjectRef::Stroke(s.id)))
+        });
         for layer in &mut self.doc_mut().layers {
             if !layer.locked {
                 layer
@@ -3451,10 +4085,17 @@ impl DraftStudioApp {
                 layer
                     .texts
                     .retain(|t| !sel.contains(&SceneObjectRef::Text(t.id)));
+                layer
+                    .maths
+                    .retain(|m| !sel.contains(&SceneObjectRef::Math(m.id)));
                 layer.remove_from_z_order(&sel);
             }
         }
-        self.mark_scene_dirty();
+        if removing_strokes {
+            self.mark_scene_dirty();
+        } else {
+            self.mark_structure_dirty();
+        }
         self.selected_objects.clear();
         self.selected_vertex = None;
         self.crop_edit = None;
@@ -3608,6 +4249,9 @@ impl DraftStudioApp {
             ToolKind::Text => {
                 self.handle_text_tool(ctx, response, viewport);
             }
+            ToolKind::Math => {
+                self.handle_math_tool(ctx, response, viewport);
+            }
             _ => {
                 self.handle_drawing_tool(ctx, response, viewport, active_slot, now_ms);
             }
@@ -3640,7 +4284,272 @@ impl DraftStudioApp {
         }
         text_obj.normalize_loaded();
         self.docs[self.active_doc].ensure_next_id_valid();
-        self.scene_revision = self.scene_revision.wrapping_add(1);
+        self.refresh_text_bounds_for(state.layer_idx, state.text_id);
+        // Text content is visual-only: unchanged stroke geometry must stay resident on the GPU.
+        self.mark_visual_dirty();
+    }
+
+    /// Measure a text object with its real cosmic layout at zoom 1.0.
+    fn measure_text_bounds(&mut self, text_obj: &crate::model::TextObject) -> egui::Rect {
+        let mut style = text_obj.typography.clone();
+        style.sanitize_in_place();
+        let max_w = match text_obj.box_mode {
+            crate::model::TextBoxMode::Bounded => Some(text_obj.box_width.max(20.0)),
+            crate::model::TextBoxMode::Point => None,
+        };
+        let layout = self
+            .text_engine
+            .layout_text(&text_obj.plain_text(), &style, max_w);
+        let b = layout.bounds;
+        let min_w = (style.font_size_px * 0.5).max(2.0);
+        let min_h = (style.font_size_px * style.line_height).max(1.0);
+        egui::Rect::from_min_size(
+            Pos2::new(b.x, b.y),
+            Vec2::new(b.w.max(min_w), b.h.max(min_h)),
+        )
+    }
+
+    /// Recompute and cache local bounds for one text object.
+    fn refresh_text_bounds_for(&mut self, layer_idx: usize, text_id: u64) {
+        let Some(text_obj) = self.docs[self.active_doc]
+            .layers
+            .get(layer_idx)
+            .and_then(|layer| layer.texts.iter().find(|t| t.id == text_id))
+            .cloned()
+        else {
+            return;
+        };
+        let bounds = self.measure_text_bounds(&text_obj);
+        if let Some(obj) = self.docs[self.active_doc]
+            .layers
+            .get_mut(layer_idx)
+            .and_then(|layer| layer.texts.iter_mut().find(|t| t.id == text_id))
+        {
+            obj.set_measured_bounds(bounds);
+            if matches!(obj.box_mode, crate::model::TextBoxMode::Bounded) {
+                let line_h = (obj.typography.font_size_px * obj.typography.line_height).max(1.0);
+                obj.box_height = bounds.height().max(line_h);
+            }
+        }
+    }
+
+    /// Recompute bounds for every selected text object (used by typography edits).
+    fn refresh_selected_text_bounds(&mut self) {
+        let mut targets = Vec::new();
+        for (li, layer) in self.docs[self.active_doc].layers.iter().enumerate() {
+            for t in &layer.texts {
+                if self.selected_objects.contains(&SceneObjectRef::Text(t.id)) {
+                    targets.push((li, t.id));
+                }
+            }
+        }
+        for (li, id) in &targets {
+            self.refresh_text_bounds_for(*li, *id);
+        }
+        // Keep the active editor buffer in sync with typography/width changes.
+        if let Some(state) = self.text_edit.as_ref() {
+            if targets
+                .iter()
+                .any(|(li, id)| *li == state.layer_idx && *id == state.text_id)
+            {
+                self.sync_active_text_editor_buffer();
+            }
+        }
+    }
+
+    /// Reconfigure the active cosmic-text editor buffer to match the current text object.
+    fn sync_active_text_editor_buffer(&mut self) {
+        let Some(state) = self.text_edit.as_ref() else {
+            return;
+        };
+        let (layer_idx, text_id) = (state.layer_idx, state.text_id);
+        let Some(text_obj) = self.docs[self.active_doc]
+            .layers
+            .get(layer_idx)
+            .and_then(|l| l.texts.iter().find(|t| t.id == text_id))
+            .cloned()
+        else {
+            return;
+        };
+        let mut style = text_obj.typography.clone();
+        style.sanitize_in_place();
+        let font_system = self.text_engine.font_system();
+        if let Some(state) = self.text_edit.as_mut() {
+            state.box_width_world = text_obj.box_width;
+            state.editor.with_buffer_mut(|buffer| {
+                let metrics = cosmic_text::Metrics::new(
+                    style.font_size_px.max(1.0),
+                    (style.font_size_px * style.line_height).max(1.0),
+                );
+                buffer.set_metrics(metrics);
+                let width = match text_obj.box_mode {
+                    crate::model::TextBoxMode::Bounded => Some(text_obj.box_width.max(20.0)),
+                    crate::model::TextBoxMode::Point => None,
+                };
+                buffer.set_size(width, None);
+                buffer.set_wrap(cosmic_text::Wrap::WordOrGlyph);
+                let family = cosmic_text::Family::Name(style.font_family.as_str());
+                let ct_style = match style.font_style {
+                    crate::text::FontStyleSetting::Normal => cosmic_text::Style::Normal,
+                    crate::text::FontStyleSetting::Italic => cosmic_text::Style::Italic,
+                    crate::text::FontStyleSetting::Oblique => cosmic_text::Style::Oblique,
+                };
+                let mut attrs = cosmic_text::Attrs::new()
+                    .family(family)
+                    .weight(cosmic_text::Weight(style.weight))
+                    .style(ct_style);
+                if style.letter_spacing_px.abs() > f32::EPSILON {
+                    attrs = attrs.letter_spacing(style.letter_spacing_px);
+                }
+                let align = match style.align {
+                    crate::text::TextAlign::Left => Some(cosmic_text::Align::Left),
+                    crate::text::TextAlign::Center => Some(cosmic_text::Align::Center),
+                    crate::text::TextAlign::Right => Some(cosmic_text::Align::Right),
+                    crate::text::TextAlign::Justify => Some(cosmic_text::Align::Justified),
+                };
+                let text = text_obj.plain_text();
+                buffer.set_text(&text, &attrs, cosmic_text::Shaping::Advanced, align);
+            });
+            state.editor.shape_as_needed(font_system, false);
+        }
+    }
+
+    /// Recompute bounds for every text object in the active document.
+    fn refresh_all_text_bounds(&mut self) {
+        let mut targets = Vec::new();
+        for (li, layer) in self.docs[self.active_doc].layers.iter().enumerate() {
+            for t in &layer.texts {
+                targets.push((li, t.id));
+            }
+        }
+        for (li, id) in targets {
+            self.refresh_text_bounds_for(li, id);
+        }
+    }
+
+    /// Convert a screen point to the active editor's unzoomed local text coordinates.
+    fn text_edit_local_point(&self, screen_pos: Pos2, viewport: Rect) -> Option<Pos2> {
+        let state = self.text_edit.as_ref()?;
+        let doc = &self.docs[self.active_doc];
+        let text_obj = doc
+            .layers
+            .get(state.layer_idx)?
+            .texts
+            .iter()
+            .find(|t| t.id == state.text_id)?;
+        let origin = world_to_screen(text_obj.transform.pos(), &doc.camera, viewport);
+        let zoom = doc.camera.zoom.max(1e-4);
+        Some(Pos2::new(
+            (screen_pos.x - origin.x) / zoom,
+            (screen_pos.y - origin.y) / zoom,
+        ))
+    }
+
+    /// Hit-test the active editor in its own unzoomed buffer coordinates.
+    fn text_edit_hit_test(
+        &mut self,
+        screen_pos: Pos2,
+        viewport: Rect,
+    ) -> Option<cosmic_text::Cursor> {
+        let local = self.text_edit_local_point(screen_pos, viewport)?;
+        let state = self.text_edit.as_mut()?;
+        state
+            .editor
+            .with_buffer_mut(|buffer| buffer.hit(local.x, local.y))
+    }
+
+    /// Move the active editor's caret to a screen position (click-to-place).
+    fn text_edit_place_caret(&mut self, screen_pos: Pos2, viewport: Rect) -> bool {
+        let Some(cursor) = self.text_edit_hit_test(screen_pos, viewport) else {
+            return false;
+        };
+        if let Some(state) = self.text_edit.as_mut() {
+            state.editor.set_selection(cosmic_text::Selection::None);
+            state.editor.set_cursor(cursor);
+        }
+        true
+    }
+
+    /// Start a drag selection anchored at a screen position inside the active editor.
+    fn text_edit_begin_selection(&mut self, screen_pos: Pos2, viewport: Rect) -> bool {
+        let Some(cursor) = self.text_edit_hit_test(screen_pos, viewport) else {
+            return false;
+        };
+        if let Some(state) = self.text_edit.as_mut() {
+            state.editor.set_cursor(cursor);
+            state
+                .editor
+                .set_selection(cosmic_text::Selection::Normal(cursor));
+            state.drag_selecting = true;
+        }
+        true
+    }
+
+    /// Extend the in-progress drag selection to a screen position.
+    fn text_edit_extend_selection(&mut self, screen_pos: Pos2, viewport: Rect) {
+        if !self
+            .text_edit
+            .as_ref()
+            .is_some_and(|state| state.drag_selecting)
+        {
+            return;
+        }
+        if let Some(cursor) = self.text_edit_hit_test(screen_pos, viewport) {
+            if let Some(state) = self.text_edit.as_mut() {
+                state.editor.set_cursor(cursor);
+            }
+        }
+    }
+
+    fn text_edit_end_selection(&mut self) {
+        if let Some(state) = self.text_edit.as_mut() {
+            state.drag_selecting = false;
+        }
+    }
+
+    /// Commit every canvas editor that can own keyboard input. Used whenever a tool,
+    /// document, or mode transition would otherwise leave an editor alive but unreachable.
+    fn commit_active_editors(&mut self) {
+        self.commit_text_edit();
+        self.commit_math_edit();
+    }
+
+    /// Safety net for lifecycle changes that do not flow through `apply_actions`
+    /// (locked/hidden layers, deleted objects, active layer/document swaps). An orphaned
+    /// editor would otherwise keep blocking global shortcuts indefinitely.
+    fn reconcile_editor_lifecycle(&mut self) {
+        let text_edit_orphaned = self.text_edit.as_ref().is_some_and(|state| {
+            let text_tool_active =
+                !self.shapes_active && self.tools[self.active_tool].kind == ToolKind::Text;
+            if !text_tool_active {
+                return true;
+            }
+            // A transient create-box drag has no object ID yet; keep it until drag-stop.
+            if state.text_id == 0 || state.drag_start_world.is_some() {
+                return false;
+            }
+            self.doc().active_layer != state.layer_idx
+                || !self.docs[self.active_doc]
+                    .layers
+                    .get(state.layer_idx)
+                    .is_some_and(|layer| {
+                        layer.is_editable() && layer.texts.iter().any(|t| t.id == state.text_id)
+                    })
+        });
+        if text_edit_orphaned {
+            self.commit_text_edit();
+        }
+
+        let math_edit_orphaned = self.math_edit.as_ref().is_some_and(|state| {
+            !self.docs[self.active_doc]
+                .layers
+                .get(state.layer_idx)
+                .is_some_and(|layer| layer.maths.iter().any(|m| m.id == state.math_id))
+        });
+        if math_edit_orphaned {
+            // The target object vanished; there is nothing to write back.
+            self.math_edit = None;
+        }
     }
 
     fn enter_text_edit_for_object(&mut self, layer_idx: usize, text_id: u64, mode: TextEditMode) {
@@ -3690,7 +4599,21 @@ impl DraftStudioApp {
             align,
         );
         let mut editor = cosmic_text::Editor::new(buffer);
-        editor.set_cursor(cosmic_text::Cursor::new(0, text_obj.plain_text().len()));
+        // Place the caret at the true end of the final line. Using `(0, total_len)` is
+        // invalid for multiline content because the byte index belongs to line 0.
+        let end = editor.with_buffer(|buf| {
+            let last_line = buf.lines.len().saturating_sub(1);
+            let last_index = buf
+                .lines
+                .get(last_line)
+                .map(|line| line.text().len())
+                .unwrap_or(0);
+            cosmic_text::Cursor::new(last_line, last_index)
+        });
+        editor.set_cursor(end);
+        // Shape once up front so caret/selection queries have valid layout runs even
+        // before the first render pass.
+        editor.shape_as_needed(self.text_engine.font_system(), false);
         self.text_edit = Some(TextEditState {
             layer_idx,
             text_id,
@@ -3698,9 +4621,130 @@ impl DraftStudioApp {
             mode,
             drag_start_world: None,
             box_width_world: text_obj.box_width,
+            drag_selecting: false,
         });
         self.selected_objects.clear();
         self.selected_objects.insert(SceneObjectRef::Text(text_id));
+        self.refresh_text_bounds_for(layer_idx, text_id);
+    }
+
+    fn commit_math_edit(&mut self) {
+        let Some(state) = self.math_edit.take() else {
+            return;
+        };
+        let latex = state.latex.trim().to_string();
+        let final_latex = if latex.is_empty() {
+            state.last_valid_latex.clone()
+        } else if crate::math_poc::layout_latex(&latex, true, Color32::BLACK).is_ok() {
+            latex
+        } else {
+            state.last_valid_latex.clone()
+        };
+        let changed = final_latex != state.original_latex;
+        if changed {
+            self.push_undo();
+        }
+        let Some(layer) = self.docs[self.active_doc].layers.get_mut(state.layer_idx) else {
+            return;
+        };
+        let mut removed = false;
+        if let Some(obj) = layer.maths.iter_mut().find(|m| m.id == state.math_id) {
+            if final_latex.trim().is_empty() && state.is_new {
+                let id = obj.id;
+                layer.maths.retain(|m| m.id != id);
+                layer.z_order.retain(|r| *r != SceneObjectRef::Math(id));
+                removed = true;
+            } else {
+                obj.latex = final_latex;
+                obj.normalize_loaded();
+            }
+        }
+        if removed {
+            self.mark_structure_dirty();
+        } else {
+            self.mark_visual_dirty();
+        }
+    }
+
+    fn enter_math_edit_for_object(&mut self, layer_idx: usize, math_id: u64, is_new: bool) {
+        self.commit_math_edit();
+        let Some(layer) = self.docs[self.active_doc].layers.get(layer_idx) else {
+            return;
+        };
+        let Some(obj) = layer.maths.iter().find(|m| m.id == math_id) else {
+            return;
+        };
+        let latex = obj.latex.clone();
+        let last_valid_latex = if crate::math_poc::layout_latex(&latex, true, Color32::BLACK)
+            .is_ok()
+            || latex.trim().is_empty()
+        {
+            latex.clone()
+        } else {
+            String::new()
+        };
+        self.math_edit = Some(MathEditState {
+            layer_idx,
+            math_id,
+            original_latex: latex.clone(),
+            last_valid_latex,
+            latex,
+            error: None,
+            is_new,
+        });
+    }
+
+    fn handle_math_tool(&mut self, ctx: &Context, response: &egui::Response, viewport: Rect) {
+        let active_layer_idx = self.doc().active_layer;
+        let can_edit = self.docs[self.active_doc]
+            .layers
+            .get(active_layer_idx)
+            .map(|l| l.is_editable())
+            .unwrap_or(false);
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.math_edit.is_some() {
+            self.commit_math_edit();
+            return;
+        }
+        if !can_edit {
+            return;
+        }
+
+        if self.math_edit.is_some() {
+            // UI panel handles text editing; clicking outside commits or switches
+            if response.clicked() {
+                if let Some(sp) = response.interact_pointer_pos() {
+                    let wp = screen_to_world(sp, &self.doc().camera, viewport);
+                    let hit = self.hit_test_topmost_object(wp, 4.0 / self.doc().camera.zoom);
+                    if let Some(SceneObjectRef::Math(id)) = hit {
+                        let editing_id = self.math_edit.as_ref().map(|s| s.math_id);
+                        if Some(id) != editing_id {
+                            self.commit_math_edit();
+                            self.enter_math_edit_for_object(active_layer_idx, id, false);
+                        }
+                    } else {
+                        self.commit_math_edit();
+                    }
+                }
+            }
+            return;
+        }
+
+        if response.clicked() {
+            if let Some(sp) = response.interact_pointer_pos() {
+                let wp = screen_to_world(sp, &self.doc().camera, viewport);
+                let hit = self.hit_test_topmost_object(wp, 4.0 / self.doc().camera.zoom);
+                if let Some(SceneObjectRef::Math(id)) = hit {
+                    self.enter_math_edit_for_object(active_layer_idx, id, false);
+                } else {
+                    self.push_undo();
+                    let id = self.docs[self.active_doc].alloc_id();
+                    let obj = crate::model::MathObject::new(id, wp);
+                    self.docs[self.active_doc].layers[active_layer_idx].push_math(obj);
+                    self.mark_structure_dirty();
+                    self.enter_math_edit_for_object(active_layer_idx, id, true);
+                }
+            }
+        }
     }
 
     fn handle_text_tool(&mut self, ctx: &Context, response: &egui::Response, viewport: Rect) {
@@ -3730,80 +4774,94 @@ impl DraftStudioApp {
             let mut copy_sel = false;
             let mut cut_sel = false;
             let mut paste_req = false;
-            ctx.input(|i| {
-                for ev in &i.events {
-                    match ev {
-                        egui::Event::Text(t) => {
-                            if !t.is_empty() && !i.modifiers.command && !i.modifiers.ctrl {
-                                inserted_text.push_str(t);
+            // Another egui widget (title field, popover, ...) may own focus. In that case
+            // the canvas editor must not mirror keystrokes into the text object.
+            let egui_owns_keyboard = ctx.wants_keyboard_input();
+            if !egui_owns_keyboard {
+                ctx.input(|i| {
+                    for ev in &i.events {
+                        match ev {
+                            // egui-winit translates Ctrl+C/X into native events (and suppresses
+                            // the corresponding key event), so the editor must own them while active.
+                            egui::Event::Copy => copy_sel = true,
+                            egui::Event::Cut => cut_sel = true,
+                            egui::Event::Text(t) => {
+                                if !t.is_empty() && !i.modifiers.command && !i.modifiers.ctrl {
+                                    inserted_text.push_str(t);
+                                }
                             }
-                        }
-                        egui::Event::Key {
-                            key,
-                            pressed: true,
-                            modifiers,
-                            ..
-                        } => {
-                            let cmd = modifiers.command || modifiers.ctrl;
-                            match key {
-                                egui::Key::Backspace => {
-                                    actions.push(cosmic_text::Action::Backspace)
+                            egui::Event::Key {
+                                key,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } => {
+                                let cmd = modifiers.command || modifiers.ctrl;
+                                match key {
+                                    egui::Key::Backspace => {
+                                        actions.push(cosmic_text::Action::Backspace)
+                                    }
+                                    egui::Key::Delete => actions.push(cosmic_text::Action::Delete),
+                                    egui::Key::Enter => actions.push(cosmic_text::Action::Enter),
+                                    egui::Key::ArrowLeft => {
+                                        actions.push(cosmic_text::Action::Motion(if cmd {
+                                            cosmic_text::Motion::LeftWord
+                                        } else {
+                                            cosmic_text::Motion::Left
+                                        }));
+                                    }
+                                    egui::Key::ArrowRight => {
+                                        actions.push(cosmic_text::Action::Motion(if cmd {
+                                            cosmic_text::Motion::RightWord
+                                        } else {
+                                            cosmic_text::Motion::Right
+                                        }));
+                                    }
+                                    egui::Key::ArrowUp => actions
+                                        .push(cosmic_text::Action::Motion(cosmic_text::Motion::Up)),
+                                    egui::Key::ArrowDown => actions.push(
+                                        cosmic_text::Action::Motion(cosmic_text::Motion::Down),
+                                    ),
+                                    egui::Key::Home => actions.push(cosmic_text::Action::Motion(
+                                        cosmic_text::Motion::Home,
+                                    )),
+                                    egui::Key::End => actions.push(cosmic_text::Action::Motion(
+                                        cosmic_text::Motion::End,
+                                    )),
+                                    egui::Key::A if cmd => {
+                                        select_all = true;
+                                    }
+                                    egui::Key::C if cmd => {
+                                        copy_sel = true;
+                                    }
+                                    egui::Key::X if cmd => {
+                                        cut_sel = true;
+                                    }
+                                    egui::Key::V if cmd => {
+                                        paste_req = true;
+                                    }
+                                    _ => {}
                                 }
-                                egui::Key::Delete => actions.push(cosmic_text::Action::Delete),
-                                egui::Key::Enter => actions.push(cosmic_text::Action::Enter),
-                                egui::Key::ArrowLeft => {
-                                    actions.push(cosmic_text::Action::Motion(if cmd {
-                                        cosmic_text::Motion::LeftWord
-                                    } else {
-                                        cosmic_text::Motion::Left
-                                    }));
-                                }
-                                egui::Key::ArrowRight => {
-                                    actions.push(cosmic_text::Action::Motion(if cmd {
-                                        cosmic_text::Motion::RightWord
-                                    } else {
-                                        cosmic_text::Motion::Right
-                                    }));
-                                }
-                                egui::Key::ArrowUp => actions
-                                    .push(cosmic_text::Action::Motion(cosmic_text::Motion::Up)),
-                                egui::Key::ArrowDown => actions
-                                    .push(cosmic_text::Action::Motion(cosmic_text::Motion::Down)),
-                                egui::Key::Home => actions
-                                    .push(cosmic_text::Action::Motion(cosmic_text::Motion::Home)),
-                                egui::Key::End => actions
-                                    .push(cosmic_text::Action::Motion(cosmic_text::Motion::End)),
-                                egui::Key::A if cmd => {
-                                    select_all = true;
-                                }
-                                egui::Key::C if cmd => {
-                                    copy_sel = true;
-                                }
-                                egui::Key::X if cmd => {
-                                    cut_sel = true;
-                                }
-                                egui::Key::V if cmd => {
-                                    paste_req = true;
-                                }
-                                _ => {}
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
-            });
+                });
+            }
 
             // capture paste events
             let mut paste_text = String::new();
-            ctx.input(|i| {
-                for ev in &i.events {
-                    if let egui::Event::Paste(t) = ev {
-                        if !t.is_empty() {
-                            paste_text.push_str(t);
+            if !egui_owns_keyboard {
+                ctx.input(|i| {
+                    for ev in &i.events {
+                        if let egui::Event::Paste(t) = ev {
+                            if !t.is_empty() {
+                                paste_text.push_str(t);
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
             if paste_req && paste_text.is_empty() {
                 // fallback to clipboard text
                 paste_text = ctx
@@ -3819,6 +4877,20 @@ impl DraftStudioApp {
                     .unwrap_or_default();
             }
 
+            let mutating_actions = actions.iter().any(|a| {
+                matches!(
+                    a,
+                    cosmic_text::Action::Backspace
+                        | cosmic_text::Action::Delete
+                        | cosmic_text::Action::Enter
+                        | cosmic_text::Action::Indent
+                        | cosmic_text::Action::Unindent
+                        | cosmic_text::Action::Insert(_)
+                )
+            });
+            let has_input = !inserted_text.is_empty() || !paste_text.is_empty();
+            let mutating = mutating_actions || has_input || cut_sel;
+
             if !inserted_text.is_empty()
                 || !actions.is_empty()
                 || select_all
@@ -3826,7 +4898,9 @@ impl DraftStudioApp {
                 || cut_sel
                 || !paste_text.is_empty()
             {
-                self.push_undo();
+                if mutating {
+                    self.push_undo();
+                }
                 if let Some(state) = self.text_edit.as_mut() {
                     let font_system = self.text_engine.font_system();
                     if select_all {
@@ -3858,52 +4932,89 @@ impl DraftStudioApp {
                     }
                     state.editor.shape_as_needed(font_system, false);
                 }
-                // sync to object
-                if let Some(state) = &self.text_edit {
-                    let text_id = state.text_id;
-                    let layer_idx = state.layer_idx;
-                    let text = state.editor.with_buffer(|buf| {
-                        let mut s = String::new();
-                        for (i, line) in buf.lines.iter().enumerate() {
-                            if i > 0 {
-                                s.push('\n');
+                // sync to object only when content may have changed
+                if mutating {
+                    if let Some(state) = &self.text_edit {
+                        let text_id = state.text_id;
+                        let layer_idx = state.layer_idx;
+                        let text = state.editor.with_buffer(|buf| {
+                            let mut s = String::new();
+                            for (i, line) in buf.lines.iter().enumerate() {
+                                if i > 0 {
+                                    s.push('\n');
+                                }
+                                s.push_str(line.text());
                             }
-                            s.push_str(line.text());
+                            s
+                        });
+                        if let Some(layer) = self.docs[self.active_doc].layers.get_mut(layer_idx) {
+                            if let Some(obj) = layer.texts.iter_mut().find(|t| t.id == text_id) {
+                                obj.set_plain_text(text);
+                            }
                         }
-                        s
-                    });
-                    if let Some(layer) = self.docs[self.active_doc].layers.get_mut(layer_idx) {
-                        if let Some(obj) = layer.texts.iter_mut().find(|t| t.id == text_id) {
-                            obj.set_plain_text(text);
-                        }
+                        self.refresh_text_bounds_for(layer_idx, text_id);
+                        // Live typing invalidates text layout only, never the static stroke VBO.
+                        self.mark_visual_dirty();
                     }
-                    self.scene_revision = self.scene_revision.wrapping_add(1);
                 }
             }
 
-            // Click while editing: if click inside same text -> reposition caret, else commit
+            // Click while editing: clicks inside the edited object place the caret; clicks
+            // elsewhere commit explicitly (and may transfer editing to another text).
+            // Prefer the active object's own bounds over topmost hit-testing so an
+            // overlapping object cannot silently terminate the edit session.
             if response.clicked() {
                 if let Some(sp) = response.interact_pointer_pos() {
                     let wp = screen_to_world(sp, &self.doc().camera, viewport);
-                    let editing_id = self.text_edit.as_ref().map(|s| s.text_id);
-                    let hit_text = self.hit_test_topmost_object(wp, 4.0 / self.doc().camera.zoom);
-                    if let Some(SceneObjectRef::Text(id)) = hit_text {
-                        if Some(id) == editing_id {
-                            // reposition caret - approximate by converting to local coords
-                            // TODO: proper pointer-to-caret mapping
-                        } else {
-                            self.commit_text_edit();
-                            let layer_idx = self.doc().active_layer;
-                            self.enter_text_edit_for_object(
-                                layer_idx,
-                                id,
-                                TextEditMode::EditExisting,
-                            );
-                        }
+                    let tol = 4.0 / self.doc().camera.zoom;
+                    let inside_active = self.text_edit.as_ref().is_some_and(|state| {
+                        self.docs[self.active_doc]
+                            .layers
+                            .get(state.layer_idx)
+                            .and_then(|layer| layer.texts.iter().find(|t| t.id == state.text_id))
+                            .is_some_and(|text| text.world_bounds().expand(tol).contains(wp))
+                    });
+                    if inside_active {
+                        self.text_edit_place_caret(sp, viewport);
                     } else {
+                        // Click outside the active text on the canvas: commit, switch to Select,
+                        // and consume this event so it never creates a new text object.
                         self.commit_text_edit();
+                        self.shapes_active = false;
+                        self.show_shape_picker = false;
+                        self.active_polyline.clear();
+                        self.active_shape_drag = None;
+                        self.active_tool = TOOL_IDX_SELECT;
+                        self.selected_objects.clear();
+                        self.selected_vertex = None;
+                        return;
                     }
                 }
+            }
+            // Drag inside the active editor extends a text selection anchored at the press.
+            if response.drag_started_by(PointerButton::Primary) {
+                if let Some(sp) = response.interact_pointer_pos() {
+                    let wp = screen_to_world(sp, &self.doc().camera, viewport);
+                    let tol = 4.0 / self.doc().camera.zoom;
+                    let inside_active = self.text_edit.as_ref().is_some_and(|state| {
+                        self.docs[self.active_doc]
+                            .layers
+                            .get(state.layer_idx)
+                            .and_then(|layer| layer.texts.iter().find(|t| t.id == state.text_id))
+                            .is_some_and(|text| text.world_bounds().expand(tol).contains(wp))
+                    });
+                    if inside_active {
+                        self.text_edit_begin_selection(sp, viewport);
+                    }
+                }
+            }
+            if response.dragged_by(PointerButton::Primary) {
+                if let Some(sp) = response.interact_pointer_pos() {
+                    self.text_edit_extend_selection(sp, viewport);
+                }
+            }
+            if response.drag_stopped_by(PointerButton::Primary) {
+                self.text_edit_end_selection();
             }
             return;
         }
@@ -3922,6 +5033,7 @@ impl DraftStudioApp {
                     mode: TextEditMode::CreateBox,
                     drag_start_world: Some(wp),
                     box_width_world: 200.0,
+                    drag_selecting: false,
                 });
             }
         }
@@ -3947,6 +5059,7 @@ impl DraftStudioApp {
                         }
                         let li = self.doc().active_layer;
                         self.docs[self.active_doc].layers[li].push_text(obj);
+                        self.mark_structure_dirty();
                         self.enter_text_edit_for_object(
                             li,
                             id,
@@ -3975,6 +5088,7 @@ impl DraftStudioApp {
                     let obj = crate::model::TextObject::new(id, wp);
                     let li = self.doc().active_layer;
                     self.docs[self.active_doc].layers[li].push_text(obj);
+                    self.mark_structure_dirty();
                     self.enter_text_edit_for_object(li, id, TextEditMode::CreatePoint);
                 }
             }
@@ -4071,6 +5185,7 @@ impl DraftStudioApp {
                     if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
                         layer.push_shape(finished);
                     }
+                    self.mark_structure_dirty();
                 } else {
                     let _ = anchor;
                 }
@@ -4365,7 +5480,7 @@ impl DraftStudioApp {
                     if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
                         layer.push_stroke(finished);
                     }
-                    self.mark_scene_dirty();
+                    self.mark_stroke_dirty();
                 }
                 self.input_collector.end_stroke();
             }
@@ -4540,7 +5655,7 @@ impl DraftStudioApp {
                             obj.crop = next;
                             obj.crop.normalize();
                         }
-                        self.mark_scene_dirty();
+                        self.mark_visual_dirty();
                     }
                 }
             }
@@ -4558,6 +5673,36 @@ impl DraftStudioApp {
         if self.crop_edit.is_some() {
             self.handle_crop_edit(ctx, response, viewport);
             return;
+        }
+        // Math editing can be entered from Select via double-click. Clicking inside the
+        // equation keeps the popover open; clicking elsewhere commits it explicitly.
+        if self.math_edit.is_some() {
+            let tol = 10.0 / self.doc().camera.zoom;
+            let clicked_outside = response.clicked_by(PointerButton::Primary)
+                && response
+                    .interact_pointer_pos()
+                    .map(|sp| {
+                        let wp = screen_to_world(sp, &self.doc().camera, viewport);
+                        !self.math_edit.as_ref().is_some_and(|state| {
+                            self.docs[self.active_doc]
+                                .layers
+                                .get(state.layer_idx)
+                                .and_then(|layer| {
+                                    layer.maths.iter().find(|m| m.id == state.math_id)
+                                })
+                                .is_some_and(|math| {
+                                    math_world_bounds(math).expand(tol).contains(wp)
+                                })
+                        })
+                    })
+                    .unwrap_or(false);
+            if clicked_outside {
+                self.commit_math_edit();
+            } else {
+                // The popover owns editing; do not start selection/move gestures from
+                // clicks inside the equation or unrelated canvas activity.
+                return;
+            }
         }
         let cam = self.doc().camera;
         let tol = 10.0 / cam.zoom;
@@ -4711,23 +5856,35 @@ impl DraftStudioApp {
             }
         }
 
-        // 2) Double-click on a selected Polyline edge inserts a new vertex at that exact point
+        // 2) Double-click: edit Math, or insert vertex on selected Polyline edge
         if response.double_clicked_by(PointerButton::Primary) {
-            if let (Some(poly_id), Some(sp)) = (single_poly_id, response.interact_pointer_pos()) {
+            if let Some(sp) = response.interact_pointer_pos() {
                 let wp = screen_to_world(sp, &cam, viewport);
-                let hit = self
-                    .find_shape(poly_id)
-                    .and_then(|sh| sh.polyline_closest_segment_world(wp, tol));
-                if let Some((insert_idx, proj_world)) = hit {
-                    self.push_undo();
-                    if let Some(sh) = self.find_shape_mut(poly_id) {
-                        if let Some(new_idx) =
-                            sh.insert_polyline_vertex_world(insert_idx, proj_world)
-                        {
-                            self.selected_vertex = Some((poly_id, new_idx));
-                        }
+                if let Some(SceneObjectRef::Math(mid)) = self.hit_test_topmost_object(wp, tol) {
+                    if let Some(li) = self.docs[self.active_doc]
+                        .layers
+                        .iter()
+                        .position(|l| l.maths.iter().any(|m| m.id == mid))
+                    {
+                        self.enter_math_edit_for_object(li, mid, false);
+                        return;
                     }
-                    return;
+                }
+                if let Some(poly_id) = single_poly_id {
+                    let hit = self
+                        .find_shape(poly_id)
+                        .and_then(|sh| sh.polyline_closest_segment_world(wp, tol));
+                    if let Some((insert_idx, proj_world)) = hit {
+                        self.push_undo();
+                        if let Some(sh) = self.find_shape_mut(poly_id) {
+                            if let Some(new_idx) =
+                                sh.insert_polyline_vertex_world(insert_idx, proj_world)
+                            {
+                                self.selected_vertex = Some((poly_id, new_idx));
+                            }
+                        }
+                        return;
+                    }
                 }
             }
         }
@@ -4998,6 +6155,8 @@ impl DraftStudioApp {
                                 *pushed_undo = true;
                             }
                             let sel = &self.selected_objects;
+                            let has_strokes =
+                                sel.iter().any(|r| matches!(r, SceneObjectRef::Stroke(_)));
                             for layer in &mut self.docs[self.active_doc].layers {
                                 if layer.locked {
                                     continue;
@@ -5022,8 +6181,17 @@ impl DraftStudioApp {
                                         t.translate(step);
                                     }
                                 }
+                                for m in &mut layer.maths {
+                                    if sel.contains(&SceneObjectRef::Math(m.id)) {
+                                        m.translate(step);
+                                    }
+                                }
                             }
-                            self.mark_scene_dirty();
+                            if has_strokes {
+                                self.mark_stroke_dirty();
+                            } else {
+                                self.mark_visual_dirty();
+                            }
                             *applied_delta = target_delta;
                         }
                     }
@@ -5117,7 +6285,19 @@ impl DraftStudioApp {
                                     t.box_height = (bh * sy.abs()).max(20.0);
                                 }
                             }
-                            self.mark_scene_dirty();
+                            for &(l_idx, m_idx, orig_tf) in &snapshot.maths {
+                                if let Some(m) =
+                                    layers.get_mut(l_idx).and_then(|l| l.maths.get_mut(m_idx))
+                                {
+                                    m.transform = orig_tf;
+                                    m.transform.scale_around(active_pivot, sx, sy);
+                                }
+                            }
+                            if snapshot.strokes.is_empty() {
+                                self.mark_visual_dirty();
+                            } else {
+                                self.mark_stroke_dirty();
+                            }
                         }
                     }
                     self.select_drag = next_drag;
@@ -5163,7 +6343,7 @@ impl DraftStudioApp {
                                     lock_aspect || shift,
                                 );
                             }
-                            self.mark_scene_dirty();
+                            self.mark_visual_dirty();
                         }
                     }
                     self.select_drag = next_drag;
@@ -5240,7 +6420,19 @@ impl DraftStudioApp {
                                     t.box_height = bh;
                                 }
                             }
-                            self.mark_scene_dirty();
+                            for &(l_idx, m_idx, orig_tf) in &snapshot.maths {
+                                if let Some(m) =
+                                    layers.get_mut(l_idx).and_then(|l| l.maths.get_mut(m_idx))
+                                {
+                                    m.transform = orig_tf;
+                                    m.transform.rotate_around(*pivot, delta);
+                                }
+                            }
+                            if snapshot.strokes.is_empty() {
+                                self.mark_visual_dirty();
+                            } else {
+                                self.mark_stroke_dirty();
+                            }
                         }
                     }
                     self.select_drag = next_drag;
@@ -5307,16 +6499,16 @@ impl DraftStudioApp {
                 let wp = screen_to_world(sp, &self.doc().camera, viewport);
                 let tol = (width * 0.6 / self.doc().camera.zoom).max(6.0 / self.doc().camera.zoom);
                 let idx = self.doc().active_layer;
-                let has_hit = self
+                let (has_hit, hit_strokes) = self
                     .doc()
                     .layers
                     .get(idx)
                     .map(|l| {
-                        l.is_editable()
-                            && (l.strokes.iter().any(|s| hit_test_stroke(s, wp, tol))
-                                || l.shapes.iter().any(|sh| sh.hit_test(wp, tol)))
+                        let strokes = l.strokes.iter().any(|s| hit_test_stroke(s, wp, tol));
+                        let shapes = l.shapes.iter().any(|sh| sh.hit_test(wp, tol));
+                        (l.is_editable() && (strokes || shapes), strokes)
                     })
-                    .unwrap_or(false);
+                    .unwrap_or((false, false));
                 if has_hit {
                     if !self.slice_pushed_undo {
                         self.push_undo();
@@ -5326,7 +6518,12 @@ impl DraftStudioApp {
                         layer.strokes.retain(|s| !hit_test_stroke(s, wp, tol));
                         layer.shapes.retain(|sh| !sh.hit_test(wp, tol));
                     }
-                    self.mark_scene_dirty();
+                    // Removing strokes changes stroke geometry; removing only shapes is structural.
+                    if hit_strokes {
+                        self.mark_scene_dirty();
+                    } else {
+                        self.mark_structure_dirty();
+                    }
                 }
             }
         } else {
@@ -5519,6 +6716,10 @@ impl DraftStudioApp {
         if !session.modified {
             return false;
         }
+        // Any tombstoned stroke or split fragment changes stroke geometry. A shape-only erase
+        // session only changes object identity/z-order and must keep the static VBO resident.
+        let touched_strokes =
+            session.tombstoned_strokes.iter().any(|&t| t) || !session.live_fragments.is_empty();
 
         // Finalize surviving live fragments with full-quality SVG outlines & bidirectional pressure
         let zoom = self.doc().camera.zoom;
@@ -5622,7 +6823,11 @@ impl DraftStudioApp {
         }
 
         self.prune_invalid_selection();
-        self.mark_scene_dirty();
+        if touched_strokes {
+            self.mark_scene_dirty();
+        } else {
+            self.mark_structure_dirty();
+        }
         true
     }
 
@@ -5819,6 +7024,8 @@ impl DraftStudioApp {
             self.push_undo();
             self.eraser_pushed_undo = true;
         }
+        // Stroke replacements change stroke geometry; shape-only erasure is structural.
+        let touched_strokes = !hit_stroke_replacements.is_empty();
 
         self.doc_mut().next_id = next_id;
         if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
@@ -5855,7 +7062,11 @@ impl DraftStudioApp {
                 layer.replace_strokes_in_z_order(&tombstoned_stroke_ids, &tombstoned_shape_ids);
             }
         }
-        self.mark_scene_dirty();
+        if touched_strokes {
+            self.mark_scene_dirty();
+        } else {
+            self.mark_structure_dirty();
+        }
         true
     }
 
@@ -6026,6 +7237,10 @@ impl eframe::App for DraftStudioApp {
         let theme = Theme::for_mode(self.ui_theme);
         theme.apply_to_context(ctx);
 
+        // Drop editors whose target/tool vanished before shortcuts are evaluated, so a
+        // stale editor can never keep the keyboard blocked.
+        self.reconcile_editor_lifecycle();
+
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.param_edit_undo_pushed = false;
         }
@@ -6065,8 +7280,17 @@ impl eframe::App for DraftStudioApp {
                 let cam = self.doc().camera;
                 let target_tier = tessellation_tier_for_zoom(cam.zoom);
                 let bucket_step = (rect.width().max(256.0) * 0.25 / cam.zoom.max(0.05)).max(16.0);
+                let zoom = cam.zoom.max(0.05);
+                let view_pad_world = 48.0 / zoom;
+                let world_view = Rect::from_center_size(
+                    Pos2::new(cam.center[0], cam.center[1]),
+                    Vec2::new(
+                        rect.width() / zoom + view_pad_world * 2.0,
+                        rect.height() / zoom + view_pad_world * 2.0,
+                    ),
+                );
                 let lod_key = (
-                    self.scene_revision,
+                    self.stroke_revision,
                     target_tier.to_bits(),
                     (cam.center[0] / bucket_step).floor() as i32,
                     (cam.center[1] / bucket_step).floor() as i32,
@@ -6075,14 +7299,6 @@ impl eframe::App for DraftStudioApp {
                     && self.eraser_session.is_none()
                     && self.last_lod_scan_key != lod_key
                 {
-                    let pad_w = 48.0 / cam.zoom.max(0.05);
-                    let world_view = Rect::from_center_size(
-                        Pos2::new(cam.center[0], cam.center[1]),
-                        Vec2::new(
-                            rect.width() / cam.zoom.max(0.05) + pad_w * 2.0,
-                            rect.height() / cam.zoom.max(0.05) + pad_w * 2.0,
-                        ),
-                    );
                     let mut upgraded_any = false;
                     for layer in &mut self.docs[self.active_doc].layers {
                         if !layer.visible {
@@ -6111,18 +7327,19 @@ impl eframe::App for DraftStudioApp {
                         }
                     }
                     if upgraded_any {
-                        self.mark_scene_dirty();
+                        // Only stroke tessellation changed; no object identity/order changes.
+                        self.mark_stroke_dirty();
                         self.last_lod_scan_key =
-                            (self.scene_revision, lod_key.1, lod_key.2, lod_key.3);
+                            (self.stroke_revision, lod_key.1, lod_key.2, lod_key.3);
                     } else {
                         self.last_lod_scan_key = lod_key;
                     }
                 }
 
-                // Sync GPU-resident static VBO/EBO ONLY if committed document state changed
+                // Sync GPU-resident static VBO/EBO ONLY if committed stroke geometry changed.
                 if let (Some(ref gpu), Some(ref gl)) = (&self.gpu_canvas, &self.gl) {
                     if let Ok(mut guard) = gpu.lock() {
-                        guard.sync_document(gl, self.doc(), self.scene_revision);
+                        guard.sync_document(gl, self.doc(), self.stroke_revision);
                         guard.begin_frame_stats();
                     }
                 }
@@ -6135,15 +7352,22 @@ impl eframe::App for DraftStudioApp {
                 }
                 self.prepare_image_assets(ctx);
 
-                // Refresh O(1) per-layer non-GPU flag cache only when committed document changed
-                if self.layer_run_cache_rev != self.scene_revision {
+                // Refresh O(1) per-layer non-GPU flag cache only when stroke membership changed.
+                if self.layer_run_cache_rev != self.stroke_revision {
                     self.layer_has_non_gpu.clear();
                     for layer in &self.docs[self.active_doc].layers {
                         self.layer_has_non_gpu
                             .push(layer.strokes.iter().any(|s| !is_gpu_mesh_stroke(s.tool)));
                     }
-                    self.layer_run_cache_rev = self.scene_revision;
+                    self.layer_run_cache_rev = self.stroke_revision;
                 }
+
+                // Rebuild ID-to-index maps once per structure revision, never per visible object.
+                self.ensure_layer_render_indices();
+                let editing_text = self
+                    .text_edit
+                    .as_ref()
+                    .map(|state| (state.layer_idx, state.text_id));
 
                 // Draw all visible layers bottom-to-top, preserving exact interleaved z-order.
                 let check_overlays =
@@ -6169,7 +7393,7 @@ impl eframe::App for DraftStudioApp {
                             match z[i] {
                                 SceneObjectRef::Stroke(stroke_id) => {
                                     // Batch consecutive GPU-mesh strokes that are contiguous in the stroke array.
-                                    let Some(s_idx) = layer.strokes.iter().position(|s| s.id == stroke_id) else {
+                                    let Some(s_idx) = self.layer_object_index(layer_idx, SceneObjectRef::Stroke(stroke_id), layer) else {
                                         i += 1;
                                         continue;
                                     };
@@ -6219,7 +7443,7 @@ impl eframe::App for DraftStudioApp {
                                         let mut run_indices: Vec<usize> = Vec::new();
                                         while i < z.len() {
                                             if let SceneObjectRef::Stroke(sid) = z[i] {
-                                                let Some(si) = layer.strokes.iter().position(|s| s.id == sid) else {
+                                                let Some(si) = self.layer_object_index(layer_idx, SceneObjectRef::Stroke(sid), layer) else {
                                                     break;
                                                 };
                                                 let tomb = eraser_on_layer
@@ -6275,7 +7499,7 @@ impl eframe::App for DraftStudioApp {
                                     }
                                 }
                                 SceneObjectRef::Shape(shape_id) => {
-                                    let Some(sh_idx) = layer.shapes.iter().position(|sh| sh.id == shape_id) else {
+                                    let Some(sh_idx) = self.layer_object_index(layer_idx, SceneObjectRef::Shape(shape_id), layer) else {
                                         i += 1;
                                         continue;
                                     };
@@ -6297,7 +7521,7 @@ impl eframe::App for DraftStudioApp {
                                     i += 1;
                                 }
                                 SceneObjectRef::Image(image_id) => {
-                                    let Some(img_idx) = layer.images.iter().position(|im| im.id == image_id) else {
+                                    let Some(img_idx) = self.layer_object_index(layer_idx, SceneObjectRef::Image(image_id), layer) else {
                                         i += 1;
                                         continue;
                                     };
@@ -6330,11 +7554,23 @@ impl eframe::App for DraftStudioApp {
                                     i += 1;
                                 }
                                 SceneObjectRef::Text(text_id) => {
-                                    let Some(text_obj) = layer.texts.iter().find(|t| t.id == text_id).cloned() else {
+                                    let Some(text_idx) = self.layer_object_index(layer_idx, SceneObjectRef::Text(text_id), layer) else {
                                         i += 1;
                                         continue;
                                     };
+                                    // Cull before shaping: off-screen text costs zero layout work.
+                                    // The actively edited, selected, or hovered object is never culled.
                                     let is_sel = self.selected_objects.contains(&SceneObjectRef::Text(text_id));
+                                    let must_draw = is_sel
+                                        || self.hovered_object == Some(SceneObjectRef::Text(text_id))
+                                        || editing_text == Some((layer_idx, text_id));
+                                    if !must_draw
+                                        && !world_view.intersects(layer.texts[text_idx].cull_bounds())
+                                    {
+                                        i += 1;
+                                        continue;
+                                    }
+                                    let text_obj = layer.texts[text_idx].clone();
                                     if self.hovered_object == Some(SceneObjectRef::Text(text_id)) {
                                         let wb = text_obj.world_bounds();
                                         let smin = world_to_screen(wb.min, &cam, rect);
@@ -6360,6 +7596,59 @@ impl eframe::App for DraftStudioApp {
                                         let smin = world_to_screen(wb.min, &cam, rect);
                                         let smax = world_to_screen(wb.max, &cam, rect);
                                         painter.rect_stroke(Rect::from_min_max(smin, smax), 0.0, EguiStroke::new(1.5, theme.accent), egui::StrokeKind::Outside);
+                                    }
+                                    i += 1;
+                                }
+                                SceneObjectRef::Math(math_id) => {
+                                    let Some(math_idx) = self.layer_object_index(layer_idx, SceneObjectRef::Math(math_id), layer) else {
+                                        i += 1;
+                                        continue;
+                                    };
+                                    let math_obj = layer.maths[math_idx].clone();
+                                    let is_sel = self.selected_objects.contains(&SceneObjectRef::Math(math_id));
+                                    let base_col = Color32::from_rgba_unmultiplied(
+                                        math_obj.color[0], math_obj.color[1], math_obj.color[2],
+                                        ((math_obj.opacity * layer.opacity).clamp(0.0, 1.0) * 255.0) as u8,
+                                    );
+                                    let display = matches!(math_obj.display, crate::model::MathDisplayMode::Display);
+                                    let px_per_em = 48.0_f32 * cam.zoom * math_obj.transform.scale[0].abs().max(math_obj.transform.scale[1].abs()).max(0.1);
+                                    let origin_screen = world_to_screen(math_obj.transform.pos(), &cam, rect);
+                                    let edit_state = self.math_edit.as_ref().filter(|e| e.math_id == math_id);
+                                    let latex_preview = if let Some(es) = edit_state {
+                                        if es.error.is_some() && !es.last_valid_latex.trim().is_empty() { es.last_valid_latex.as_str() } else { es.latex.as_str() }
+                                    } else { math_obj.latex.as_str() };
+                                    if latex_preview.trim().is_empty() {
+                                        if is_sel || edit_state.is_some() {
+                                            let r = Rect::from_min_size(origin_screen, egui::vec2(120.0, 28.0));
+                                            painter.rect_stroke(r, 2.0, EguiStroke::new(1.0, theme.accent), egui::StrokeKind::Outside);
+                                            painter.text(r.left_top()+egui::vec2(4.0,4.0), egui::Align2::LEFT_TOP, "Math", egui::FontId::proportional(12.0), theme.text_muted);
+                                        }
+                                        i += 1; continue;
+                                    }
+                                    match crate::math_poc::layout_latex(latex_preview, display, base_col) {
+                                        Ok(dl) => {
+                                            crate::math_poc::render_drawlist(&painter, &dl, origin_screen, px_per_em);
+                                            let b = dl.bounds_em;
+                                            let min = world_to_screen(math_obj.transform.local_to_world(Pos2::new(b.min_x * 48.0, -b.max_y * 48.0)), &cam, rect);
+                                            let max = world_to_screen(math_obj.transform.local_to_world(Pos2::new(b.max_x * 48.0, -b.min_y * 48.0)), &cam, rect);
+                                            let wb = Rect::from_min_max(Pos2::new(min.x.min(max.x), min.y.min(max.y)), Pos2::new(min.x.max(max.x), min.y.max(max.y)));
+                                            if self.hovered_object == Some(SceneObjectRef::Math(math_id)) {
+                                                painter.rect_stroke(wb, 0.0, EguiStroke::new(1.0, theme.accent), egui::StrokeKind::Outside);
+                                            }
+                                            if is_sel || edit_state.is_some() {
+                                                painter.rect_stroke(wb, 0.0, EguiStroke::new(1.5, theme.accent), egui::StrokeKind::Outside);
+                                            }
+                                            if let Some(es) = edit_state {
+                                                if let Some(err) = &es.error {
+                                                    painter.text(wb.left_bottom()+egui::vec2(0.0,4.0), egui::Align2::LEFT_TOP, format!("Invalid LaTeX: {}", err), egui::FontId::proportional(11.0), Color32::RED);
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let r = Rect::from_min_size(origin_screen, egui::vec2(180.0, 24.0));
+                                            painter.rect_stroke(r, 2.0, EguiStroke::new(1.0, Color32::RED), egui::StrokeKind::Outside);
+                                            painter.text(r.left_top() + egui::vec2(4.0, 4.0), egui::Align2::LEFT_TOP, format!("Math error: {}", e.message), egui::FontId::proportional(12.0), Color32::RED);
+                                        }
                                     }
                                     i += 1;
                                 }
@@ -6608,7 +7897,14 @@ impl eframe::App for DraftStudioApp {
 
                         // Render text objects in canonical order (after images).
                         for text_obj in &layer.texts {
+                            // Cull before shaping; never cull edited/selected/hovered objects.
                             let is_sel = self.selected_objects.contains(&SceneObjectRef::Text(text_obj.id));
+                            let must_draw = is_sel
+                                || self.hovered_object == Some(SceneObjectRef::Text(text_obj.id))
+                                || editing_text == Some((layer_idx, text_obj.id));
+                            if !must_draw && !world_view.intersects(text_obj.cull_bounds()) {
+                                continue;
+                            }
                             if self.hovered_object == Some(SceneObjectRef::Text(text_obj.id)) {
                                 let wb = text_obj.world_bounds();
                                 let smin = world_to_screen(wb.min, &cam, rect);
@@ -6633,6 +7929,47 @@ impl eframe::App for DraftStudioApp {
                                 let smin = world_to_screen(wb.min, &cam, rect);
                                 let smax = world_to_screen(wb.max, &cam, rect);
                                 painter.rect_stroke(Rect::from_min_max(smin, smax), 0.0, EguiStroke::new(1.5, theme.accent), egui::StrokeKind::Outside);
+                            }
+                        }
+
+                        // Render math objects in canonical order (after texts).
+                        for math_obj in &layer.maths {
+                            let is_sel = self.selected_objects.contains(&SceneObjectRef::Math(math_obj.id));
+                            let base_col = Color32::from_rgba_unmultiplied(math_obj.color[0], math_obj.color[1], math_obj.color[2], ((math_obj.opacity * layer.opacity).clamp(0.0, 1.0) * 255.0) as u8);
+                            let display = matches!(math_obj.display, crate::model::MathDisplayMode::Display);
+                            let px_per_em = 48.0_f32 * cam.zoom * math_obj.transform.scale[0].abs().max(math_obj.transform.scale[1].abs()).max(0.1);
+                            let origin_screen = world_to_screen(math_obj.transform.pos(), &cam, rect);
+                            let edit_state = self.math_edit.as_ref().filter(|e| e.math_id == math_obj.id);
+                            let latex_preview = if let Some(es) = edit_state {
+                                if es.error.is_some() && !es.last_valid_latex.trim().is_empty() { es.last_valid_latex.as_str() } else { es.latex.as_str() }
+                            } else { math_obj.latex.as_str() };
+                            if latex_preview.trim().is_empty() {
+                                if is_sel || edit_state.is_some() {
+                                    let r = Rect::from_min_size(origin_screen, egui::vec2(120.0, 28.0));
+                                    painter.rect_stroke(r, 2.0, EguiStroke::new(1.0, theme.accent), egui::StrokeKind::Outside);
+                                }
+                                continue;
+                            }
+                            match crate::math_poc::layout_latex(latex_preview, display, base_col) {
+                                Ok(dl) => {
+                                    crate::math_poc::render_drawlist(&painter, &dl, origin_screen, px_per_em);
+                                    let b = dl.bounds_em;
+                                    let min = world_to_screen(math_obj.transform.local_to_world(Pos2::new(b.min_x * 48.0, -b.max_y * 48.0)), &cam, rect);
+                                    let max = world_to_screen(math_obj.transform.local_to_world(Pos2::new(b.max_x * 48.0, -b.min_y * 48.0)), &cam, rect);
+                                    let wb = Rect::from_min_max(Pos2::new(min.x.min(max.x), min.y.min(max.y)), Pos2::new(min.x.max(max.x), min.y.max(max.y)));
+                                    if self.hovered_object == Some(SceneObjectRef::Math(math_obj.id)) {
+                                        painter.rect_stroke(wb, 0.0, EguiStroke::new(1.0, theme.accent), egui::StrokeKind::Outside);
+                                    }
+                                    if is_sel || edit_state.is_some() { painter.rect_stroke(wb, 0.0, EguiStroke::new(1.5, theme.accent), egui::StrokeKind::Outside); }
+                                    if let Some(es) = edit_state { if let Some(err) = &es.error {
+                                        painter.text(wb.left_bottom()+egui::vec2(0.0,4.0), egui::Align2::LEFT_TOP, format!("Invalid LaTeX: {}", err), egui::FontId::proportional(11.0), Color32::RED);
+                                    }}
+                                }
+                                Err(e) => {
+                                    let r = Rect::from_min_size(origin_screen, egui::vec2(180.0, 24.0));
+                                    painter.rect_stroke(r, 2.0, EguiStroke::new(1.0, Color32::RED), egui::StrokeKind::Outside);
+                                    painter.text(r.left_top()+egui::vec2(4.0,4.0), egui::Align2::LEFT_TOP, format!("Math error: {}", e.message), egui::FontId::proportional(12.0), Color32::RED);
+                                }
                             }
                         }
                     }
@@ -6754,50 +8091,45 @@ impl eframe::App for DraftStudioApp {
                     self.doc().settings.show_measurements,
                 );
 
-                // Active text-edit caret/selection overlay
+                // Active text-edit caret/selection overlay.
+                // The editor owns the authoritative cursor/selection; query its shaped
+                // buffer directly and scale the unzoomed layout into screen space.
                 if let Some(state) = &self.text_edit {
                     if let Some(layer) = self.docs[self.active_doc].layers.get(state.layer_idx) {
                         if let Some(text_obj) = layer.texts.iter().find(|t| t.id == state.text_id) {
                             let origin_screen = world_to_screen(text_obj.transform.pos(), &cam, rect);
-                            let max_w = if matches!(text_obj.box_mode, crate::model::TextBoxMode::Bounded) {
-                                Some(text_obj.box_width.max(20.0) * cam.zoom)
-                            } else { None };
-                            let mut style = text_obj.typography.clone();
-                            style.font_size_px = (style.font_size_px * cam.zoom).max(1.0);
-                            let layout = self.text_engine.layout_text(&text_obj.plain_text(), &style, max_w);
-                            // cursor
+                            let zoom = cam.zoom.max(1e-4);
                             let cursor = state.editor.cursor();
-                            let mut byte_idx = 0usize;
-                            for (i, line) in state.editor.with_buffer(|b| b.lines.iter().map(|l| l.text().to_string()).collect::<Vec<_>>()).iter().enumerate() {
-                                if i < cursor.line { byte_idx += line.len() + 1; } else { byte_idx += cursor.index.min(line.len()); break; }
-                            }
-                            if let Some((cx, cy_top, cy_bot)) = layout.cursor_position(byte_idx) {
-                                let p1 = Pos2::new(origin_screen.x + cx, origin_screen.y + cy_top);
-                                let p2 = Pos2::new(origin_screen.x + cx, origin_screen.y + cy_bot);
+                            let selection = state.editor.selection_bounds();
+                            let (caret, spans) = state.editor.with_buffer(|buffer| {
+                                let mut caret = None;
+                                let mut spans: Vec<(f32, f32, f32, f32)> = Vec::new();
+                                for run in buffer.layout_runs() {
+                                    if caret.is_none() {
+                                        if let Some(x) = run.cursor_position(&cursor) {
+                                            caret = Some((x, run.line_top, run.line_height));
+                                        }
+                                    }
+                                    if let Some((start, end)) = selection {
+                                        for (x, w) in run.highlight(start, end) {
+                                            spans.push((x, run.line_top, w, run.line_height));
+                                        }
+                                    }
+                                }
+                                (caret, spans)
+                            });
+                            if let Some((cx, top, height)) = caret {
+                                let x = origin_screen.x + cx * zoom;
+                                let p1 = Pos2::new(x, origin_screen.y + top * zoom);
+                                let p2 = Pos2::new(x, origin_screen.y + (top + height) * zoom);
                                 painter.line_segment([p1, p2], EguiStroke::new(1.5, theme.accent));
                             }
-                            // selection
-                            if let Some((start, end)) = state.editor.selection_bounds() {
-                                let s_idx = {
-                                    let mut idx = 0usize;
-                                    let lines: Vec<String> = state.editor.with_buffer(|b| b.lines.iter().map(|l| l.text().to_string()).collect());
-                                    for (i, line) in lines.iter().enumerate() {
-                                        if i < start.line { idx += line.len() + 1; } else { idx += start.index.min(line.len()); break; }
-                                    }
-                                    idx
-                                };
-                                let e_idx = {
-                                    let mut idx = 0usize;
-                                    let lines: Vec<String> = state.editor.with_buffer(|b| b.lines.iter().map(|l| l.text().to_string()).collect());
-                                    for (i, line) in lines.iter().enumerate() {
-                                        if i < end.line { idx += line.len() + 1; } else { idx += end.index.min(line.len()); break; }
-                                    }
-                                    idx
-                                };
-                                for r in layout.selection_rects(s_idx, e_idx) {
-                                    let sr = Rect::from_min_max(Pos2::new(origin_screen.x + r.x, origin_screen.y + r.y), Pos2::new(origin_screen.x + r.x + r.w, origin_screen.y + r.y + r.h));
-                                    painter.rect_filled(sr, 0.0, Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 40));
-                                }
+                            for (x, top, w, height) in spans {
+                                let sr = Rect::from_min_size(
+                                    Pos2::new(origin_screen.x + x * zoom, origin_screen.y + top * zoom),
+                                    Vec2::new(w * zoom, height * zoom),
+                                );
+                                painter.rect_filled(sr, 0.0, Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 40));
                             }
                         }
                     }
@@ -7085,6 +8417,25 @@ impl eframe::App for DraftStudioApp {
                 &tablet_diag,
                 &mut actions,
             );
+        }
+
+        if let Some(edit) = self.math_edit.clone() {
+            if let Some(layer) = self.docs[self.active_doc].layers.get(edit.layer_idx) {
+                if let Some(obj) = layer.maths.iter().find(|m| m.id == edit.math_id) {
+                    let mut ui_state = MathEditorUiState {
+                        latex: edit.latex.clone(),
+                        error: edit.error.clone(),
+                        last_valid_latex: edit.last_valid_latex.clone(),
+                        display: obj.display,
+                        color: obj.color,
+                        opacity: obj.opacity,
+                        scale: obj.transform.scale[0]
+                            .abs()
+                            .max(obj.transform.scale[1].abs()),
+                    };
+                    draw_math_editor_popover(ctx, &theme, &mut ui_state, &mut actions);
+                }
+            }
         }
 
         let toast_str = self.toast.as_ref().map(|(s, _)| s.as_str());
@@ -8077,6 +9428,191 @@ mod tests {
         doc.layers.push(layer);
         doc.active_layer = 0;
         doc
+    }
+
+    #[test]
+    fn rendering_revisions_have_explicit_owners() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        let (scene0, stroke0, structure0) = (
+            app.scene_revision,
+            app.stroke_revision,
+            app.structure_revision,
+        );
+
+        app.mark_visual_dirty();
+        assert_ne!(app.scene_revision, scene0);
+        assert_eq!(app.stroke_revision, stroke0);
+        assert_eq!(app.structure_revision, structure0);
+
+        let scene1 = app.scene_revision;
+        app.mark_stroke_dirty();
+        assert_ne!(app.scene_revision, scene1);
+        assert_ne!(app.stroke_revision, stroke0);
+        assert_eq!(app.structure_revision, structure0);
+
+        let (scene2, stroke1) = (app.scene_revision, app.stroke_revision);
+        app.mark_structure_dirty();
+        assert_ne!(app.scene_revision, scene2);
+        assert_eq!(app.stroke_revision, stroke1);
+        assert_ne!(app.structure_revision, structure0);
+
+        let (scene3, stroke2, structure2) = (
+            app.scene_revision,
+            app.stroke_revision,
+            app.structure_revision,
+        );
+        app.mark_scene_dirty();
+        assert_ne!(app.scene_revision, scene3);
+        assert_ne!(app.stroke_revision, stroke2);
+        assert_ne!(app.structure_revision, structure2);
+
+        // Taking an undo snapshot alone must not invalidate resident stroke geometry.
+        let stroke3 = app.stroke_revision;
+        app.push_undo();
+        assert_eq!(app.stroke_revision, stroke3);
+    }
+
+    #[test]
+    fn text_edit_never_invalidates_stroke_geometry() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        app.docs[0] = build_benchmark_doc(2, 4, false);
+        app.active_doc = 0;
+        let id = app.doc_mut().alloc_id();
+        let text = crate::model::TextObject::new(id, Pos2::new(0.0, 0.0));
+        app.doc_mut().layers[0].push_text(text);
+        app.mark_structure_dirty();
+
+        let stroke_before = app.stroke_revision;
+        let scene_before = app.scene_revision;
+        app.enter_text_edit_for_object(0, id, TextEditMode::EditExisting);
+        if let Some(state) = app.text_edit.as_mut() {
+            state.editor.insert_string("edited text", None);
+        }
+        app.commit_text_edit();
+
+        assert_eq!(
+            app.stroke_revision, stroke_before,
+            "text edits must not invalidate the static stroke VBO"
+        );
+        assert_ne!(
+            app.scene_revision, scene_before,
+            "text edits must still refresh visual content"
+        );
+        assert_eq!(app.doc().layers[0].texts[0].plain_text(), "edited text");
+    }
+
+    #[test]
+    fn z_order_index_cache_resolves_and_falls_back_after_unexpected_mutation() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        app.docs[0] = build_benchmark_doc(4, 4, false);
+        app.active_doc = 0;
+        app.doc_mut().layers[0].ensure_z_order_populated();
+        app.mark_structure_dirty();
+        app.ensure_layer_render_indices();
+
+        {
+            let layer = &app.doc().layers[0];
+            assert_eq!(layer.z_order.len(), layer.strokes.len());
+            for (i, stroke) in layer.strokes.iter().enumerate() {
+                assert_eq!(
+                    app.layer_object_index(0, SceneObjectRef::Stroke(stroke.id), layer),
+                    Some(i),
+                    "cached map must resolve every object without scanning"
+                );
+            }
+        }
+
+        // Simulate a missed invalidation: mutate order without bumping the structure revision.
+        // The cached slot must fail id validation and fall back to a correct linear resolution.
+        let moved = app.doc_mut().layers[0].strokes.remove(0);
+        let moved_id = moved.id;
+        app.doc_mut().layers[0].strokes.push(moved);
+        let layer = &app.doc().layers[0];
+        assert_eq!(
+            app.layer_object_index(0, SceneObjectRef::Stroke(moved_id), layer),
+            Some(layer.strokes.len() - 1)
+        );
+    }
+
+    #[test]
+    fn shape_only_edits_keep_stroke_geometry_resident() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        app.docs[0] = build_benchmark_doc(3, 4, false);
+        app.active_doc = 0;
+        let shape_id = app.doc_mut().alloc_id();
+        let shape = build_shape_from_drag(
+            shape_id,
+            Pos2::new(0.0, 0.0),
+            Pos2::new(90.0, 60.0),
+            true,
+            false,
+            &app.shape_cfg,
+        );
+        app.doc_mut().layers[0].push_shape(shape);
+        app.doc_mut().layers[0].ensure_z_order_populated();
+        app.mark_structure_dirty();
+
+        let stroke_before = app.stroke_revision;
+        let scene_before = app.scene_revision;
+        let structure_before = app.structure_revision;
+
+        // Shape-only move: visual content changes, stroke geometry and identity do not.
+        app.selected_objects.clear();
+        app.selected_objects.insert(SceneObjectRef::Shape(shape_id));
+        app.nudge_selection_or_vertex(Vec2::new(5.0, 0.0));
+        assert_eq!(app.stroke_revision, stroke_before);
+        assert_ne!(app.scene_revision, scene_before);
+        assert_eq!(app.structure_revision, structure_before);
+
+        // Shape-only duplicate: identity/order changes, stroke geometry does not.
+        let structure_before_dup = app.structure_revision;
+        app.duplicate_selection();
+        assert_eq!(app.stroke_revision, stroke_before);
+        assert_ne!(app.structure_revision, structure_before_dup);
+
+        // Shape-only delete: identity/order changes, stroke geometry does not.
+        app.selected_objects.clear();
+        app.selected_objects.insert(SceneObjectRef::Shape(shape_id));
+        let structure_before_del = app.structure_revision;
+        app.delete_selection();
+        assert_eq!(app.stroke_revision, stroke_before);
+        assert_ne!(app.structure_revision, structure_before_del);
     }
 
     #[test]
@@ -9214,5 +10750,422 @@ mod tests {
         assert_eq!(app.doc().total_images(), 0);
         app.redo();
         assert_eq!(app.doc().total_images(), 1);
+    }
+
+    fn text_edit_test_app() -> (DraftStudioApp, u64) {
+        let mut app = make_clean_clipboard_test_app();
+        app.active_tool = TOOL_IDX_TEXT;
+        let layer_idx = app.doc().active_layer;
+        let id = app.doc_mut().alloc_id();
+        let mut obj = crate::model::TextObject::new(id, Pos2::new(0.0, 0.0));
+        obj.set_plain_text("start");
+        app.doc_mut().layers[layer_idx].push_text(obj);
+        app.enter_text_edit_for_object(layer_idx, id, TextEditMode::EditExisting);
+        (app, id)
+    }
+
+    fn text_edit_object_text(app: &DraftStudioApp, id: u64) -> String {
+        app.doc()
+            .layers
+            .iter()
+            .flat_map(|layer| layer.texts.iter())
+            .find(|text| text.id == id)
+            .map(|text| text.plain_text())
+            .unwrap_or_default()
+    }
+
+    fn key_event(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    fn text_key_events(c: char) -> Vec<egui::Event> {
+        let key = match c {
+            'e' => Key::E,
+            's' => Key::S,
+            'l' => Key::L,
+            'h' => Key::H,
+            'g' => Key::G,
+            'b' => Key::B,
+            'm' => Key::M,
+            'a' => Key::A,
+            'c' => Key::C,
+            other => panic!("unsupported test character {other:?}"),
+        };
+        vec![key_event(key), egui::Event::Text(c.to_string())]
+    }
+
+    fn run_editor_frame(
+        app: &mut DraftStudioApp,
+        ctx: &Context,
+        vp: Rect,
+        events: Vec<egui::Event>,
+    ) -> Vec<UiAction> {
+        let mut actions = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(vp),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_shortcuts(ctx, &mut actions);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    let response = ui.allocate_rect(rect, Sense::click_and_drag());
+                    if app.tools[app.active_tool].kind == ToolKind::Text {
+                        app.handle_text_tool(ctx, &response, rect);
+                    }
+                });
+            },
+        );
+        actions
+    }
+
+    fn run_pointer_frame(
+        app: &mut DraftStudioApp,
+        ctx: &Context,
+        vp: Rect,
+        events: Vec<egui::Event>,
+    ) {
+        let mut actions = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(vp),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_shortcuts(ctx, &mut actions);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    let response = ui.allocate_rect(rect, Sense::click_and_drag());
+                    if app.tools[app.active_tool].kind == ToolKind::Text {
+                        app.handle_text_tool(ctx, &response, rect);
+                    }
+                });
+            },
+        );
+        app.apply_actions(actions, vp);
+    }
+
+    fn click_canvas(app: &mut DraftStudioApp, ctx: &Context, vp: Rect, screen_pos: Pos2) {
+        // egui resolves a click when press and release arrive in the same pass.
+        run_pointer_frame(
+            app,
+            ctx,
+            vp,
+            vec![
+                egui::Event::PointerMoved(screen_pos),
+                egui::Event::PointerButton {
+                    pos: screen_pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerButton {
+                    pos: screen_pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn text_editing_owns_keyboard_and_plain_letter_words_type_fully() {
+        let (mut app, id) = text_edit_test_app();
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // Every letter in these words maps to a global shortcut. None may fire while editing.
+        for word in ["else", "slhgbm", "mesh", "else"] {
+            for c in word.chars() {
+                let actions = run_editor_frame(&mut app, &ctx, vp, text_key_events(c));
+                assert!(
+                    actions.is_empty(),
+                    "global shortcut fired while typing '{c}'"
+                );
+                assert_eq!(
+                    app.active_tool, TOOL_IDX_TEXT,
+                    "tool changed while typing '{c}'"
+                );
+                assert!(
+                    app.text_edit.is_some(),
+                    "editor closed unexpectedly while typing '{c}'"
+                );
+            }
+        }
+        assert_eq!(
+            text_edit_object_text(&app, id),
+            "startelseslhgbmmeshelse",
+            "typed buffer must contain every character"
+        );
+    }
+
+    #[test]
+    fn escape_commits_text_edit_and_restores_global_shortcuts() {
+        let (mut app, id) = text_edit_test_app();
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        for c in "abc".chars() {
+            let actions = run_editor_frame(&mut app, &ctx, vp, text_key_events(c));
+            assert!(actions.is_empty());
+        }
+        let undo_before_commit = app.undo_stack.len();
+
+        let actions = run_editor_frame(&mut app, &ctx, vp, vec![key_event(Key::Escape)]);
+        assert!(
+            actions.is_empty(),
+            "Escape must not leak into global shortcut actions"
+        );
+        assert!(app.text_edit.is_none(), "Escape must commit the editor");
+        assert_eq!(app.active_tool, TOOL_IDX_TEXT);
+        assert_eq!(
+            app.undo_stack.len(),
+            undo_before_commit,
+            "commit itself must not add a second undo entry"
+        );
+        assert_eq!(text_edit_object_text(&app, id), "startabc");
+
+        // With the editor gone, ordinary shortcuts must work again.
+        let actions = run_editor_frame(&mut app, &ctx, vp, vec![key_event(Key::E)]);
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, UiAction::SelectTool(i) if *i == TOOL_IDX_ERASER)));
+        app.apply_actions(actions, vp);
+        assert_eq!(app.active_tool, TOOL_IDX_ERASER);
+    }
+
+    #[test]
+    fn text_edit_click_to_place_moves_caret() {
+        let (mut app, id) = text_edit_test_app();
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        assert_eq!(text_edit_object_text(&app, id), "start");
+
+        // Move caret to start with Home, then click near the end of the text.
+        let _ = run_editor_frame(&mut app, &ctx, vp, vec![key_event(Key::Home)]);
+        let before = app
+            .text_edit
+            .as_ref()
+            .map(|s| s.editor.cursor().index)
+            .unwrap_or(usize::MAX);
+        assert_eq!(before, 0);
+
+        let (origin_screen, zoom) = {
+            let doc = app.doc();
+            let layer = &doc.layers[doc.active_layer];
+            let text_obj = layer.texts.iter().find(|t| t.id == id).expect("text obj");
+            (
+                crate::geometry::world_to_screen(text_obj.transform.pos(), &doc.camera, vp),
+                doc.camera.zoom,
+            )
+        };
+        // Click inside the text bounds to place caret near end.
+        let click_pos = Pos2::new(origin_screen.x + 40.0 * zoom, origin_screen.y + 12.0 * zoom);
+        click_canvas(&mut app, &ctx, vp, click_pos);
+        let after = app
+            .text_edit
+            .as_ref()
+            .map(|s| s.editor.cursor().index)
+            .unwrap_or(0);
+        assert!(after > 0, "click-to-place should move caret from start");
+    }
+
+    #[test]
+    fn text_edit_click_outside_commits_and_switches_to_select() {
+        let (mut app, id) = text_edit_test_app();
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let text_count_before = app
+            .doc()
+            .layers
+            .iter()
+            .map(|l| l.texts.len())
+            .sum::<usize>();
+
+        // Settle egui state.
+        let _ = run_editor_frame(&mut app, &ctx, vp, vec![]);
+        let outside = {
+            let doc = app.doc();
+            let layer = &doc.layers[doc.active_layer];
+            let text_obj = layer.texts.iter().find(|t| t.id == id).expect("text obj");
+            let origin =
+                crate::geometry::world_to_screen(text_obj.transform.pos(), &doc.camera, vp);
+            Pos2::new(origin.x + 300.0, origin.y + 200.0)
+        };
+        click_canvas(&mut app, &ctx, vp, outside);
+        assert!(app.text_edit.is_none(), "editing session must end");
+        assert_eq!(
+            app.active_tool, TOOL_IDX_SELECT,
+            "must switch to Select tool"
+        );
+        let text_count_after = app
+            .doc()
+            .layers
+            .iter()
+            .map(|l| l.texts.len())
+            .sum::<usize>();
+        assert_eq!(
+            text_count_after, text_count_before,
+            "outside click must not create text"
+        );
+    }
+
+    #[test]
+    fn tool_and_mode_switches_commit_active_editors() {
+        let (mut app, id) = text_edit_test_app();
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        for c in "ab".chars() {
+            run_editor_frame(&mut app, &ctx, vp, text_key_events(c));
+        }
+        app.apply_actions(vec![UiAction::SelectTool(TOOL_IDX_SELECT)], vp);
+        assert!(app.text_edit.is_none(), "tool switch must commit text edit");
+        assert_eq!(text_edit_object_text(&app, id), "startab");
+
+        // Shapes mode bypasses the tool dispatcher; it must also commit.
+        app.active_tool = TOOL_IDX_TEXT;
+        app.enter_text_edit_for_object(app.doc().active_layer, id, TextEditMode::EditExisting);
+        app.apply_actions(vec![UiAction::ActivateShapes], vp);
+        assert!(app.text_edit.is_none(), "shapes mode must commit text edit");
+
+        // Math editing is likewise committed by tool transitions.
+        app.shapes_active = false;
+        app.active_tool = app
+            .tools
+            .iter()
+            .position(|slot| slot.kind == ToolKind::Math)
+            .expect("math tool slot");
+        let layer_idx = app.doc().active_layer;
+        let math_id = app.doc_mut().alloc_id();
+        let math = crate::model::MathObject::new(math_id, Pos2::new(80.0, 80.0));
+        app.doc_mut().layers[layer_idx].push_math(math);
+        app.enter_math_edit_for_object(layer_idx, math_id, false);
+        assert!(app.math_edit.is_some());
+        app.apply_actions(vec![UiAction::SelectTool(TOOL_IDX_SELECT)], vp);
+        assert!(app.math_edit.is_none(), "tool switch must commit math edit");
+
+        // Safety net: an editor orphaned by a direct state change is reconciled.
+        app.active_tool = TOOL_IDX_TEXT;
+        app.enter_text_edit_for_object(layer_idx, id, TextEditMode::EditExisting);
+        app.active_tool = TOOL_IDX_SELECT;
+        app.reconcile_editor_lifecycle();
+        assert!(
+            app.text_edit.is_none(),
+            "orphaned editor must be reconciled away"
+        );
+        assert_eq!(text_edit_object_text(&app, id), "startab");
+    }
+
+    #[test]
+    fn math_editing_blocks_global_shortcuts_and_escape_commits() {
+        let mut app = make_clean_clipboard_test_app();
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let layer_idx = app.doc().active_layer;
+        let math_id = app.doc_mut().alloc_id();
+        let math = crate::model::MathObject::new(math_id, Pos2::new(0.0, 0.0));
+        app.doc_mut().layers[layer_idx].push_math(math);
+        app.active_tool = app
+            .tools
+            .iter()
+            .position(|slot| slot.kind == ToolKind::Math)
+            .expect("math tool slot");
+        app.enter_math_edit_for_object(layer_idx, math_id, false);
+        assert!(app.math_edit.is_some());
+
+        let actions = run_editor_frame(&mut app, &ctx, vp, vec![key_event(Key::E)]);
+        assert!(
+            actions.is_empty(),
+            "global shortcut fired while math editing"
+        );
+        assert_eq!(
+            app.active_tool,
+            app.tools
+                .iter()
+                .position(|s| s.kind == ToolKind::Math)
+                .unwrap()
+        );
+        assert!(app.math_edit.is_some(), "math editor closed unexpectedly");
+
+        let actions = run_editor_frame(&mut app, &ctx, vp, vec![key_event(Key::Escape)]);
+        assert!(actions.is_empty(), "Escape must not leak into shortcuts");
+        assert!(app.math_edit.is_none(), "Escape must commit math editing");
+
+        let actions = run_editor_frame(&mut app, &ctx, vp, vec![key_event(Key::E)]);
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, UiAction::SelectTool(i) if *i == TOOL_IDX_ERASER)));
+    }
+
+    #[test]
+    fn click_inside_active_text_keeps_editing_and_outside_commits() {
+        let (mut app, id) = text_edit_test_app();
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let layer_idx = app.doc().active_layer;
+
+        // Put a math object above the text in canonical z-order so topmost hit-testing
+        // would otherwise report Math and terminate the text edit.
+        let math_id = app.doc_mut().alloc_id();
+        let math = crate::model::MathObject::new(math_id, Pos2::new(10.0, 20.0));
+        app.doc_mut().layers[layer_idx].push_math(math);
+
+        let text_bounds = app.doc().layers[layer_idx]
+            .texts
+            .iter()
+            .find(|t| t.id == id)
+            .expect("text")
+            .world_bounds();
+        let math_bounds = math_world_bounds(
+            app.doc().layers[layer_idx]
+                .maths
+                .iter()
+                .find(|m| m.id == math_id)
+                .expect("math"),
+        );
+        let overlap = text_bounds.intersect(math_bounds);
+        assert!(overlap.is_positive(), "test needs overlapping objects");
+
+        let inside_screen = world_to_screen(overlap.center(), &app.doc().camera, vp);
+        click_canvas(&mut app, &ctx, vp, inside_screen);
+        assert!(
+            app.text_edit.is_some(),
+            "click inside the edited text must keep editing"
+        );
+
+        let outside_world = Pos2::new(400.0, 250.0);
+        let outside_screen = world_to_screen(outside_world, &app.doc().camera, vp);
+        click_canvas(&mut app, &ctx, vp, outside_screen);
+        assert!(
+            app.text_edit.is_none(),
+            "click outside the edited text must commit"
+        );
+    }
+
+    #[test]
+    fn multiline_text_edit_starts_caret_at_end_of_last_line() {
+        let mut app = make_clean_clipboard_test_app();
+        app.active_tool = TOOL_IDX_TEXT;
+        let layer_idx = app.doc().active_layer;
+        let id = app.doc_mut().alloc_id();
+        let mut obj = crate::model::TextObject::new(id, Pos2::ZERO);
+        obj.set_plain_text("alpha\nbeta");
+        app.doc_mut().layers[layer_idx].push_text(obj);
+        app.enter_text_edit_for_object(layer_idx, id, TextEditMode::EditExisting);
+
+        let cursor = app.text_edit.as_ref().expect("editor").editor.cursor();
+        assert_eq!(cursor.line, 1, "caret must be on the final line");
+        assert_eq!(cursor.index, 4, "caret must be at the end of 'beta'");
     }
 }

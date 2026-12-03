@@ -136,6 +136,25 @@ pub enum UiAction {
     EditSelectedTextItalic {
         italic: bool,
     },
+    MathEditSetLatex {
+        latex: String,
+    },
+    MathEditCommit,
+    MathEditCancel,
+    MathSetDisplay {
+        display: crate::model::MathDisplayMode,
+    },
+    MathSetColor {
+        color: [u8; 4],
+    },
+    MathSetOpacity {
+        opacity: f32,
+        continuous: bool,
+    },
+    MathSetScale {
+        scale: f32,
+        continuous: bool,
+    },
     SelectionBringForward,
     SelectionSendBackward,
     SelectionBringToFront,
@@ -196,6 +215,7 @@ pub enum SelectionCategory {
     OnlyShapes,
     OnlyImages,
     OnlyTexts,
+    OnlyMaths,
     Mixed,
 }
 
@@ -255,11 +275,20 @@ pub struct SelectedTextInspector {
     pub opacity: f32,
 }
 
+#[derive(Debug, Clone)]
+pub struct SelectedMathInspector {
+    pub latex: String,
+    pub display: crate::model::MathDisplayMode,
+    pub color: [u8; 4],
+    pub opacity: f32,
+}
+
 pub struct SelectionSummary {
     pub stroke_count: usize,
     pub shape_count: usize,
     pub image_count: usize,
     pub text_count: usize,
+    pub math_count: usize,
     pub any_shape_filled: bool,
     pub any_shape_supports_fill: bool,
     pub single_shape_kind: Option<ShapeKind>,
@@ -269,11 +298,12 @@ pub struct SelectionSummary {
     pub selected_vertex_index: Option<usize>,
     pub has_copied_style: bool,
     pub single_text: Option<SelectedTextInspector>,
+    pub single_math: Option<SelectedMathInspector>,
 }
 
 impl SelectionSummary {
     pub fn total(&self) -> usize {
-        self.stroke_count + self.shape_count + self.image_count + self.text_count
+        self.stroke_count + self.shape_count + self.image_count + self.text_count + self.math_count
     }
 
     pub fn category(&self) -> SelectionCategory {
@@ -282,6 +312,7 @@ impl SelectionSummary {
             self.shape_count > 0,
             self.image_count > 0,
             self.text_count > 0,
+            self.math_count > 0,
         ]
         .iter()
         .filter(|&&b| b)
@@ -294,6 +325,8 @@ impl SelectionSummary {
             SelectionCategory::OnlyImages
         } else if self.text_count > 0 {
             SelectionCategory::OnlyTexts
+        } else if self.math_count > 0 {
+            SelectionCategory::OnlyMaths
         } else if self.shape_count > 0 {
             SelectionCategory::OnlyShapes
         } else {
@@ -318,6 +351,13 @@ impl SelectionSummary {
                 "Text".to_string()
             } else {
                 format!("{} texts", self.text_count)
+            };
+        }
+        if self.category() == SelectionCategory::OnlyMaths {
+            return if self.math_count == 1 {
+                "Math".to_string()
+            } else {
+                format!("{} math objects", self.math_count)
             };
         }
         match (self.stroke_count, self.shape_count) {
@@ -637,7 +677,7 @@ pub fn draw_top_right_bar(
 pub fn draw_tool_wheel(
     ctx: &Context,
     theme: &Theme,
-    tools: &mut [ToolSlot; 11],
+    tools: &mut [ToolSlot; 12],
     active_tool: usize,
     shapes_active: bool,
     show_shape_picker: bool,
@@ -2656,6 +2696,7 @@ fn draw_selection_summary_card(
                     SelectionCategory::OnlyShapes => "Shapes",
                     SelectionCategory::OnlyImages => "Images",
                     SelectionCategory::OnlyTexts => "Text",
+                    SelectionCategory::OnlyMaths => "Math",
                     SelectionCategory::Mixed => "Mixed Selection",
                     SelectionCategory::None => "Selection",
                 };
@@ -3471,6 +3512,126 @@ pub fn draw_settings_popover(
 
 /// Bottom floating Contextual Selection Bar (mixed strokes & shapes) or balanced Status Pill.
 #[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone)]
+pub struct MathEditorUiState {
+    pub latex: String,
+    pub error: Option<String>,
+    pub last_valid_latex: String,
+    pub display: crate::model::MathDisplayMode,
+    pub color: [u8; 4],
+    pub opacity: f32,
+    pub scale: f32,
+}
+
+pub fn draw_math_editor_popover(
+    ctx: &Context,
+    theme: &Theme,
+    state: &mut MathEditorUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    use egui::{RichText, Window};
+    Window::new("Math Editor")
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 80.0))
+        .default_width(360.0)
+        .collapsible(false)
+        .resizable(true)
+        .show(ctx, |ui| {
+            ui.label(RichText::new("LaTeX").color(theme.text).strong());
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut state.latex)
+                    .desired_rows(5)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("\\frac{a}{b}, \\sum_{i=1}^{n} x_i, ..."),
+            );
+            if resp.changed() {
+                actions.push(UiAction::MathEditSetLatex {
+                    latex: state.latex.clone(),
+                });
+            }
+
+            if let Some(err) = &state.error {
+                ui.colored_label(Color32::from_rgb(220, 80, 80), format!("Error: {err}"));
+                if !state.last_valid_latex.trim().is_empty() {
+                    ui.colored_label(theme.text_muted, "Keeping last valid preview.");
+                }
+            } else {
+                ui.colored_label(Color32::from_rgb(80, 180, 120), "Valid LaTeX");
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Mode").color(theme.text));
+                let is_display = matches!(state.display, crate::model::MathDisplayMode::Display);
+                if ui.selectable_label(is_display, "Display").clicked() {
+                    actions.push(UiAction::MathSetDisplay {
+                        display: crate::model::MathDisplayMode::Display,
+                    });
+                    state.display = crate::model::MathDisplayMode::Display;
+                }
+                if ui.selectable_label(!is_display, "Inline").clicked() {
+                    actions.push(UiAction::MathSetDisplay {
+                        display: crate::model::MathDisplayMode::Inline,
+                    });
+                    state.display = crate::model::MathDisplayMode::Inline;
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Opacity").color(theme.text));
+                let mut op = state.opacity;
+                if ui.add(egui::Slider::new(&mut op, 0.05..=1.0)).changed() {
+                    state.opacity = op;
+                    actions.push(UiAction::MathSetOpacity {
+                        opacity: op,
+                        continuous: true,
+                    });
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Size").color(theme.text));
+                let mut sc = state.scale;
+                if ui.add(egui::Slider::new(&mut sc, 0.25..=4.0)).changed() {
+                    state.scale = sc;
+                    actions.push(UiAction::MathSetScale {
+                        scale: sc,
+                        continuous: true,
+                    });
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Color").color(theme.text));
+                let mut c = [
+                    state.color[0] as f32 / 255.0,
+                    state.color[1] as f32 / 255.0,
+                    state.color[2] as f32 / 255.0,
+                ];
+                if ui.color_edit_button_rgb(&mut c).changed() {
+                    state.color = [
+                        (c[0] * 255.0) as u8,
+                        (c[1] * 255.0) as u8,
+                        (c[2] * 255.0) as u8,
+                        state.color[3],
+                    ];
+                    actions.push(UiAction::MathSetColor { color: state.color });
+                }
+            });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Commit").clicked() {
+                    actions.push(UiAction::MathEditCommit);
+                }
+                if ui.button("Cancel").clicked() {
+                    actions.push(UiAction::MathEditCancel);
+                }
+            });
+            ui.small("Esc also commits. Invalid LaTeX keeps the last valid preview.");
+        });
+}
+
 pub fn draw_bottom_bar(
     ctx: &Context,
     theme: &Theme,
@@ -3709,6 +3870,7 @@ pub fn draw_bottom_bar(
                                         }
                                     }
                                     SelectionCategory::OnlyTexts => {}
+                                    SelectionCategory::OnlyMaths => {}
                                     SelectionCategory::Mixed | SelectionCategory::None => {}
                                 }
 
@@ -4823,6 +4985,14 @@ fn draw_tool_glyph(painter: &Painter, c: Pos2, kind: ToolKind, ink: Color32, swa
                 [c + Vec2::new(-3.0, 6.5), c + Vec2::new(3.0, 6.5)],
                 EguiStroke::new(1.4_f32, ink),
             );
+        }
+        ToolKind::Math => {
+            // Math glyph: simple sigma/summation
+            let s = EguiStroke::new(1.7_f32, ink);
+            painter.line_segment([c + Vec2::new(5.5, -5.5), c + Vec2::new(-4.5, -5.5)], s);
+            painter.line_segment([c + Vec2::new(-4.5, -5.5), c + Vec2::new(1.5, 0.0)], s);
+            painter.line_segment([c + Vec2::new(1.5, 0.0), c + Vec2::new(-4.5, 5.5)], s);
+            painter.line_segment([c + Vec2::new(-4.5, 5.5), c + Vec2::new(5.5, 5.5)], s);
         }
     }
 }

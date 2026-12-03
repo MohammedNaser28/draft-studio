@@ -300,12 +300,12 @@ pub fn is_gpu_mesh_stroke(tool: ToolKind) -> bool {
     )
 }
 
-/// Compute a fast O(L) scene signature combining explicit mutation revision with layer state
+/// Compute a fast O(L) scene signature combining the stroke-geometry revision with layer state
 /// (visible, opacity, stroke counts) so direct UI layer mutations always invalidate cleanly.
-pub fn compute_scene_signature(doc: &Document, scene_revision: u64) -> u64 {
+pub fn compute_scene_signature(doc: &Document, geometry_revision: u64) -> u64 {
     let mut h = DefaultHasher::new();
     doc.id.hash(&mut h);
-    scene_revision.hash(&mut h);
+    geometry_revision.hash(&mut h);
     doc.layers.len().hash(&mut h);
     for layer in &doc.layers {
         layer.id.hash(&mut h);
@@ -485,18 +485,19 @@ impl GpuCanvasRenderer {
         }
     }
 
-    /// Synchronize the GPU-resident static VBO/EBO ONLY if committed document state changed.
+    /// Synchronize the GPU-resident static VBO/EBO ONLY if committed stroke geometry changed.
+    /// Non-stroke scene edits (text/math/shape/image/layer metadata) must not reach this cache.
     /// Returns `true` if a GPU upload was performed.
     pub fn sync_document(
         &mut self,
         gl: &glow::Context,
         doc: &Document,
-        scene_revision: u64,
+        stroke_revision: u64,
     ) -> bool {
         if self.destroyed {
             return false;
         }
-        let sig = compute_scene_signature(doc, scene_revision);
+        let sig = compute_scene_signature(doc, stroke_revision);
         if sig == self.uploaded_signature && self.stats.static_uploads > 0 {
             return false;
         }

@@ -16,6 +16,7 @@ mod input;
 mod input_linux;
 #[cfg(target_os = "linux")]
 mod input_wayland;
+mod math_poc;
 mod model;
 mod palette;
 mod pressure;

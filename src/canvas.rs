@@ -519,6 +519,9 @@ pub fn draw_stroke(
         ToolKind::Text => {
             // Text objects are rendered as scene objects, not stroke paths.
         }
+        ToolKind::Math => {
+            // Math objects are rendered as scene objects, not stroke paths.
+        }
     }
 }
 
