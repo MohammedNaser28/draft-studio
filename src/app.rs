@@ -295,6 +295,12 @@ pub enum ShowcasePreset {
     ImageCrop,
     ImagesMixed,
     ImagesZoom,
+    PanelWorkspaceMath,
+    PanelWorkspaceMathOnly,
+    PanelWorkspaceLayers,
+    PanelLayersBrush,
+    PanelWorkspaceDark,
+    PanelLayersTextColor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -594,8 +600,14 @@ impl DraftStudioApp {
         let repaint_for_images = repaint_ctx.clone();
 
         let open_shapes_ui = preset == ShowcasePreset::ShapesPicker;
-        let show_color_wheel = preset == ShowcasePreset::ColorPalette;
-        let show_brush_dynamics = preset == ShowcasePreset::BrushDynamicsPanel;
+        let show_color_wheel = matches!(
+            preset,
+            ShowcasePreset::ColorPalette | ShowcasePreset::PanelLayersTextColor
+        );
+        let show_brush_dynamics = matches!(
+            preset,
+            ShowcasePreset::BrushDynamicsPanel | ShowcasePreset::PanelLayersBrush
+        );
         let show_layers = !matches!(
             preset,
             ShowcasePreset::BrushesShowcase
@@ -604,6 +616,14 @@ impl DraftStudioApp {
                 | ShowcasePreset::Handwriting100
                 | ShowcasePreset::Handwriting320
                 | ShowcasePreset::Handwriting55
+                | ShowcasePreset::PanelWorkspaceMathOnly
+        );
+        let show_settings = matches!(
+            preset,
+            ShowcasePreset::PanelWorkspaceMath
+                | ShowcasePreset::PanelWorkspaceMathOnly
+                | ShowcasePreset::PanelWorkspaceLayers
+                | ShowcasePreset::PanelWorkspaceDark
         );
         let mut active_tool = if preset == ShowcasePreset::EraserSelected {
             TOOL_IDX_ERASER
@@ -697,6 +717,41 @@ impl DraftStudioApp {
             }
         }
 
+        let mut math_edit_state: Option<MathEditState> = None;
+        if preset == ShowcasePreset::PanelLayersTextColor {
+            active_tool = TOOL_IDX_SELECT;
+            let text_id = docs[0].alloc_id();
+            let active_l = docs[0].active_layer;
+            let mut text = crate::model::TextObject::new(text_id, Pos2::new(120.0, 180.0));
+            text.text = "Panel layout check".to_string();
+            text.typography.font_size_px = 28.0;
+            docs[0].layers[active_l].texts.push(text);
+            selected_objects.insert(SceneObjectRef::Text(text_id));
+        } else if matches!(
+            preset,
+            ShowcasePreset::PanelWorkspaceMath | ShowcasePreset::PanelWorkspaceMathOnly
+        ) {
+            active_tool = TOOL_IDX_SELECT;
+            let math_id = docs[0].alloc_id();
+            let active_l = docs[0].active_layer;
+            let latex = r"\int_0^1 x^2\,dx = \frac{1}{3}".to_string();
+            let mut math = crate::model::MathObject::new(math_id, Pos2::new(220.0, 220.0));
+            math.latex = latex.clone();
+            docs[0].layers[active_l].maths.push(math);
+            selected_objects.insert(SceneObjectRef::Math(math_id));
+            math_edit_state = Some(MathEditState {
+                layer_idx: active_l,
+                math_id,
+                latex: latex.clone(),
+                original_latex: latex.clone(),
+                last_valid_latex: latex,
+                error: None,
+                is_new: false,
+            });
+        } else if preset == ShowcasePreset::PanelLayersBrush {
+            active_tool = 1; // Fountain Pen
+        }
+
         let gpu_canvas = gl.as_ref().and_then(|gl_ctx| {
             match GpuCanvasRenderer::new(gl_ctx) {
                 Ok(renderer) => Some(Arc::new(Mutex::new(renderer))),
@@ -724,7 +779,11 @@ impl DraftStudioApp {
             active_doc: 0,
             tools,
             active_tool,
-            ui_theme: UiTheme::Light,
+            ui_theme: if preset == ShowcasePreset::PanelWorkspaceDark {
+                UiTheme::Dark
+            } else {
+                UiTheme::Light
+            },
             shapes_active: open_shapes_ui,
             show_shape_picker: open_shapes_ui,
             shape_cfg: ShapeToolConfig::default(),
@@ -735,7 +794,7 @@ impl DraftStudioApp {
             show_color_wheel,
             show_brush_dynamics,
             show_layers,
-            show_settings: false,
+            show_settings,
             guide: ShapeGuide::default(),
             guide_drag: GuideDrag::None,
             input_collector,
@@ -789,7 +848,7 @@ impl DraftStudioApp {
             layer_render_indices_doc: usize::MAX,
             text_engine: crate::text::TextEngine::new(),
             text_edit: None,
-            math_edit: None,
+            math_edit: math_edit_state,
             math_layout_cache: HashMap::new(),
             selected_objects,
             selected_vertex,
@@ -2313,7 +2372,7 @@ impl DraftStudioApp {
         }
     }
 
-    fn apply_actions(&mut self, actions: Vec<UiAction>, viewport: Rect) {
+    fn apply_actions(&mut self, actions: Vec<UiAction>, viewport: Rect, ctx: &egui::Context) {
         for action in actions {
             match action {
                 UiAction::Undo => self.undo(),
@@ -2335,6 +2394,27 @@ impl DraftStudioApp {
                     self.commit_active_editors();
                     self.commit_eraser_session();
                     self.show_gallery = true;
+                    if self.show_color_wheel {
+                        crate::ui::clear_panel_resolved_pos(
+                            ctx,
+                            egui::Id::new("studio_color_wheel_popover"),
+                        );
+                    }
+                    if self.show_brush_dynamics {
+                        crate::ui::clear_panel_resolved_pos(
+                            ctx,
+                            egui::Id::new("brush_dynamics_popover"),
+                        );
+                    }
+                    if self.show_shape_picker {
+                        crate::ui::clear_panel_resolved_pos(
+                            ctx,
+                            egui::Id::new("floating_shape_picker"),
+                        );
+                    }
+                    if self.show_settings {
+                        crate::ui::clear_panel_resolved_pos(ctx, egui::Id::new("settings_popover"));
+                    }
                     self.show_color_wheel = false;
                     self.show_brush_dynamics = false;
                     self.show_shape_picker = false;
@@ -2407,6 +2487,12 @@ impl DraftStudioApp {
                     self.commit_active_editors();
                     self.commit_eraser_session();
                     self.shapes_active = false;
+                    if self.show_shape_picker {
+                        crate::ui::clear_panel_resolved_pos(
+                            ctx,
+                            egui::Id::new("floating_shape_picker"),
+                        );
+                    }
                     self.show_shape_picker = false;
                     self.active_polyline.clear();
                     self.active_shape_drag = None;
@@ -2440,8 +2526,25 @@ impl DraftStudioApp {
                     self.shapes_active = true;
                     self.show_shape_picker = !self.show_shape_picker;
                     if self.show_shape_picker {
+                        if self.show_color_wheel {
+                            crate::ui::clear_panel_resolved_pos(
+                                &ctx,
+                                egui::Id::new("studio_color_wheel_popover"),
+                            );
+                        }
+                        if self.show_brush_dynamics {
+                            crate::ui::clear_panel_resolved_pos(
+                                &ctx,
+                                egui::Id::new("brush_dynamics_popover"),
+                            );
+                        }
                         self.show_color_wheel = false;
                         self.show_brush_dynamics = false;
+                    } else {
+                        crate::ui::clear_panel_resolved_pos(
+                            &ctx,
+                            egui::Id::new("floating_shape_picker"),
+                        );
                     }
                 }
                 UiAction::SelectShapeKind(kind) => {
@@ -2453,6 +2556,12 @@ impl DraftStudioApp {
                     }
                     self.active_polyline.clear();
                     self.active_shape_drag = None;
+                    if self.show_shape_picker {
+                        crate::ui::clear_panel_resolved_pos(
+                            ctx,
+                            egui::Id::new("floating_shape_picker"),
+                        );
+                    }
                     self.show_shape_picker = false;
                 }
                 UiAction::SetShapeColorTarget(target) => {
@@ -2487,30 +2596,54 @@ impl DraftStudioApp {
                     } else if !self.selected_objects.is_empty()
                         && self.tools[self.active_tool].kind == ToolKind::Select
                     {
-                        self.tools[self.active_tool].set_color32(c);
+                        let has_texts = self
+                            .selected_objects
+                            .iter()
+                            .any(|r| matches!(r, SceneObjectRef::Text(_)));
                         let has_strokes = self
                             .selected_objects
                             .iter()
                             .any(|r| matches!(r, SceneObjectRef::Stroke(_)));
+                        let has_shapes = self
+                            .selected_objects
+                            .iter()
+                            .any(|r| matches!(r, SceneObjectRef::Shape(_)));
                         self.push_undo();
                         let selected = self.selected_objects.clone();
                         for layer in &mut self.doc_mut().layers {
                             if layer.locked {
                                 continue;
                             }
-                            for s in &mut layer.strokes {
-                                if selected.contains(&SceneObjectRef::Stroke(s.id)) {
-                                    s.color = rgba;
+                            if has_strokes {
+                                for s in &mut layer.strokes {
+                                    if selected.contains(&SceneObjectRef::Stroke(s.id)) {
+                                        s.color = rgba;
+                                    }
                                 }
                             }
-                            for sh in &mut layer.shapes {
-                                if selected.contains(&SceneObjectRef::Shape(sh.id)) {
-                                    sh.style.stroke_color = rgba;
+                            if has_shapes {
+                                for sh in &mut layer.shapes {
+                                    if selected.contains(&SceneObjectRef::Shape(sh.id)) {
+                                        sh.style.stroke_color = rgba;
+                                    }
+                                }
+                            }
+                            if has_texts {
+                                for t in &mut layer.texts {
+                                    if selected.contains(&SceneObjectRef::Text(t.id)) {
+                                        t.color = rgba;
+                                    }
                                 }
                             }
                         }
                         if has_strokes {
                             self.mark_stroke_dirty();
+                        }
+                        if has_texts || has_shapes {
+                            self.mark_visual_dirty();
+                        }
+                        if !has_texts {
+                            self.tools[self.active_tool].set_color32(c);
                         }
                     } else {
                         self.tools[self.active_tool].set_color32(c);
@@ -2519,8 +2652,25 @@ impl DraftStudioApp {
                 UiAction::ToggleColorWheel => {
                     self.show_color_wheel = !self.show_color_wheel;
                     if self.show_color_wheel {
+                        if self.show_shape_picker {
+                            crate::ui::clear_panel_resolved_pos(
+                                ctx,
+                                egui::Id::new("floating_shape_picker"),
+                            );
+                        }
+                        if self.show_brush_dynamics {
+                            crate::ui::clear_panel_resolved_pos(
+                                ctx,
+                                egui::Id::new("brush_dynamics_popover"),
+                            );
+                        }
                         self.show_shape_picker = false;
                         self.show_brush_dynamics = false;
+                    } else {
+                        crate::ui::clear_panel_resolved_pos(
+                            ctx,
+                            egui::Id::new("studio_color_wheel_popover"),
+                        );
                     }
                 }
                 UiAction::ToggleBrushDynamics => {
@@ -2531,10 +2681,33 @@ impl DraftStudioApp {
                     {
                         self.show_brush_dynamics = !self.show_brush_dynamics;
                         if self.show_brush_dynamics {
+                            if self.show_color_wheel {
+                                crate::ui::clear_panel_resolved_pos(
+                                    ctx,
+                                    egui::Id::new("studio_color_wheel_popover"),
+                                );
+                            }
+                            if self.show_shape_picker {
+                                crate::ui::clear_panel_resolved_pos(
+                                    ctx,
+                                    egui::Id::new("floating_shape_picker"),
+                                );
+                            }
                             self.show_color_wheel = false;
                             self.show_shape_picker = false;
+                        } else {
+                            crate::ui::clear_panel_resolved_pos(
+                                ctx,
+                                egui::Id::new("brush_dynamics_popover"),
+                            );
                         }
                     } else {
+                        if self.show_brush_dynamics {
+                            crate::ui::clear_panel_resolved_pos(
+                                ctx,
+                                egui::Id::new("brush_dynamics_popover"),
+                            );
+                        }
                         self.show_brush_dynamics = false;
                     }
                 }
@@ -2549,13 +2722,29 @@ impl DraftStudioApp {
                 UiAction::ToggleLayers => {
                     self.show_layers = !self.show_layers;
                     if self.show_layers {
+                        if self.show_settings {
+                            crate::ui::clear_panel_resolved_pos(
+                                ctx,
+                                egui::Id::new("settings_popover"),
+                            );
+                        }
                         self.show_settings = false;
+                    } else {
+                        crate::ui::clear_panel_resolved_pos(ctx, egui::Id::new("layers_drawer"));
                     }
                 }
                 UiAction::ToggleSettings => {
                     self.show_settings = !self.show_settings;
                     if self.show_settings {
+                        if self.show_layers {
+                            crate::ui::clear_panel_resolved_pos(
+                                ctx,
+                                egui::Id::new("layers_drawer"),
+                            );
+                        }
                         self.show_layers = false;
+                    } else {
+                        crate::ui::clear_panel_resolved_pos(ctx, egui::Id::new("settings_popover"));
                     }
                 }
                 UiAction::ToggleGrid => {
@@ -3005,6 +3194,7 @@ impl DraftStudioApp {
                 }
                 UiAction::MathEditCommit => {
                     self.commit_math_edit();
+                    crate::ui::clear_panel_resolved_pos(ctx, egui::Id::new("math_editor_popover"));
                 }
                 UiAction::MathEditCancel => {
                     if let Some(state) = self.math_edit.take() {
@@ -3013,6 +3203,10 @@ impl DraftStudioApp {
                             let Some(layer) =
                                 self.docs[self.active_doc].layers.get_mut(state.layer_idx)
                             else {
+                                crate::ui::clear_panel_resolved_pos(
+                                    ctx,
+                                    egui::Id::new("math_editor_popover"),
+                                );
                                 continue;
                             };
                             layer.maths.retain(|m| m.id != state.math_id);
@@ -3025,6 +3219,10 @@ impl DraftStudioApp {
                             let Some(layer) =
                                 self.docs[self.active_doc].layers.get_mut(state.layer_idx)
                             else {
+                                crate::ui::clear_panel_resolved_pos(
+                                    ctx,
+                                    egui::Id::new("math_editor_popover"),
+                                );
                                 continue;
                             };
                             if let Some(obj) =
@@ -3035,6 +3233,7 @@ impl DraftStudioApp {
                             self.mark_visual_dirty();
                         }
                     }
+                    crate::ui::clear_panel_resolved_pos(ctx, egui::Id::new("math_editor_popover"));
                 }
                 UiAction::MathSetDisplay { display } => {
                     let target_ids: Vec<u64> = if let Some(s) = &self.math_edit {
@@ -4981,6 +5180,12 @@ impl DraftStudioApp {
                         // and consume this event so it never creates a new text object.
                         self.commit_text_edit();
                         self.shapes_active = false;
+                        if self.show_shape_picker {
+                            crate::ui::clear_panel_resolved_pos(
+                                ctx,
+                                egui::Id::new("floating_shape_picker"),
+                            );
+                        }
                         self.show_shape_picker = false;
                         self.active_polyline.clear();
                         self.active_shape_drag = None;
@@ -5136,6 +5341,12 @@ impl DraftStudioApp {
                         }
                     }
                     self.active_polyline.push(wp);
+                    if self.show_shape_picker {
+                        crate::ui::clear_panel_resolved_pos(
+                            ctx,
+                            egui::Id::new("floating_shape_picker"),
+                        );
+                    }
                     self.show_shape_picker = false;
                 }
             }
@@ -5152,6 +5363,12 @@ impl DraftStudioApp {
                 let anchor = self.transform_draw_point(sp, viewport);
                 let preview = build_shape_from_drag(0, anchor, anchor, shift, alt, &self.shape_cfg);
                 self.active_shape_drag = Some((anchor, preview));
+                if self.show_shape_picker {
+                    crate::ui::clear_panel_resolved_pos(
+                        ctx,
+                        egui::Id::new("floating_shape_picker"),
+                    );
+                }
                 self.show_shape_picker = false;
             }
         }
@@ -8360,6 +8577,38 @@ impl eframe::App for DraftStudioApp {
             &mut actions,
         );
 
+        let mut active_floating_panels: Vec<egui::Id> = Vec::new();
+        if self.show_brush_dynamics
+            && !self.shapes_active
+            && self.tools[self.active_tool]
+                .kind
+                .supports_pressure_dynamics()
+        {
+            active_floating_panels.push(egui::Id::new("brush_dynamics_popover"));
+        }
+        if self.show_shape_picker {
+            active_floating_panels.push(egui::Id::new("floating_shape_picker"));
+        }
+        if self.show_color_wheel {
+            active_floating_panels.push(egui::Id::new("studio_color_wheel_popover"));
+        }
+        if self.show_layers {
+            active_floating_panels.push(egui::Id::new("layers_drawer"));
+        }
+        if self.show_settings {
+            active_floating_panels.push(egui::Id::new("settings_popover"));
+        }
+        let math_panel_active = self.math_edit.as_ref().is_some_and(|edit| {
+            self.docs[self.active_doc]
+                .layers
+                .get(edit.layer_idx)
+                .is_some_and(|layer| layer.maths.iter().any(|m| m.id == edit.math_id))
+        });
+        if math_panel_active {
+            active_floating_panels.push(egui::Id::new("math_editor_popover"));
+        }
+        crate::ui::set_active_floating_panels(ctx, &active_floating_panels);
+
         if self.show_brush_dynamics
             && !self.shapes_active
             && self.tools[self.active_tool]
@@ -8397,6 +8646,8 @@ impl eframe::App for DraftStudioApp {
                     ShapeColorTarget::Fill if insp.supports_fill_now => insp.fill_color32(),
                     _ => insp.stroke_color32(),
                 }
+            } else if let Some(ref txt) = sel_summary.single_text {
+                Color32::from_rgb(txt.color[0], txt.color[1], txt.color[2])
             } else {
                 self.tools[self.active_tool].color32()
             };
@@ -8459,7 +8710,7 @@ impl eframe::App for DraftStudioApp {
             draw_gallery_overlay(ctx, &theme, &self.docs, self.active_doc, &mut actions);
         }
 
-        self.apply_actions(actions, canvas_viewport);
+        self.apply_actions(actions, canvas_viewport, ctx);
         self.pending_paste_text = None;
         if let Some(copy_txt) = self.pending_egui_copy_text.take() {
             ctx.copy_text(copy_txt);
@@ -8642,6 +8893,7 @@ mod tests {
                 UiAction::SelectionAdjustWidth(2.0),
             ],
             Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)),
+            &egui::Context::default(),
         );
 
         // Delete duplicated pair & undo
@@ -8745,6 +8997,7 @@ mod tests {
                 },
             ],
             vp,
+            &egui::Context::default(),
         );
         assert_eq!(app.undo_stack.len(), 1);
         assert_eq!(app.find_shape(rr_id).unwrap().id, rr_id);
@@ -8772,6 +9025,7 @@ mod tests {
                 continuous: false,
             }],
             vp,
+            &egui::Context::default(),
         );
         assert!(matches!(
             app.find_shape(poly_id).unwrap().geometry,
@@ -8798,6 +9052,7 @@ mod tests {
                 continuous: false,
             }],
             vp,
+            &egui::Context::default(),
         );
         if let ShapeGeometry::Arc {
             start_angle,
@@ -8817,7 +9072,11 @@ mod tests {
         app.selected_objects.clear();
         app.selected_objects.insert(SceneObjectRef::Shape(pl_id));
         assert!(!app.selection_summary().any_shape_supports_fill);
-        app.apply_actions(vec![UiAction::ToggleSelectedPolylineClosed], vp);
+        app.apply_actions(
+            vec![UiAction::ToggleSelectedPolylineClosed],
+            vp,
+            &egui::Context::default(),
+        );
         assert!(app.find_shape(pl_id).unwrap().geometry.is_closed());
         assert!(app.selection_summary().any_shape_supports_fill);
         app.undo();
@@ -8906,7 +9165,11 @@ mod tests {
         app.redo();
 
         // Add vertex via action -> 4 vertices, new vertex selected
-        app.apply_actions(vec![UiAction::PolylineAddVertex], vp);
+        app.apply_actions(
+            vec![UiAction::PolylineAddVertex],
+            vp,
+            &egui::Context::default(),
+        );
         assert_eq!(
             app.find_shape(pl_id).unwrap().polyline_vertex_count(),
             Some(4)
@@ -8914,7 +9177,11 @@ mod tests {
         assert_eq!(app.selected_vertex, Some((pl_id, 2)));
 
         // Remove vertex -> back to 3 vertices
-        app.apply_actions(vec![UiAction::PolylineRemoveSelectedVertex], vp);
+        app.apply_actions(
+            vec![UiAction::PolylineRemoveSelectedVertex],
+            vp,
+            &egui::Context::default(),
+        );
         assert_eq!(
             app.find_shape(pl_id).unwrap().polyline_vertex_count(),
             Some(3)
@@ -9157,6 +9424,7 @@ mod tests {
         app.apply_actions(
             vec![UiAction::SelectionAdjustWidth(2.0)],
             Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0)),
+            &egui::Context::default(),
         );
 
         // Undo reverts width, rotate, scale, duplicate
@@ -9216,9 +9484,17 @@ mod tests {
 
         // Selecting Eraser via UiAction activates it independently and exits shapes/dynamics
         let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
-        app.apply_actions(vec![UiAction::ActivateShapes], vp);
+        app.apply_actions(
+            vec![UiAction::ActivateShapes],
+            vp,
+            &egui::Context::default(),
+        );
         assert!(app.shapes_active);
-        app.apply_actions(vec![UiAction::SelectTool(TOOL_IDX_ERASER)], vp);
+        app.apply_actions(
+            vec![UiAction::SelectTool(TOOL_IDX_ERASER)],
+            vp,
+            &egui::Context::default(),
+        );
         assert!(!app.shapes_active);
         assert_eq!(app.active_tool, TOOL_IDX_ERASER);
         assert_eq!(app.tools[app.active_tool].kind, ToolKind::Eraser);
@@ -9329,7 +9605,7 @@ mod tests {
         assert!(!svg.contains("NaN"));
 
         // Switching back to Pen works cleanly
-        app.apply_actions(vec![UiAction::SelectTool(0)], vp);
+        app.apply_actions(vec![UiAction::SelectTool(0)], vp, &egui::Context::default());
         assert_eq!(app.tools[app.active_tool].kind, ToolKind::Pen);
     }
 
@@ -9350,15 +9626,23 @@ mod tests {
         let r0 = app.scene_revision;
 
         // Deleting active document must bump scene revision so GPU VBO invalidates
-        app.apply_actions(vec![UiAction::DeleteDocument(0)], vp);
+        app.apply_actions(
+            vec![UiAction::DeleteDocument(0)],
+            vp,
+            &egui::Context::default(),
+        );
         assert_ne!(app.scene_revision, r0);
         let r1 = app.scene_revision;
 
         // Adding a new document and switching back must bump scene revision
-        app.apply_actions(vec![UiAction::NewDocument], vp);
+        app.apply_actions(vec![UiAction::NewDocument], vp, &egui::Context::default());
         assert_ne!(app.scene_revision, r1);
         let r2 = app.scene_revision;
-        app.apply_actions(vec![UiAction::SwitchDocument(0)], vp);
+        app.apply_actions(
+            vec![UiAction::SwitchDocument(0)],
+            vp,
+            &egui::Context::default(),
+        );
         assert_ne!(app.scene_revision, r2);
     }
 
@@ -10114,7 +10398,11 @@ mod tests {
         // 2) Paste at Cursor -> group center lands at cursor while pairwise relative offsets match
         let target_cursor = Pos2::new(320.0, -210.0);
         app.cursor_world = target_cursor;
-        app.apply_actions(vec![UiAction::ClipboardPasteAtCursor], vp);
+        app.apply_actions(
+            vec![UiAction::ClipboardPasteAtCursor],
+            vp,
+            &egui::Context::default(),
+        );
         assert_eq!(app.doc().layers[2].strokes.len(), 4);
         assert_eq!(app.doc().layers[2].shapes.len(), 4);
         let cursor_bounds = app
@@ -10410,7 +10698,7 @@ mod tests {
         let _ = ctx.run(raw, |ctx| {
             let mut actions = Vec::new();
             app.handle_shortcuts(ctx, &mut actions);
-            app.apply_actions(actions, vp);
+            app.apply_actions(actions, vp, &egui::Context::default());
         });
         assert!(app.clipboard.internal_payload().is_some());
 
@@ -10445,7 +10733,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.add(egui::TextEdit::singleline(&mut edit_buf).id(text_id));
             });
-            app.apply_actions(actions, vp);
+            app.apply_actions(actions, vp, &egui::Context::default());
         });
         assert!(
             edit_buf.contains("TypedTitle"),
@@ -10482,7 +10770,7 @@ mod tests {
         let _ = ctx.run(canvas_paste, |ctx| {
             let mut actions = Vec::new();
             app.handle_shortcuts(ctx, &mut actions);
-            app.apply_actions(actions, vp);
+            app.apply_actions(actions, vp, &egui::Context::default());
         });
         assert_eq!(
             app.doc().layers[1].shapes.len(),
@@ -10851,7 +11139,7 @@ mod tests {
                 });
             },
         );
-        app.apply_actions(actions, vp);
+        app.apply_actions(actions, vp, &egui::Context::default());
     }
 
     fn click_canvas(app: &mut DraftStudioApp, ctx: &Context, vp: Rect, screen_pos: Pos2) {
@@ -10940,7 +11228,7 @@ mod tests {
         assert!(actions
             .iter()
             .any(|a| matches!(a, UiAction::SelectTool(i) if *i == TOOL_IDX_ERASER)));
-        app.apply_actions(actions, vp);
+        app.apply_actions(actions, vp, &egui::Context::default());
         assert_eq!(app.active_tool, TOOL_IDX_ERASER);
     }
 
@@ -11029,14 +11317,22 @@ mod tests {
         for c in "ab".chars() {
             run_editor_frame(&mut app, &ctx, vp, text_key_events(c));
         }
-        app.apply_actions(vec![UiAction::SelectTool(TOOL_IDX_SELECT)], vp);
+        app.apply_actions(
+            vec![UiAction::SelectTool(TOOL_IDX_SELECT)],
+            vp,
+            &egui::Context::default(),
+        );
         assert!(app.text_edit.is_none(), "tool switch must commit text edit");
         assert_eq!(text_edit_object_text(&app, id), "startab");
 
         // Shapes mode bypasses the tool dispatcher; it must also commit.
         app.active_tool = TOOL_IDX_TEXT;
         app.enter_text_edit_for_object(app.doc().active_layer, id, TextEditMode::EditExisting);
-        app.apply_actions(vec![UiAction::ActivateShapes], vp);
+        app.apply_actions(
+            vec![UiAction::ActivateShapes],
+            vp,
+            &egui::Context::default(),
+        );
         assert!(app.text_edit.is_none(), "shapes mode must commit text edit");
 
         // Math editing is likewise committed by tool transitions.
@@ -11052,7 +11348,11 @@ mod tests {
         app.doc_mut().layers[layer_idx].push_math(math);
         app.enter_math_edit_for_object(layer_idx, math_id, false);
         assert!(app.math_edit.is_some());
-        app.apply_actions(vec![UiAction::SelectTool(TOOL_IDX_SELECT)], vp);
+        app.apply_actions(
+            vec![UiAction::SelectTool(TOOL_IDX_SELECT)],
+            vp,
+            &egui::Context::default(),
+        );
         assert!(app.math_edit.is_none(), "tool switch must commit math edit");
 
         // Safety net: an editor orphaned by a direct state change is reconciled.

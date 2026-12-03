@@ -104,6 +104,18 @@ fn parse_cli() -> CliOptions {
             preset = ShowcasePreset::ImagesMixed;
         } else if arg == "--showcase-images-zoom" {
             preset = ShowcasePreset::ImagesZoom;
+        } else if arg == "--showcase-panel-workspace-math" {
+            preset = ShowcasePreset::PanelWorkspaceMath;
+        } else if arg == "--showcase-panel-workspace-math-only" {
+            preset = ShowcasePreset::PanelWorkspaceMathOnly;
+        } else if arg == "--showcase-panel-workspace-layers" {
+            preset = ShowcasePreset::PanelWorkspaceLayers;
+        } else if arg == "--showcase-panel-layers-brush" {
+            preset = ShowcasePreset::PanelLayersBrush;
+        } else if arg == "--showcase-panel-workspace-dark" {
+            preset = ShowcasePreset::PanelWorkspaceDark;
+        } else if arg == "--showcase-panel-layers-text-color" {
+            preset = ShowcasePreset::PanelLayersTextColor;
         } else if arg == "--export-svg" {
             if let Some(path) = args.next() {
                 export_svg = Some(PathBuf::from(path));

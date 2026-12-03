@@ -40,6 +40,10 @@ enum VectorIcon {
     ArrowDown,
     Duplicate,
     Trash,
+    TextItalic,
+    AlignLeft,
+    AlignCenter,
+    AlignRight,
 }
 
 pub enum UiAction {
@@ -1225,15 +1229,32 @@ pub fn draw_brush_dynamics_popover(
     tablet: &TabletDiagnostics<'_>,
     actions: &mut Vec<UiAction>,
 ) {
-    let screen = ctx.screen_rect();
+    let _screen = ctx.screen_rect();
+    let safe = safe_panel_viewport(ctx);
     let popover_w = 278.0_f32;
-    let max_h = (screen.height() - 128.0).clamp(360.0, 680.0);
-    let top = clamp_panel_top(screen, (screen.height() - max_h) * 0.44, max_h);
-    let left = (space::LG + metrics::TOOL_WHEEL_WIDTH + space::MD)
-        .min((screen.max.x - popover_w - space::LG).max(space::LG));
+    let frame_oh = panel_frame_overhead(padding::PANEL);
+    let max_h = (safe.height() - space::SM).clamp(220.0, 680.0);
+    let outer = panel_outer_size(popover_w, max_h, padding::PANEL);
+    let left = (safe.min.x + metrics::TOOL_WHEEL_WIDTH + space::MD)
+        .min((safe.max.x - outer.x).max(safe.min.x));
+    let top = safe.min.y;
+    let pos = resolve_floating_panel_pos(
+        ctx,
+        Id::new("brush_dynamics_popover"),
+        Pos2::new(left, top),
+        outer,
+        &[
+            Id::new("layers_drawer"),
+            Id::new("math_editor_popover"),
+            Id::new("settings_popover"),
+            Id::new("studio_color_wheel_popover"),
+            Id::new("floating_shape_picker"),
+            Id::new("bottom_hud"),
+        ],
+    );
 
     Area::new(Id::new("brush_dynamics_popover"))
-        .fixed_pos(Pos2::new(left, top))
+        .fixed_pos(pos)
         .order(Order::Foreground)
         .show(ctx, |ui| {
             theme
@@ -1274,9 +1295,8 @@ pub fn draw_brush_dynamics_popover(
                     draw_live_brush_preview(ui, theme, slot, 40.0);
                     ui.add_space(space::XS + 2.0);
 
-                    let scroll_h = (max_h - 96.0).clamp(260.0, 560.0);
+                    let scroll_h = (max_h - frame_oh.y - 96.0).clamp(120.0, 560.0);
                     egui::ScrollArea::vertical()
-                        .min_scrolled_height(scroll_h)
                         .max_height(scroll_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
@@ -2533,13 +2553,44 @@ fn draw_selected_text_properties_card(
 
             // Font family
             let mut selected_family = insp.font_family.clone();
+            let app_fonts = [
+                "IBM Plex Sans",
+                "IBM Plex Sans Arabic",
+                "Excalifont",
+                "Caveat",
+            ];
+            let app_set: std::collections::HashSet<String> =
+                app_fonts.iter().map(|f| f.to_ascii_lowercase()).collect();
             egui::ComboBox::from_id_salt("text_font_family")
                 .selected_text(selected_family.clone())
                 .width(inner_width - 8.0)
                 .show_ui(ui, |ui| {
-                    for fam in font_families.iter().take(200) {
-                        if ui.selectable_label(&selected_family == fam, fam).clicked() {
+                    ui.set_min_width(inner_width - 24.0);
+                    ui.label(theme.rich_colored(TypeRole::BadgeNumeric, "APP FONTS", theme.accent));
+                    ui.add_space(space::XS);
+                    for fam in app_fonts {
+                        let is_selected = selected_family.eq_ignore_ascii_case(fam);
+                        if ui.selectable_label(is_selected, fam).clicked() {
+                            selected_family = fam.to_string();
+                        }
+                    }
+                    ui.add_space(space::SM);
+                    ui.separator();
+                    ui.add_space(space::XS);
+                    ui.label(theme.rich(TypeRole::BadgeNumeric, "SYSTEM FONTS"));
+                    ui.add_space(space::XS);
+                    let mut shown = 0usize;
+                    for fam in font_families.iter() {
+                        if app_set.contains(&fam.to_ascii_lowercase()) {
+                            continue;
+                        }
+                        let is_selected = &selected_family == fam;
+                        if ui.selectable_label(is_selected, fam).clicked() {
                             selected_family = fam.clone();
+                        }
+                        shown += 1;
+                        if shown >= 220 {
+                            break;
                         }
                     }
                 });
@@ -2595,62 +2646,67 @@ fn draw_selected_text_properties_card(
             }
 
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::XS + 2.0;
-                if text_pill_button(
+                ui.spacing_mut().item_spacing.x = space::XS;
+                if vector_icon_button(
                     ui,
                     theme,
-                    "I",
+                    VectorIcon::TextItalic,
+                    "Italic",
                     if insp.italic {
                         PillState::Active
                     } else {
                         PillState::Idle
                     },
-                    "Italic",
+                    true,
                 ) {
                     actions.push(UiAction::EditSelectedTextItalic {
                         italic: !insp.italic,
                     });
                 }
-                if text_pill_button(
+                ui.add_space(space::XS);
+                if vector_icon_button(
                     ui,
                     theme,
-                    "L",
+                    VectorIcon::AlignLeft,
+                    "Align left",
                     if matches!(insp.align, crate::text::TextAlign::Left) {
                         PillState::Active
                     } else {
                         PillState::Idle
                     },
-                    "Align left",
+                    true,
                 ) {
                     actions.push(UiAction::EditSelectedTextAlign {
                         align: crate::text::TextAlign::Left,
                     });
                 }
-                if text_pill_button(
+                if vector_icon_button(
                     ui,
                     theme,
-                    "C",
+                    VectorIcon::AlignCenter,
+                    "Align center",
                     if matches!(insp.align, crate::text::TextAlign::Center) {
                         PillState::Active
                     } else {
                         PillState::Idle
                     },
-                    "Align center",
+                    true,
                 ) {
                     actions.push(UiAction::EditSelectedTextAlign {
                         align: crate::text::TextAlign::Center,
                     });
                 }
-                if text_pill_button(
+                if vector_icon_button(
                     ui,
                     theme,
-                    "R",
+                    VectorIcon::AlignRight,
+                    "Align right",
                     if matches!(insp.align, crate::text::TextAlign::Right) {
                         PillState::Active
                     } else {
                         PillState::Idle
                     },
-                    "Align right",
+                    true,
                 ) {
                     actions.push(UiAction::EditSelectedTextAlign {
                         align: crate::text::TextAlign::Right,
@@ -2658,21 +2714,43 @@ fn draw_selected_text_properties_card(
                 }
             });
 
-            let mut col = [
-                insp.color[0] as f32 / 255.0,
-                insp.color[1] as f32 / 255.0,
-                insp.color[2] as f32 / 255.0,
-            ];
-            if ui.color_edit_button_rgb(&mut col).changed() {
-                actions.push(UiAction::EditSelectedTextColor {
-                    color: [
-                        (col[0] * 255.0) as u8,
-                        (col[1] * 255.0) as u8,
-                        (col[2] * 255.0) as u8,
-                        255,
-                    ],
+            ui.horizontal(|ui| {
+                ui.label(theme.rich(TypeRole::PropertyLabel, "Color"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let col = Color32::from_rgb(insp.color[0], insp.color[1], insp.color[2]);
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(52.0, 24.0), Sense::click());
+                    let fill = if resp.hovered() { col } else { col };
+                    ui.painter().rect_filled(r, radius::SM as f32, fill);
+                    ui.painter().rect_stroke(
+                        r,
+                        radius::SM as f32,
+                        EguiStroke::new(1.0, theme.border),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        color_hex(col),
+                        FontId::proportional(10.5),
+                        if (col.r() as f32 * 0.299
+                            + col.g() as f32 * 0.587
+                            + col.b() as f32 * 0.114)
+                            > 140.0
+                        {
+                            Color32::from_rgb(30, 34, 40)
+                        } else {
+                            Color32::WHITE
+                        },
+                    );
+                    if resp.clicked() {
+                        actions.push(UiAction::ToggleColorWheel);
+                    }
+                    resp.on_hover_text(format!(
+                        "Text color {} — Open Color Wheel (C)",
+                        color_hex(col)
+                    ));
                 });
-            }
+            });
         });
 }
 
@@ -2744,15 +2822,37 @@ pub fn draw_shape_picker_popover(
     actions: &mut Vec<UiAction>,
 ) {
     let anim = ctx.animate_bool_with_time(Id::new("shape_picker_open_anim"), true, 0.14);
-    let screen = ctx.screen_rect();
+    let _screen = ctx.screen_rect();
+    let safe = safe_panel_viewport(ctx);
     let popover_w = 246.0_f32;
     let est_h = 266.0_f32;
-    let top = clamp_panel_top(screen, (screen.height() - est_h - 140.0) * 0.44, est_h);
-    let left = (space::LG + metrics::TOOL_WHEEL_WIDTH + space::MD - (1.0 - anim) * 8.0)
-        .min((screen.max.x - popover_w - space::LG).max(space::LG));
+    let outer = panel_outer_size(popover_w, est_h, padding::PANEL);
+    let left = (safe.min.x + metrics::TOOL_WHEEL_WIDTH + space::MD - (1.0 - anim) * 8.0)
+        .min((safe.max.x - outer.x).max(safe.min.x));
+    let mut top = safe.min.y;
+    if let Some(r) = ctx.memory(|m| m.area_rect(Id::new("brush_dynamics_popover"))) {
+        top = top.max(r.max.y + space::SM);
+    }
+    if let Some(r) = ctx.memory(|m| m.area_rect(Id::new("studio_color_wheel_popover"))) {
+        top = top.max(r.max.y + space::SM);
+    }
+    let pos = resolve_floating_panel_pos(
+        ctx,
+        Id::new("floating_shape_picker"),
+        Pos2::new(left, top),
+        outer,
+        &[
+            Id::new("layers_drawer"),
+            Id::new("math_editor_popover"),
+            Id::new("settings_popover"),
+            Id::new("studio_color_wheel_popover"),
+            Id::new("brush_dynamics_popover"),
+            Id::new("bottom_hud"),
+        ],
+    );
 
     Area::new(Id::new("floating_shape_picker"))
-        .fixed_pos(Pos2::new(left, top))
+        .fixed_pos(pos)
         .order(Order::Foreground)
         .show(ctx, |ui| {
             theme
@@ -2865,14 +2965,33 @@ pub fn draw_color_wheel_popover(
     current_color: Color32,
     actions: &mut Vec<UiAction>,
 ) {
-    let screen = ctx.screen_rect();
-    let est_h = 372.0;
-    let top = clamp_panel_top(screen, (screen.height() - est_h) * 0.44, est_h);
-    let left = (space::LG + metrics::TOOL_WHEEL_WIDTH + space::MD)
-        .min((screen.max.x - metrics::COLOR_POPOVER_WIDTH - space::LG).max(space::LG));
+    let _screen = ctx.screen_rect();
+    let safe = safe_panel_viewport(ctx);
+    let content_h = 372.0_f32;
+    let outer = panel_outer_size(metrics::COLOR_POPOVER_WIDTH, content_h, padding::PANEL);
+    let left = (safe.min.x + metrics::TOOL_WHEEL_WIDTH + space::MD)
+        .min((safe.max.x - outer.x).max(safe.min.x));
+    let mut top = safe.min.y;
+    if let Some(r) = ctx.memory(|m| m.area_rect(Id::new("brush_dynamics_popover"))) {
+        top = top.max(r.max.y + space::SM);
+    }
+    let pos = resolve_floating_panel_pos(
+        ctx,
+        Id::new("studio_color_wheel_popover"),
+        Pos2::new(left, top),
+        outer,
+        &[
+            Id::new("layers_drawer"),
+            Id::new("math_editor_popover"),
+            Id::new("settings_popover"),
+            Id::new("brush_dynamics_popover"),
+            Id::new("floating_shape_picker"),
+            Id::new("bottom_hud"),
+        ],
+    );
 
     Area::new(Id::new("studio_color_wheel_popover"))
-        .fixed_pos(Pos2::new(left, top))
+        .fixed_pos(pos)
         .order(Order::Foreground)
         .show(ctx, |ui| {
             theme
@@ -2898,76 +3017,91 @@ pub fn draw_color_wheel_popover(
                     });
 
                     ui.add_space(space::SM);
+                    let body_max_h =
+                        (safe.height() - panel_frame_overhead(padding::PANEL).y - 44.0).max(120.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(body_max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = space::SM;
 
-                    let families = studio_families();
-                    let size = 256.0;
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-                    let center = rect.center();
-                    let painter = ui.painter();
+                            let families = studio_families();
+                            let size = 256.0;
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+                            let center = rect.center();
+                            let painter = ui.painter();
 
-                    let inner_r = 34.0_f32;
-                    let ring_step = 18.2_f32;
-                    for (fi, fam) in families.iter().enumerate() {
-                        let angle = -std::f32::consts::FRAC_PI_2
-                            + (fi as f32 / families.len() as f32) * std::f32::consts::TAU;
-                        for (si, &col) in fam.shades.iter().enumerate() {
-                            let r = inner_r + (si as f32 + 0.5) * ring_step;
-                            let pos =
-                                Pos2::new(center.x + r * angle.cos(), center.y + r * angle.sin());
-                            let dot_r = 6.2 + (si as f32) * 0.45;
-                            let hit = Rect::from_center_size(pos, Vec2::splat(dot_r * 2.2));
-                            let resp = ui.interact(
-                                hit,
-                                Id::new(("color_wheel_dot", fi, si)),
-                                Sense::click(),
+                            let inner_r = 34.0_f32;
+                            let ring_step = 18.2_f32;
+                            for (fi, fam) in families.iter().enumerate() {
+                                let angle = -std::f32::consts::FRAC_PI_2
+                                    + (fi as f32 / families.len() as f32) * std::f32::consts::TAU;
+                                for (si, &col) in fam.shades.iter().enumerate() {
+                                    let r = inner_r + (si as f32 + 0.5) * ring_step;
+                                    let pos = Pos2::new(
+                                        center.x + r * angle.cos(),
+                                        center.y + r * angle.sin(),
+                                    );
+                                    let dot_r = 6.2 + (si as f32) * 0.45;
+                                    let hit = Rect::from_center_size(pos, Vec2::splat(dot_r * 2.2));
+                                    let resp = ui.interact(
+                                        hit,
+                                        Id::new(("color_wheel_dot", fi, si)),
+                                        Sense::click(),
+                                    );
+                                    let selected = col.r() == current_color.r()
+                                        && col.g() == current_color.g()
+                                        && col.b() == current_color.b();
+
+                                    painter.circle_filled(pos, dot_r, col);
+                                    if selected || resp.hovered() {
+                                        painter.circle_stroke(
+                                            pos,
+                                            dot_r + 1.8,
+                                            EguiStroke::new(
+                                                if selected { 2.0_f32 } else { 1.2_f32 },
+                                                if selected { theme.accent } else { theme.text },
+                                            ),
+                                        );
+                                    }
+                                    if resp.clicked() {
+                                        actions.push(UiAction::SetColor(col));
+                                    }
+                                    resp.on_hover_text(format!(
+                                        "{}{} · {} ({})",
+                                        fam.code,
+                                        (si + 1) * 20,
+                                        fam.name,
+                                        color_hex(col)
+                                    ));
+                                }
+                            }
+
+                            painter.circle_filled(center, 24.0, current_color);
+                            painter.circle_stroke(
+                                center,
+                                24.0,
+                                EguiStroke::new(1.2_f32, theme.border),
                             );
-                            let selected = col.r() == current_color.r()
-                                && col.g() == current_color.g()
-                                && col.b() == current_color.b();
 
-                            painter.circle_filled(pos, dot_r, col);
-                            if selected || resp.hovered() {
-                                painter.circle_stroke(
-                                    pos,
-                                    dot_r + 1.8,
-                                    EguiStroke::new(
-                                        if selected { 2.0_f32 } else { 1.2_f32 },
-                                        if selected { theme.accent } else { theme.text },
-                                    ),
-                                );
+                            ui.add_space(space::SM);
+                            let mut rgb = [current_color.r(), current_color.g(), current_color.b()];
+                            let mut changed = false;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = space::SM;
+                                ui.label(theme.rich(TypeRole::PropertyLabel, "Custom"));
+                                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                    changed = true;
+                                }
+                                ui.label(theme.rich(TypeRole::HelperText, "Click for RGB picker"));
+                            });
+                            if changed {
+                                actions.push(UiAction::SetColor(Color32::from_rgb(
+                                    rgb[0], rgb[1], rgb[2],
+                                )));
                             }
-                            if resp.clicked() {
-                                actions.push(UiAction::SetColor(col));
-                            }
-                            resp.on_hover_text(format!(
-                                "{}{} · {} ({})",
-                                fam.code,
-                                (si + 1) * 20,
-                                fam.name,
-                                color_hex(col)
-                            ));
-                        }
-                    }
-
-                    painter.circle_filled(center, 24.0, current_color);
-                    painter.circle_stroke(center, 24.0, EguiStroke::new(1.2_f32, theme.border));
-
-                    ui.add_space(space::SM);
-                    let mut rgb = [current_color.r(), current_color.g(), current_color.b()];
-                    let mut changed = false;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = space::SM;
-                        ui.label(theme.rich(TypeRole::PropertyLabel, "Custom"));
-                        if ui.color_edit_button_srgb(&mut rgb).changed() {
-                            changed = true;
-                        }
-                        ui.label(theme.rich(TypeRole::HelperText, "Click for RGB picker"));
-                    });
-                    if changed {
-                        actions.push(UiAction::SetColor(Color32::from_rgb(
-                            rgb[0], rgb[1], rgb[2],
-                        )));
-                    }
+                        });
                 });
         });
 }
@@ -2980,16 +3114,44 @@ pub fn draw_layers_drawer(
     actions: &mut Vec<UiAction>,
 ) {
     let screen = ctx.screen_rect();
-    let max_list_h = layers_list_max_height(screen);
+    let safe = safe_panel_viewport(ctx);
+    let panel_w = metrics::DRAWER_WIDTH;
+    let frame_oh = panel_frame_overhead(padding::PANEL);
+    let max_outer_h = (safe.height() - space::SM).max(140.0);
+    let max_list_h = (max_outer_h - 72.0 - frame_oh.y).clamp(80.0, 420.0);
+    let est_h = (max_list_h + 72.0 + frame_oh.y).clamp(180.0, max_outer_h);
+    let outer_w = panel_w + frame_oh.x;
+    let right_dock_x = (safe.max.x - outer_w).max(safe.min.x);
+    let mut desired_y = safe.min.y;
+    if let Some(r) = ctx.memory(|m| m.area_rect(Id::new("settings_popover"))) {
+        desired_y = desired_y.max(r.max.y + space::SM);
+    }
+    if let Some(r) = ctx.memory(|m| m.area_rect(Id::new("math_editor_popover"))) {
+        desired_y = desired_y.max(r.max.y + space::SM);
+    }
+    let desired = Pos2::new(right_dock_x, desired_y);
+    let pos = resolve_floating_panel_pos(
+        ctx,
+        Id::new("layers_drawer"),
+        desired,
+        Vec2::new(outer_w, est_h),
+        &[
+            Id::new("math_editor_popover"),
+            Id::new("settings_popover"),
+            Id::new("studio_color_wheel_popover"),
+            Id::new("bottom_hud"),
+        ],
+    );
 
     Area::new(Id::new("layers_drawer"))
-        .anchor(Align2::RIGHT_CENTER, Vec2::new(-space::LG, 10.0))
+        .fixed_pos(pos)
         .order(Order::Foreground)
         .show(ctx, |ui| {
             theme
                 .floating_frame(radius::PILL, padding::PANEL)
                 .show(ui, |ui| {
                     ui.set_width(metrics::DRAWER_WIDTH);
+                    ui.set_max_height(max_list_h + 72.0);
 
                     ui.horizontal(|ui| {
                         ui.label(theme.rich(TypeRole::PanelHeading, "Layers"));
@@ -3226,18 +3388,38 @@ pub fn draw_settings_popover(
     tablet: &TabletDiagnostics<'_>,
     actions: &mut Vec<UiAction>,
 ) {
-    let screen = ctx.screen_rect();
-    let top_offset = if guide_enabled { 108.0 } else { 64.0 };
-    let max_body_h = (screen.height() - top_offset - 76.0).max(200.0);
+    let _screen = ctx.screen_rect();
+    let safe = safe_panel_viewport(ctx);
+    let panel_w = metrics::SETTINGS_WIDTH;
+    let frame_oh = panel_frame_overhead(padding::POPOVER);
+    let max_outer_h = (safe.height() - space::SM).max(160.0);
+    let max_body_h = (max_outer_h - 72.0 - frame_oh.y).max(120.0);
+    let est_h = (max_body_h + 72.0 + frame_oh.y).min(max_outer_h);
+    let outer = panel_outer_size(panel_w, est_h - frame_oh.y, padding::POPOVER);
+    let right_dock_x = (safe.max.x - outer.x).max(safe.min.x);
+    let desired = Pos2::new(right_dock_x, safe.min.y);
+    let pos = resolve_floating_panel_pos(
+        ctx,
+        Id::new("settings_popover"),
+        desired,
+        outer,
+        &[
+            Id::new("layers_drawer"),
+            Id::new("math_editor_popover"),
+            Id::new("studio_color_wheel_popover"),
+            Id::new("bottom_hud"),
+        ],
+    );
 
     Area::new(Id::new("settings_popover"))
-        .anchor(Align2::RIGHT_TOP, Vec2::new(-space::LG, top_offset))
+        .fixed_pos(pos)
         .order(Order::Foreground)
         .show(ctx, |ui| {
             theme
                 .floating_frame(radius::PILL, padding::POPOVER)
                 .show(ui, |ui| {
                     ui.set_width(metrics::SETTINGS_WIDTH);
+                    ui.set_max_height(max_body_h + 72.0);
 
                     ui.horizontal(|ui| {
                         ui.label(theme.rich(TypeRole::PanelHeading, "Workspace & Canvas"));
@@ -3523,112 +3705,740 @@ pub struct MathEditorUiState {
     pub scale: f32,
 }
 
+/// Outer frame overhead for a floating panel: inner margin + 1px stroke on each side.
+fn panel_frame_overhead(margin: egui::Margin) -> Vec2 {
+    Vec2::new(
+        margin.left as f32 + margin.right as f32 + 2.0,
+        margin.top as f32 + margin.bottom as f32 + 2.0,
+    )
+}
+
+fn panel_outer_size(content_w: f32, content_h: f32, margin: egui::Margin) -> Vec2 {
+    Vec2::new(content_w, content_h) + panel_frame_overhead(margin)
+}
+
+fn floating_panel_ids() -> [Id; 6] {
+    [
+        Id::new("layers_drawer"),
+        Id::new("studio_color_wheel_popover"),
+        Id::new("brush_dynamics_popover"),
+        Id::new("floating_shape_picker"),
+        Id::new("settings_popover"),
+        Id::new("math_editor_popover"),
+    ]
+}
+
+fn is_persistent_hud(id: Id) -> bool {
+    id == Id::new("top_left_hud")
+        || id == Id::new("top_right_hud")
+        || id == Id::new("top_right_guide_sub")
+        || id == Id::new("studio_tool_wheel")
+        || id == Id::new("bottom_hud")
+}
+
+pub fn set_active_floating_panels(ctx: &Context, panels: &[Id]) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("active_floating_panels"), panels.to_vec()));
+}
+
+fn active_floating_panels(ctx: &Context) -> Vec<Id> {
+    ctx.data(|d| d.get_temp::<Vec<Id>>(Id::new("active_floating_panels")))
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedPanelPos {
+    pos: Pos2,
+    screen: Rect,
+    avoid_sig: u64,
+    eff_size: Vec2,
+}
+
+pub fn clear_panel_resolved_pos(ctx: &Context, id: Id) {
+    ctx.data_mut(|d| d.remove::<ResolvedPanelPos>(id.with("resolved_pos")));
+}
+
+fn estimated_panel_rect(ctx: &Context, id: Id) -> Option<Rect> {
+    let is_floating = floating_panel_ids().contains(&id);
+    let is_active = !is_floating || active_floating_panels(ctx).contains(&id);
+    if is_floating && !is_active {
+        return None;
+    }
+    if let Some(r) = ctx.memory(|m| m.area_rect(id)) {
+        if !is_floating || is_active {
+            return Some(r);
+        }
+    }
+    let screen = ctx.screen_rect();
+    let sid = id.value();
+    let layers = Id::new("layers_drawer").value();
+    let color = Id::new("studio_color_wheel_popover").value();
+    let brush = Id::new("brush_dynamics_popover").value();
+    let shape = Id::new("floating_shape_picker").value();
+    let settings = Id::new("settings_popover").value();
+    let math = Id::new("math_editor_popover").value();
+    if sid == layers {
+        let outer = panel_outer_size(
+            metrics::DRAWER_WIDTH,
+            (screen.height() - 120.0).clamp(220.0, 520.0),
+            padding::PANEL,
+        );
+        let x = (screen.max.x - outer.x - space::LG).max(space::LG);
+        let y = clamp_panel_top(screen, 76.0, outer.y);
+        return Some(Rect::from_min_size(Pos2::new(x, y), outer));
+    }
+    if sid == color {
+        let outer = panel_outer_size(metrics::COLOR_POPOVER_WIDTH, 430.0, padding::PANEL);
+        let left = (space::LG + metrics::TOOL_WHEEL_WIDTH + space::MD)
+            .min((screen.max.x - outer.x - space::LG).max(space::LG));
+        let top = clamp_panel_top(screen, 76.0, outer.y);
+        return Some(Rect::from_min_size(Pos2::new(left, top), outer));
+    }
+    if sid == brush {
+        let outer = panel_outer_size(
+            278.0,
+            (screen.height() - 128.0).clamp(360.0, 680.0),
+            padding::PANEL,
+        );
+        let left = (space::LG + metrics::TOOL_WHEEL_WIDTH + space::MD)
+            .min((screen.max.x - outer.x - space::LG).max(space::LG));
+        let top = clamp_panel_top(screen, 76.0, outer.y);
+        return Some(Rect::from_min_size(Pos2::new(left, top), outer));
+    }
+    if sid == shape {
+        let outer = panel_outer_size(246.0, 266.0, padding::PANEL);
+        let left = (space::LG + metrics::TOOL_WHEEL_WIDTH + space::MD)
+            .min((screen.max.x - outer.x - space::LG).max(space::LG));
+        let top = clamp_panel_top(screen, 76.0, outer.y);
+        return Some(Rect::from_min_size(Pos2::new(left, top), outer));
+    }
+    if sid == settings {
+        let outer = panel_outer_size(metrics::SETTINGS_WIDTH, 420.0, padding::POPOVER);
+        let x = (screen.max.x - outer.x - space::LG).max(space::LG);
+        let y = clamp_panel_top(screen, 64.0, outer.y);
+        return Some(Rect::from_min_size(Pos2::new(x, y), outer));
+    }
+    if sid == math {
+        let outer = panel_outer_size(372.0, 460.0, padding::PANEL);
+        let x = (screen.max.x - outer.x - space::LG).max(space::LG);
+        let y = clamp_panel_top(screen, 80.0, outer.y);
+        return Some(Rect::from_min_size(Pos2::new(x, y), outer));
+    }
+    let bottom_hud = Id::new("bottom_hud").value();
+    if sid == bottom_hud {
+        let w = 520.0_f32.min(screen.width() - 2.0 * space::LG);
+        let h = 56.0_f32;
+        let x = (screen.center().x - w * 0.5)
+            .clamp(space::LG, (screen.max.x - w - space::LG).max(space::LG));
+        let y = (screen.max.y - h - space::MD - 2.0).max(space::LG);
+        return Some(Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h)));
+    }
+    let tool_wheel = Id::new("studio_tool_wheel").value();
+    if sid == tool_wheel {
+        let w = metrics::TOOL_WHEEL_WIDTH;
+        let h = (screen.height() - 96.0).clamp(320.0, 760.0);
+        return Some(Rect::from_min_size(
+            Pos2::new(space::LG, space::LG),
+            Vec2::new(w, h),
+        ));
+    }
+    None
+}
+
+fn safe_panel_viewport(ctx: &Context) -> Rect {
+    let screen = ctx.screen_rect();
+    let left = screen.min.x + space::LG;
+    let right = screen.max.x - space::LG;
+
+    let mut top_bound = screen.min.y + 52.0;
+    for id in [
+        Id::new("top_left_hud"),
+        Id::new("top_right_hud"),
+        Id::new("top_right_guide_sub"),
+    ] {
+        if let Some(r) = ctx.memory(|m| m.area_rect(id)) {
+            top_bound = top_bound.max(r.max.y + space::XS);
+        }
+    }
+
+    let mut bottom_bound = screen.max.y - 72.0;
+    if let Some(r) = ctx
+        .memory(|m| m.area_rect(Id::new("bottom_hud")))
+        .or_else(|| estimated_panel_rect(ctx, Id::new("bottom_hud")))
+    {
+        bottom_bound = bottom_bound.min(r.min.y - space::XS);
+    }
+
+    let min_w = 180.0_f32.min((right - left).max(1.0));
+    let min_h = 120.0_f32.min((screen.height() - 2.0 * space::LG).max(1.0));
+    let mut top = top_bound.max(screen.min.y + space::LG);
+    let mut bottom = bottom_bound.min(screen.max.y - space::LG);
+    if right - left < min_w {
+        // Degenerate: keep at least a sliver; caller clamps sizes.
+        let cx = screen.center().x;
+        return Rect::from_min_max(
+            Pos2::new(cx - min_w * 0.5, top),
+            Pos2::new(cx + min_w * 0.5, (top + min_h).min(screen.max.y)),
+        );
+    }
+    if bottom - top < min_h {
+        // Small viewport: prioritize keeping panels below top HUD, allow overlap with bottom HUD area.
+        bottom = (top + min_h).min(screen.max.y - space::XS);
+        top = (bottom - min_h).max(screen.min.y + space::XS);
+    }
+    Rect::from_min_max(
+        Pos2::new(left, top),
+        Pos2::new(right.max(left + 1.0), bottom.max(top + 1.0)),
+    )
+}
+
+fn resolve_floating_panel_pos(
+    ctx: &Context,
+    self_id: Id,
+    desired: Pos2,
+    size: Vec2,
+    avoid_ids: &[Id],
+) -> Pos2 {
+    let screen = ctx.screen_rect();
+    let safe = safe_panel_viewport(ctx);
+    // Use actual measured outer size when available to avoid estimate drift.
+    let actual_size = ctx
+        .memory(|m| m.area_rect(self_id))
+        .map(|r| r.size())
+        .unwrap_or(size);
+    let target_size = Vec2::new(actual_size.x.max(size.x), actual_size.y.max(size.y));
+    let eff_size = Vec2::new(
+        target_size.x.clamp(120.0, safe.width().max(120.0)),
+        target_size.y.clamp(120.0, safe.height().max(120.0)),
+    );
+    let clamp = |p: Pos2| {
+        let max_x = (safe.max.x - eff_size.x).max(safe.min.x);
+        let max_y = (safe.max.y - eff_size.y).max(safe.min.y);
+        Pos2::new(p.x.clamp(safe.min.x, max_x), p.y.clamp(safe.min.y, max_y))
+    };
+    let desired = clamp(desired);
+
+    let mut avoids: Vec<Rect> = Vec::new();
+    let mut avoid_sig: u64 = 0;
+    let mut push_avoid = |r: Rect| {
+        // simple signature for invalidation
+        let q = |v: f32| (v.round() as i32) as u64;
+        avoid_sig = avoid_sig.wrapping_mul(1315423911)
+            ^ (q(r.min.x)
+                .wrapping_add(q(r.min.y).wrapping_mul(31))
+                .wrapping_add(q(r.max.x).wrapping_mul(131))
+                .wrapping_add(q(r.max.y).wrapping_mul(1313)));
+        avoids.push(r.expand(6.0));
+    };
+    // Protected regions: top HUDs, left tool wheel and bottom HUD (always active).
+    for id in [
+        Id::new("top_left_hud"),
+        Id::new("top_right_hud"),
+        Id::new("top_right_guide_sub"),
+        Id::new("studio_tool_wheel"),
+        Id::new("bottom_hud"),
+    ] {
+        if let Some(r) = ctx
+            .memory(|m| m.area_rect(id))
+            .or_else(|| estimated_panel_rect(ctx, id))
+        {
+            push_avoid(r);
+        }
+    }
+    let active_panels = active_floating_panels(ctx);
+    for id in avoid_ids {
+        if *id == self_id {
+            continue;
+        }
+        if floating_panel_ids().contains(id) && !active_panels.contains(id) {
+            continue;
+        }
+        let resolved_rect = ctx.data(|d| {
+            d.get_temp::<ResolvedPanelPos>(id.with("resolved_pos"))
+                .map(|rp| Rect::from_min_size(rp.pos, rp.eff_size))
+        });
+        if let Some(r) = ctx
+            .memory(|m| m.area_rect(*id))
+            .filter(|_| is_persistent_hud(*id) || active_panels.contains(id))
+            .or_else(|| resolved_rect.filter(|_| active_panels.contains(id)))
+            .or_else(|| estimated_panel_rect(ctx, *id))
+        {
+            push_avoid(r);
+        }
+    }
+
+    let intersects_any = |p: Pos2| {
+        let r = Rect::from_min_size(p, eff_size);
+        !safe.contains_rect(r) || avoids.iter().any(|a| a.intersects(r))
+    };
+
+    let pos_key = self_id.with("resolved_pos");
+    let last: Option<ResolvedPanelPos> = ctx.data(|d| d.get_temp(pos_key));
+    let same_layout = last.is_some_and(|l| {
+        (l.screen.min - screen.min).length_sq() < 0.5
+            && (l.screen.max - screen.max).length_sq() < 0.5
+            && l.avoid_sig == avoid_sig
+            && (l.eff_size - eff_size).length_sq() < 0.5
+    });
+    if same_layout {
+        if let Some(last) = last {
+            let last_pos = clamp(last.pos);
+            if !intersects_any(last_pos) {
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        pos_key,
+                        ResolvedPanelPos {
+                            pos: last_pos,
+                            screen,
+                            avoid_sig,
+                            eff_size,
+                        },
+                    )
+                });
+                return last_pos;
+            }
+        }
+    }
+
+    if !intersects_any(desired) {
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                pos_key,
+                ResolvedPanelPos {
+                    pos: desired,
+                    screen,
+                    avoid_sig,
+                    eff_size,
+                },
+            )
+        });
+        return desired;
+    }
+
+    // Dock by desired position; never cross to opposite dock.
+    let center_x = screen.center().x;
+    let prefer_left = desired.x + eff_size.x * 0.5 < center_x;
+    let left_dock_x = (safe.min.x + metrics::TOOL_WHEEL_WIDTH + space::MD)
+        .min((safe.max.x - eff_size.x).max(safe.min.x));
+    let right_dock_x = (safe.max.x - eff_size.x).max(safe.min.x);
+    let dock_x = if prefer_left {
+        left_dock_x
+    } else {
+        right_dock_x
+    };
+
+    let mut candidates: Vec<Pos2> = Vec::new();
+    let step = 32.0_f32;
+    // Deterministic dock scan: top-to-bottom on the chosen dock, then small horizontal nudges.
+    let mut y = safe.min.y;
+    while y <= safe.max.y - eff_size.y + 0.5 {
+        candidates.push(Pos2::new(dock_x, y));
+        y += step;
+    }
+    let mut dy = step;
+    while dy <= 1200.0 {
+        candidates.push(Pos2::new(dock_x, desired.y + dy));
+        candidates.push(Pos2::new(dock_x, desired.y - dy));
+        dy += step;
+    }
+    let mut dx = step;
+    while dx <= 240.0 {
+        if prefer_left {
+            let nx = (dock_x + dx).min((safe.max.x - eff_size.x).max(safe.min.x));
+            candidates.push(Pos2::new(nx, desired.y));
+            candidates.push(Pos2::new(nx, desired.y + dx));
+            candidates.push(Pos2::new(nx, desired.y - dx));
+        } else {
+            let nx = (dock_x - dx).max(safe.min.x);
+            candidates.push(Pos2::new(nx, desired.y));
+            candidates.push(Pos2::new(nx, desired.y + dx));
+            candidates.push(Pos2::new(nx, desired.y - dx));
+        }
+        dx += step;
+    }
+
+    let center_band = Rect::from_min_max(
+        Pos2::new(screen.center().x - screen.width() * 0.18, safe.min.y),
+        Pos2::new(screen.center().x + screen.width() * 0.18, safe.max.y),
+    );
+    let mut resolved = clamp(desired);
+    let mut found = false;
+    for c in &candidates {
+        let c = clamp(*c);
+        let r = Rect::from_min_size(c, eff_size);
+        if !intersects_any(c) && !center_band.intersects(r) {
+            resolved = c;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        for c in &candidates {
+            let c = clamp(*c);
+            if !intersects_any(c) {
+                resolved = c;
+                found = true;
+                break;
+            }
+        }
+    }
+    // Last resort: try opposite dock, then full safe scan to avoid overlapping active panels.
+    if !found {
+        let other_dock_x = if prefer_left {
+            right_dock_x
+        } else {
+            left_dock_x
+        };
+        let mut y = safe.min.y;
+        while y <= safe.max.y - eff_size.y + 0.5 {
+            let c = clamp(Pos2::new(other_dock_x, y));
+            if !intersects_any(c) {
+                resolved = c;
+                found = true;
+                break;
+            }
+            y += step;
+        }
+    }
+    if !found {
+        let mut y = safe.min.y;
+        while y <= safe.max.y - eff_size.y + 0.5 {
+            let mut x = safe.min.x;
+            while x <= safe.max.x - eff_size.x + 0.5 {
+                let c = clamp(Pos2::new(x, y));
+                if !intersects_any(c) {
+                    resolved = c;
+                    found = true;
+                    break;
+                }
+                x += step;
+            }
+            if found {
+                break;
+            }
+            y += step;
+        }
+    }
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            pos_key,
+            ResolvedPanelPos {
+                pos: resolved,
+                screen,
+                avoid_sig,
+                eff_size,
+            },
+        )
+    });
+    resolved
+}
+
 pub fn draw_math_editor_popover(
     ctx: &Context,
     theme: &Theme,
     state: &mut MathEditorUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    use egui::{RichText, Window};
-    Window::new("Math Editor")
-        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 80.0))
-        .default_width(360.0)
-        .collapsible(false)
-        .resizable(true)
+    let _screen = ctx.screen_rect();
+    let safe = safe_panel_viewport(ctx);
+    let panel_w = 372.0_f32;
+    let frame_oh = panel_frame_overhead(padding::PANEL);
+    let max_outer_h = (safe.height() - space::SM).max(180.0);
+    let max_h = (max_outer_h - frame_oh.y).clamp(220.0, 620.0);
+    let outer = panel_outer_size(panel_w, max_h, padding::PANEL);
+    let right_dock_x = (safe.max.x - outer.x).max(safe.min.x);
+    let mut default_y = safe.min.y;
+    if let Some(sr) = ctx.memory(|m| m.area_rect(Id::new("settings_popover"))) {
+        default_y = default_y.max(sr.max.y + space::SM);
+    }
+    let default_pos = Pos2::new(right_dock_x, default_y);
+    let pos = resolve_floating_panel_pos(
+        ctx,
+        Id::new("math_editor_popover"),
+        default_pos,
+        outer,
+        &[
+            Id::new("layers_drawer"),
+            Id::new("settings_popover"),
+            Id::new("studio_color_wheel_popover"),
+            Id::new("bottom_hud"),
+        ],
+    );
+
+    Area::new(Id::new("math_editor_popover"))
+        .fixed_pos(pos)
+        .order(Order::Foreground)
         .show(ctx, |ui| {
-            ui.label(RichText::new("LaTeX").color(theme.text).strong());
-            let resp = ui.add(
-                egui::TextEdit::multiline(&mut state.latex)
-                    .desired_rows(5)
-                    .desired_width(f32::INFINITY)
-                    .font(egui::TextStyle::Monospace)
-                    .hint_text("\\frac{a}{b}, \\sum_{i=1}^{n} x_i, ..."),
-            );
-            if resp.changed() {
-                actions.push(UiAction::MathEditSetLatex {
-                    latex: state.latex.clone(),
+            theme
+                .floating_frame(radius::PILL, padding::PANEL)
+                .show(ui, |ui| {
+                    ui.set_width(panel_w);
+                    ui.set_max_height(max_h);
+                    ui.spacing_mut().item_spacing.y = space::SM;
+
+                    ui.horizontal(|ui| {
+                        ui.label(theme.rich(TypeRole::PanelHeading, "Math Editor"));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if vector_icon_button(
+                                ui,
+                                theme,
+                                VectorIcon::Close,
+                                "Cancel math editing (Esc)",
+                                PillState::Idle,
+                                true,
+                            ) {
+                                actions.push(UiAction::MathEditCancel);
+                            }
+                        });
+                    });
+
+                    let body_max_h = (max_h - 40.0).max(120.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(body_max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = space::SM;
+                            ui.label(theme.rich(TypeRole::PropertyLabel, "LaTeX source"));
+                            let source_frame = Frame::new()
+                                .fill(theme.surface_alt)
+                                .stroke(EguiStroke::new(1.0, theme.border))
+                                .corner_radius(CornerRadius::same(radius::MD))
+                                .inner_margin(padding::ROW);
+                            source_frame.show(ui, |ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::multiline(&mut state.latex)
+                                        .desired_rows(5)
+                                        .desired_width(f32::INFINITY)
+                                        .frame(false)
+                                        .font(egui::TextStyle::Monospace)
+                                        .hint_text("\\frac{a}{b}, \\sum_{i=1}^{n} x_i, ..."),
+                                );
+                                if resp.changed() {
+                                    actions.push(UiAction::MathEditSetLatex {
+                                        latex: state.latex.clone(),
+                                    });
+                                }
+                            });
+
+                            ui.label(theme.rich(TypeRole::PropertyLabel, "Preview"));
+                            let preview_frame = Frame::new()
+                                .fill(theme.surface)
+                                .stroke(EguiStroke::new(1.0, theme.divider))
+                                .corner_radius(CornerRadius::same(radius::MD))
+                                .inner_margin(padding::ROW);
+                            preview_frame.show(ui, |ui| {
+                                let preview_h = 84.0_f32;
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width().max(120.0), preview_h),
+                                    Sense::hover(),
+                                );
+                                let painter = ui.painter().with_clip_rect(rect);
+                                painter.rect_filled(rect, radius::SM as f32, Color32::TRANSPARENT);
+                                let preview_latex = if state.error.is_some()
+                                    && !state.last_valid_latex.trim().is_empty()
+                                {
+                                    state.last_valid_latex.as_str()
+                                } else {
+                                    state.latex.as_str()
+                                };
+                                let display =
+                                    matches!(state.display, crate::model::MathDisplayMode::Display);
+                                let preview_color = Color32::from_rgb(
+                                    state.color[0],
+                                    state.color[1],
+                                    state.color[2],
+                                );
+                                if preview_latex.trim().is_empty() {
+                                    painter.text(
+                                        rect.left_top() + Vec2::new(4.0, 4.0),
+                                        Align2::LEFT_TOP,
+                                        "Enter LaTeX to preview",
+                                        TypeRole::HelperText.font_id(),
+                                        theme.text_muted,
+                                    );
+                                } else {
+                                    match crate::math_poc::layout_latex(
+                                        preview_latex,
+                                        display,
+                                        preview_color,
+                                    ) {
+                                        Ok(dl) => {
+                                            let px_per_em = 20.0_f32;
+                                            let origin = rect.left_top() + Vec2::new(8.0, 18.0);
+                                            crate::math_poc::render_drawlist(
+                                                &painter, &dl, origin, px_per_em,
+                                            );
+                                        }
+                                        Err(_) => {
+                                            painter.text(
+                                                rect.left_top() + Vec2::new(4.0, 4.0),
+                                                Align2::LEFT_TOP,
+                                                "Preview unavailable",
+                                                TypeRole::HelperText.font_id(),
+                                                theme.text_muted,
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+
+                            if let Some(err) = &state.error {
+                                Frame::new()
+                                    .fill(Color32::from_rgb(120, 40, 40).linear_multiply(0.18))
+                                    .stroke(EguiStroke::new(1.0, Color32::from_rgb(220, 80, 80)))
+                                    .corner_radius(CornerRadius::same(radius::SM))
+                                    .inner_margin(padding::ROW)
+                                    .show(ui, |ui| {
+                                        ui.colored_label(
+                                            Color32::from_rgb(220, 90, 90),
+                                            format!("Invalid LaTeX: {err}"),
+                                        );
+                                        if !state.last_valid_latex.trim().is_empty() {
+                                            ui.label(theme.rich(
+                                                TypeRole::HelperText,
+                                                "Showing last valid preview.",
+                                            ));
+                                        }
+                                    });
+                            } else {
+                                ui.label(theme.rich_colored(
+                                    TypeRole::HelperText,
+                                    "Valid LaTeX",
+                                    Color32::from_rgb(80, 180, 120),
+                                ));
+                            }
+
+                            ui.separator();
+
+                            ui.horizontal(|ui| {
+                                ui.label(theme.rich(TypeRole::PropertyLabel, "Mode"));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let is_display = matches!(
+                                        state.display,
+                                        crate::model::MathDisplayMode::Display
+                                    );
+                                    if text_pill_button(
+                                        ui,
+                                        theme,
+                                        "Inline",
+                                        if !is_display {
+                                            PillState::Active
+                                        } else {
+                                            PillState::Idle
+                                        },
+                                        "Inline math",
+                                    ) {
+                                        actions.push(UiAction::MathSetDisplay {
+                                            display: crate::model::MathDisplayMode::Inline,
+                                        });
+                                        state.display = crate::model::MathDisplayMode::Inline;
+                                    }
+                                    if text_pill_button(
+                                        ui,
+                                        theme,
+                                        "Display",
+                                        if is_display {
+                                            PillState::Active
+                                        } else {
+                                            PillState::Idle
+                                        },
+                                        "Display math",
+                                    ) {
+                                        actions.push(UiAction::MathSetDisplay {
+                                            display: crate::model::MathDisplayMode::Display,
+                                        });
+                                        state.display = crate::model::MathDisplayMode::Display;
+                                    }
+                                });
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label(theme.rich(TypeRole::PropertyLabel, "Opacity"));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(theme.rich(
+                                        TypeRole::NumericValue,
+                                        format!("{:.0}%", state.opacity * 100.0),
+                                    ));
+                                });
+                            });
+                            let mut op = state.opacity;
+                            let (op_c, op_d) =
+                                studio_slider_detailed(ui, theme, &mut op, 0.05..=1.0, false);
+                            if op_c {
+                                state.opacity = op;
+                                actions.push(UiAction::MathSetOpacity {
+                                    opacity: op,
+                                    continuous: op_d,
+                                });
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.label(theme.rich(TypeRole::PropertyLabel, "Size"));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(theme.rich(
+                                        TypeRole::NumericValue,
+                                        format!("{:.2}x", state.scale),
+                                    ));
+                                });
+                            });
+                            let mut sc = state.scale;
+                            let (sc_c, sc_d) =
+                                studio_slider_detailed(ui, theme, &mut sc, 0.25..=4.0, false);
+                            if sc_c {
+                                state.scale = sc;
+                                actions.push(UiAction::MathSetScale {
+                                    scale: sc,
+                                    continuous: sc_d,
+                                });
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.label(theme.rich(TypeRole::PropertyLabel, "Color"));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let mut c = [
+                                        state.color[0] as f32 / 255.0,
+                                        state.color[1] as f32 / 255.0,
+                                        state.color[2] as f32 / 255.0,
+                                    ];
+                                    if ui.color_edit_button_rgb(&mut c).changed() {
+                                        state.color = [
+                                            (c[0] * 255.0) as u8,
+                                            (c[1] * 255.0) as u8,
+                                            (c[2] * 255.0) as u8,
+                                            state.color[3],
+                                        ];
+                                        actions.push(UiAction::MathSetColor { color: state.color });
+                                    }
+                                });
+                            });
+
+                            ui.add_space(space::XS);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = space::SM;
+                                if text_pill_button(
+                                    ui,
+                                    theme,
+                                    "Commit",
+                                    PillState::Primary,
+                                    "Commit math (Enter/Esc)",
+                                ) {
+                                    actions.push(UiAction::MathEditCommit);
+                                }
+                                if text_pill_button(
+                                    ui,
+                                    theme,
+                                    "Cancel",
+                                    PillState::Idle,
+                                    "Cancel math editing",
+                                ) {
+                                    actions.push(UiAction::MathEditCancel);
+                                }
+                            });
+                            ui.label(theme.rich(
+                                TypeRole::HelperText,
+                                "Esc commits. Invalid LaTeX keeps last valid preview.",
+                            ));
+                        });
                 });
-            }
-
-            if let Some(err) = &state.error {
-                ui.colored_label(Color32::from_rgb(220, 80, 80), format!("Error: {err}"));
-                if !state.last_valid_latex.trim().is_empty() {
-                    ui.colored_label(theme.text_muted, "Keeping last valid preview.");
-                }
-            } else {
-                ui.colored_label(Color32::from_rgb(80, 180, 120), "Valid LaTeX");
-            }
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Mode").color(theme.text));
-                let is_display = matches!(state.display, crate::model::MathDisplayMode::Display);
-                if ui.selectable_label(is_display, "Display").clicked() {
-                    actions.push(UiAction::MathSetDisplay {
-                        display: crate::model::MathDisplayMode::Display,
-                    });
-                    state.display = crate::model::MathDisplayMode::Display;
-                }
-                if ui.selectable_label(!is_display, "Inline").clicked() {
-                    actions.push(UiAction::MathSetDisplay {
-                        display: crate::model::MathDisplayMode::Inline,
-                    });
-                    state.display = crate::model::MathDisplayMode::Inline;
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Opacity").color(theme.text));
-                let mut op = state.opacity;
-                if ui.add(egui::Slider::new(&mut op, 0.05..=1.0)).changed() {
-                    state.opacity = op;
-                    actions.push(UiAction::MathSetOpacity {
-                        opacity: op,
-                        continuous: true,
-                    });
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Size").color(theme.text));
-                let mut sc = state.scale;
-                if ui.add(egui::Slider::new(&mut sc, 0.25..=4.0)).changed() {
-                    state.scale = sc;
-                    actions.push(UiAction::MathSetScale {
-                        scale: sc,
-                        continuous: true,
-                    });
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Color").color(theme.text));
-                let mut c = [
-                    state.color[0] as f32 / 255.0,
-                    state.color[1] as f32 / 255.0,
-                    state.color[2] as f32 / 255.0,
-                ];
-                if ui.color_edit_button_rgb(&mut c).changed() {
-                    state.color = [
-                        (c[0] * 255.0) as u8,
-                        (c[1] * 255.0) as u8,
-                        (c[2] * 255.0) as u8,
-                        state.color[3],
-                    ];
-                    actions.push(UiAction::MathSetColor { color: state.color });
-                }
-            });
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Commit").clicked() {
-                    actions.push(UiAction::MathEditCommit);
-                }
-                if ui.button("Cancel").clicked() {
-                    actions.push(UiAction::MathEditCancel);
-                }
-            });
-            ui.small("Esc also commits. Invalid LaTeX keeps the last valid preview.");
         });
 }
 
@@ -4544,6 +5354,27 @@ fn draw_vector_icon(painter: &Painter, c: Pos2, icon: VectorIcon, col: Color32) 
                 EguiStroke::new(1.0_f32, col),
             );
         }
+        VectorIcon::TextItalic => {
+            let slant = 1.6_f32;
+            painter.line_segment([c + Vec2::new(-slant, -4.4), c + Vec2::new(slant, 4.4)], s);
+            painter.line_segment([c + Vec2::new(-3.6, -4.4), c + Vec2::new(0.4, -4.4)], s);
+            painter.line_segment([c + Vec2::new(-0.4, 4.4), c + Vec2::new(3.6, 4.4)], s);
+        }
+        VectorIcon::AlignLeft => {
+            for (y, w) in [(-4.2_f32, 9.0_f32), (-1.4, 6.0), (1.4, 9.0), (4.2, 6.0)] {
+                painter.line_segment([c + Vec2::new(-4.8, y), c + Vec2::new(-4.8 + w, y)], s);
+            }
+        }
+        VectorIcon::AlignCenter => {
+            for (y, w) in [(-4.2_f32, 9.0_f32), (-1.4, 6.0), (1.4, 9.0), (4.2, 6.0)] {
+                painter.line_segment([c + Vec2::new(-w * 0.5, y), c + Vec2::new(w * 0.5, y)], s);
+            }
+        }
+        VectorIcon::AlignRight => {
+            for (y, w) in [(-4.2_f32, 9.0_f32), (-1.4, 6.0), (1.4, 9.0), (4.2, 6.0)] {
+                painter.line_segment([c + Vec2::new(4.8 - w, y), c + Vec2::new(4.8, y)], s);
+            }
+        }
     }
 }
 
@@ -5111,4 +5942,272 @@ fn dot_preset_button(ui: &mut Ui, theme: &Theme, size: f32, selected: bool) -> b
             .circle_stroke(r.center(), 7.4, EguiStroke::new(1.2_f32, theme.accent));
     }
     resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_frame(ctx: &Context, screen: Rect, f: impl FnOnce(&Context)) {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(screen);
+        ctx.begin_frame(input);
+        f(ctx);
+        let _ = ctx.end_frame();
+    }
+
+    fn screen() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0))
+    }
+
+    fn panel_id(name: &str) -> Id {
+        Id::new(name)
+    }
+
+    #[test]
+    fn closed_panel_does_not_reserve_space() {
+        let ctx = Context::default();
+        let scr = screen();
+        let layers = panel_id("layers_drawer");
+        let settings = panel_id("settings_popover");
+        let math = panel_id("math_editor_popover");
+        let outer = panel_outer_size(metrics::DRAWER_WIDTH, 300.0, padding::PANEL);
+
+        // Open layers
+        run_frame(&ctx, scr, |ctx| {
+            set_active_floating_panels(ctx, &[layers]);
+            let pos = resolve_floating_panel_pos(ctx, layers, Pos2::new(1000.0, 80.0), outer, &[]);
+            assert!(pos.x > 900.0);
+        });
+
+        // Close layers
+        run_frame(&ctx, scr, |ctx| {
+            set_active_floating_panels(ctx, &[]);
+            clear_panel_resolved_pos(ctx, layers);
+        });
+
+        // Workspace opens where layers was - should not be pushed by closed layers
+        run_frame(&ctx, scr, |ctx| {
+            set_active_floating_panels(ctx, &[settings]);
+            let s_outer = panel_outer_size(metrics::SETTINGS_WIDTH, 420.0, padding::POPOVER);
+            let pos = resolve_floating_panel_pos(
+                ctx,
+                settings,
+                Pos2::new(1000.0, 76.0),
+                s_outer,
+                &[layers, math],
+            );
+            let safe = safe_panel_viewport(ctx);
+            assert!(
+                (pos.y - safe.min.y).abs() < 40.0,
+                "workspace should take top slot, got {pos:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn closing_math_releases_space_for_layers() {
+        let ctx = Context::default();
+        let scr = screen();
+        let layers = panel_id("layers_drawer");
+        let settings = panel_id("settings_popover");
+        let math = panel_id("math_editor_popover");
+        let m_outer = panel_outer_size(372.0, 320.0, padding::PANEL);
+        let l_outer = panel_outer_size(metrics::DRAWER_WIDTH, 260.0, padding::PANEL);
+        let s_outer = panel_outer_size(metrics::SETTINGS_WIDTH, 260.0, padding::POPOVER);
+
+        run_frame(&ctx, scr, |ctx| {
+            set_active_floating_panels(ctx, &[settings, math, layers]);
+            let s_pos = resolve_floating_panel_pos(
+                ctx,
+                settings,
+                Pos2::new(1000.0, 76.0),
+                s_outer,
+                &[math, layers],
+            );
+            let m_pos = resolve_floating_panel_pos(
+                ctx,
+                math,
+                Pos2::new(1000.0, s_pos.y + s_outer.y + 8.0),
+                m_outer,
+                &[settings, layers],
+            );
+            let _l_pos = resolve_floating_panel_pos(
+                ctx,
+                layers,
+                Pos2::new(1000.0, m_pos.y + m_outer.y + 8.0),
+                l_outer,
+                &[settings, math],
+            );
+        });
+
+        // Close math
+        run_frame(&ctx, scr, |ctx| {
+            set_active_floating_panels(ctx, &[settings, layers]);
+            clear_panel_resolved_pos(ctx, math);
+            let s_pos = resolve_floating_panel_pos(
+                ctx,
+                settings,
+                Pos2::new(1000.0, 76.0),
+                s_outer,
+                &[layers, math],
+            );
+            let l_pos = resolve_floating_panel_pos(
+                ctx,
+                layers,
+                Pos2::new(1000.0, s_pos.y + s_outer.y + 8.0),
+                l_outer,
+                &[settings, math],
+            );
+            let math_rect = estimated_panel_rect(ctx, math);
+            assert!(math_rect.is_none(), "closed math must not reserve space");
+            assert!(
+                l_pos.y < s_pos.y + s_outer.y + 220.0,
+                "layers should move up into released space, got {l_pos:?} s_pos={s_pos:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn reopen_closed_panel_uses_current_layout() {
+        let ctx = Context::default();
+        let scr = screen();
+        let layers = panel_id("layers_drawer");
+        let settings = panel_id("settings_popover");
+        let l_outer = panel_outer_size(metrics::DRAWER_WIDTH, 260.0, padding::PANEL);
+        let s_outer = panel_outer_size(metrics::SETTINGS_WIDTH, 420.0, padding::POPOVER);
+
+        run_frame(&ctx, scr, |ctx| {
+            set_active_floating_panels(ctx, &[layers]);
+            resolve_floating_panel_pos(ctx, layers, Pos2::new(1000.0, 76.0), l_outer, &[]);
+        });
+        run_frame(&ctx, scr, |ctx| {
+            set_active_floating_panels(ctx, &[]);
+            clear_panel_resolved_pos(ctx, layers);
+        });
+        run_frame(&ctx, scr, |ctx| {
+            set_active_floating_panels(ctx, &[settings]);
+            resolve_floating_panel_pos(ctx, settings, Pos2::new(1000.0, 76.0), s_outer, &[]);
+        });
+        // Reopen layers - should not blindly overlap settings at stale top pos
+        run_frame(&ctx, scr, |ctx| {
+            set_active_floating_panels(ctx, &[settings, layers]);
+            let s_pos = resolve_floating_panel_pos(
+                ctx,
+                settings,
+                Pos2::new(1000.0, 76.0),
+                s_outer,
+                &[layers],
+            );
+            let l_pos = resolve_floating_panel_pos(
+                ctx,
+                layers,
+                Pos2::new(1000.0, 76.0),
+                l_outer,
+                &[settings],
+            );
+            let s_rect = Rect::from_min_size(s_pos, s_outer);
+            let l_rect = Rect::from_min_size(l_pos, l_outer);
+            assert!(
+                !s_rect.intersects(l_rect),
+                "reopened layers must not overlap workspace: s={s_rect:?} l={l_rect:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn repeated_open_close_does_not_accumulate_stale_reservations() {
+        let ctx = Context::default();
+        let scr = screen();
+        let layers = panel_id("layers_drawer");
+        let math = panel_id("math_editor_popover");
+        let settings = panel_id("settings_popover");
+        let l_outer = panel_outer_size(metrics::DRAWER_WIDTH, 260.0, padding::PANEL);
+        let m_outer = panel_outer_size(372.0, 300.0, padding::PANEL);
+        let s_outer = panel_outer_size(metrics::SETTINGS_WIDTH, 260.0, padding::POPOVER);
+
+        for _ in 0..6 {
+            run_frame(&ctx, scr, |ctx| {
+                set_active_floating_panels(ctx, &[settings, math]);
+                let s_pos = resolve_floating_panel_pos(
+                    ctx,
+                    settings,
+                    Pos2::new(1000.0, 76.0),
+                    s_outer,
+                    &[math, layers],
+                );
+                let _ = resolve_floating_panel_pos(
+                    ctx,
+                    math,
+                    Pos2::new(1000.0, s_pos.y + s_outer.y + 8.0),
+                    m_outer,
+                    &[settings, layers],
+                );
+            });
+            run_frame(&ctx, scr, |ctx| {
+                set_active_floating_panels(ctx, &[settings, math, layers]);
+                let s_pos = resolve_floating_panel_pos(
+                    ctx,
+                    settings,
+                    Pos2::new(1000.0, 76.0),
+                    s_outer,
+                    &[math, layers],
+                );
+                let m_pos = resolve_floating_panel_pos(
+                    ctx,
+                    math,
+                    Pos2::new(1000.0, s_pos.y + s_outer.y + 8.0),
+                    m_outer,
+                    &[settings, layers],
+                );
+                let _ = resolve_floating_panel_pos(
+                    ctx,
+                    layers,
+                    Pos2::new(1000.0, m_pos.y + m_outer.y + 8.0),
+                    l_outer,
+                    &[settings, math],
+                );
+            });
+            run_frame(&ctx, scr, |ctx| {
+                set_active_floating_panels(ctx, &[settings, layers]);
+                clear_panel_resolved_pos(ctx, math);
+            });
+            run_frame(&ctx, scr, |ctx| {
+                set_active_floating_panels(ctx, &[]);
+                clear_panel_resolved_pos(ctx, settings);
+                clear_panel_resolved_pos(ctx, layers);
+            });
+        }
+
+        run_frame(&ctx, scr, |ctx| {
+            set_active_floating_panels(ctx, &[settings]);
+            let pos = resolve_floating_panel_pos(
+                ctx,
+                settings,
+                Pos2::new(1000.0, 76.0),
+                s_outer,
+                &[layers, math],
+            );
+            let safe = safe_panel_viewport(ctx);
+            assert!(
+                (pos.y - safe.min.y).abs() < 40.0,
+                "workspace should be at top after repeated cycles, got {pos:?}"
+            );
+            assert!(estimated_panel_rect(ctx, layers).is_none());
+            assert!(estimated_panel_rect(ctx, math).is_none());
+        });
+    }
+
+    #[test]
+    fn inactive_floating_panel_estimate_returns_none() {
+        let ctx = Context::default();
+        let scr = screen();
+        let layers = panel_id("layers_drawer");
+        run_frame(&ctx, scr, |ctx| {
+            set_active_floating_panels(ctx, &[]);
+            assert!(estimated_panel_rect(ctx, layers).is_none());
+            // Persistent HUD fallback still works
+            assert!(estimated_panel_rect(ctx, Id::new("bottom_hud")).is_some());
+        });
+    }
 }
