@@ -177,7 +177,7 @@ fn svg_style_attrs(shape: &VectorShape, allow_fill: bool) -> String {
     )
 }
 
-fn write_svg_shape(svg: &mut String, shape: &VectorShape) {
+pub(crate) fn write_svg_shape(svg: &mut String, shape: &VectorShape) {
     let tf_attr = format_svg_transform(&shape.transform)
         .map(|tf| format!(" transform=\"{tf}\""))
         .unwrap_or_default();
@@ -402,7 +402,7 @@ fn write_svg_shape(svg: &mut String, shape: &VectorShape) {
 
 /// Deterministic world bounds for SVG `viewBox` derived strictly from stroke spine points
 /// and nominal width so export never depends on rendering-only `render_cache` state.
-fn svg_stroke_bounds(stroke: &crate::model::Stroke) -> Option<Rect> {
+pub(crate) fn svg_stroke_bounds(stroke: &crate::model::Stroke) -> Option<Rect> {
     let pts = stroke.render_points();
     if pts.is_empty() {
         return None;
@@ -428,6 +428,162 @@ fn svg_stroke_bounds(stroke: &crate::model::Stroke) -> Option<Rect> {
         Pos2::new(min_x - pad, min_y - pad),
         Pos2::new(max_x + pad, max_y + pad),
     ))
+}
+
+pub(crate) fn write_svg_stroke(svg: &mut String, stroke: &crate::model::Stroke) {
+    let pts = stroke.render_points();
+    if pts.is_empty() {
+        return;
+    }
+    let col = format!(
+        "rgb({},{},{})",
+        stroke.color[0], stroke.color[1], stroke.color[2]
+    );
+    if stroke.tool == ToolKind::FilledStroke {
+        if pts.len() < 2 {
+            return;
+        }
+        let mut d = String::new();
+        for (i, p) in pts.iter().enumerate() {
+            if i == 0 {
+                d.push_str(&format!("M {:.2} {:.2}", p.x, p.y));
+            } else {
+                d.push_str(&format!(" L {:.2} {:.2}", p.x, p.y));
+            }
+        }
+        d.push_str(" Z");
+        svg.push_str(&format!(
+            "    <path d=\"{}\" fill=\"{}\" fill-opacity=\"{:.3}\" stroke=\"none\"/>\n",
+            d, col, stroke.opacity
+        ));
+    } else if stroke.tool == ToolKind::Airbrush && pts.len() >= 2 {
+        // Soft feathered multi-pass SVG approximation matching Airbrush distribution
+        let resampled;
+        let curve_pts: &[crate::model::StrokePoint] = if pts.len() >= 3 {
+            resampled = resample_dense_spine(pts, stroke.width);
+            &resampled
+        } else {
+            pts
+        };
+        let mut d = String::with_capacity(curve_pts.len() * 14);
+        for (i, p) in curve_pts.iter().enumerate() {
+            if i == 0 {
+                d.push_str(&format!("M {:.2} {:.2}", p.x, p.y));
+            } else {
+                d.push_str(&format!(" L {:.2} {:.2}", p.x, p.y));
+            }
+        }
+        for &(scale, mult) in &[(1.38_f32, 0.24_f32), (0.95, 0.36), (0.54, 0.48)] {
+            svg.push_str(&format!(
+                "    <path d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-opacity=\"{:.3}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n",
+                d,
+                col,
+                (stroke.opacity * mult).clamp(0.01, 1.0),
+                (stroke.width * scale).max(0.5)
+            ));
+        }
+    } else if matches!(
+        stroke.tool,
+        ToolKind::Pen | ToolKind::FountainPen | ToolKind::Pencil | ToolKind::Marker
+    ) {
+        // Export true closed variable-width vector outline when width varies dynamically.
+        // Only reuse cached outline at canonical 1.0x tessellation so SVG output never
+        // varies based on viewport zoom-LOD cache state.
+        let mut temp_cache = StrokeRenderCache::default();
+        let cache = if stroke.render_cache.valid
+            && stroke.render_cache.outline_valid
+            && (stroke.render_cache.tessellation_scale - 1.0).abs() < 0.01
+        {
+            &stroke.render_cache
+        } else {
+            build_stroke_render_cache(
+                stroke.tool,
+                pts,
+                stroke.width,
+                stroke.opacity,
+                &stroke.pressure_mapping,
+                &stroke.brush_params,
+                stroke.id,
+                &mut temp_cache,
+            );
+            &temp_cache
+        };
+
+        if cache.has_variable_width && cache.outline.len() >= 3 {
+            let mut d = String::with_capacity(cache.outline.len() * 14);
+            for (i, p) in cache.outline.iter().enumerate() {
+                if i == 0 {
+                    d.push_str(&format!("M {:.2} {:.2}", p[0], p[1]));
+                } else {
+                    d.push_str(&format!(" L {:.2} {:.2}", p[0], p[1]));
+                }
+            }
+            d.push_str(" Z");
+            svg.push_str(&format!(
+                "    <path d=\"{}\" fill=\"{}\" fill-opacity=\"{:.3}\" stroke=\"none\"/>\n",
+                d, col, stroke.opacity
+            ));
+        } else if pts.len() >= 2 {
+            // Use the exact Catmull-Rom resampled curve for multi-point curved paths
+            // while keeping 2-point straight lines lean and exact.
+            let resampled;
+            let curve_pts: &[crate::model::StrokePoint] = if pts.len() >= 3 {
+                resampled = resample_dense_spine(pts, stroke.width);
+                &resampled
+            } else {
+                pts
+            };
+            let mut d = String::with_capacity(curve_pts.len() * 14);
+            for (i, p) in curve_pts.iter().enumerate() {
+                if i == 0 {
+                    d.push_str(&format!("M {:.2} {:.2}", p.x, p.y));
+                } else {
+                    d.push_str(&format!(" L {:.2} {:.2}", p.x, p.y));
+                }
+            }
+            let linecap = if stroke.tool == ToolKind::Marker {
+                "square"
+            } else {
+                "round"
+            };
+            svg.push_str(&format!(
+                "    <path d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-opacity=\"{:.3}\" stroke-width=\"{:.2}\" stroke-linecap=\"{}\" stroke-linejoin=\"round\"/>\n",
+                d, col, stroke.opacity, stroke.width, linecap
+            ));
+        } else {
+            let r = (stroke.width * 0.5).max(0.5);
+            svg.push_str(&format!(
+                "    <circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"{}\" fill-opacity=\"{:.3}\"/>\n",
+                pts[0].x, pts[0].y, r, col, stroke.opacity
+            ));
+        }
+    } else if pts.len() >= 2 {
+        let resampled;
+        let curve_pts: &[crate::model::StrokePoint] = if pts.len() >= 3 {
+            resampled = resample_dense_spine(pts, stroke.width);
+            &resampled
+        } else {
+            pts
+        };
+        let mut d = String::with_capacity(curve_pts.len() * 14);
+        for (i, p) in curve_pts.iter().enumerate() {
+            if i == 0 {
+                d.push_str(&format!("M {:.2} {:.2}", p.x, p.y));
+            } else {
+                d.push_str(&format!(" L {:.2} {:.2}", p.x, p.y));
+            }
+        }
+        svg.push_str(&format!(
+            "    <path d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-opacity=\"{:.3}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n",
+            d, col, stroke.opacity, stroke.width
+        ));
+    } else if pts.len() == 1 && matches!(stroke.tool, ToolKind::WirePen | ToolKind::Airbrush) {
+        let r = (stroke.width * 0.5).max(0.5);
+        svg.push_str(&format!(
+            "    <circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"{}\" fill-opacity=\"{:.3}\"/>\n",
+            pts[0].x, pts[0].y, r, col, stroke.opacity
+        ));
+    }
 }
 
 /// Render the active document to a standards-compliant SVG string (pure, testable, zero rasterization).
@@ -491,161 +647,7 @@ pub fn render_svg_string(doc: &Document) -> String {
             layer.opacity
         ));
         for stroke in &layer.strokes {
-            let pts = stroke.render_points();
-            if pts.is_empty() {
-                continue;
-            }
-            let col = format!(
-                "rgb({},{},{})",
-                stroke.color[0], stroke.color[1], stroke.color[2]
-            );
-            if stroke.tool == ToolKind::FilledStroke {
-                if pts.len() < 2 {
-                    continue;
-                }
-                let mut d = String::new();
-                for (i, p) in pts.iter().enumerate() {
-                    if i == 0 {
-                        d.push_str(&format!("M {:.2} {:.2}", p.x, p.y));
-                    } else {
-                        d.push_str(&format!(" L {:.2} {:.2}", p.x, p.y));
-                    }
-                }
-                d.push_str(" Z");
-                svg.push_str(&format!(
-                    "    <path d=\"{}\" fill=\"{}\" fill-opacity=\"{:.3}\" stroke=\"none\"/>\n",
-                    d, col, stroke.opacity
-                ));
-            } else if stroke.tool == ToolKind::Airbrush && pts.len() >= 2 {
-                // Soft feathered multi-pass SVG approximation matching Airbrush distribution
-                let resampled;
-                let curve_pts: &[crate::model::StrokePoint] = if pts.len() >= 3 {
-                    resampled = resample_dense_spine(pts, stroke.width);
-                    &resampled
-                } else {
-                    pts
-                };
-                let mut d = String::with_capacity(curve_pts.len() * 14);
-                for (i, p) in curve_pts.iter().enumerate() {
-                    if i == 0 {
-                        d.push_str(&format!("M {:.2} {:.2}", p.x, p.y));
-                    } else {
-                        d.push_str(&format!(" L {:.2} {:.2}", p.x, p.y));
-                    }
-                }
-                for &(scale, mult) in &[(1.38_f32, 0.24_f32), (0.95, 0.36), (0.54, 0.48)] {
-                    svg.push_str(&format!(
-                        "    <path d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-opacity=\"{:.3}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n",
-                        d,
-                        col,
-                        (stroke.opacity * mult).clamp(0.01, 1.0),
-                        (stroke.width * scale).max(0.5)
-                    ));
-                }
-            } else if matches!(
-                stroke.tool,
-                ToolKind::Pen | ToolKind::FountainPen | ToolKind::Pencil | ToolKind::Marker
-            ) {
-                // Export true closed variable-width vector outline when width varies dynamically.
-                // Only reuse cached outline at canonical 1.0x tessellation so SVG output never
-                // varies based on viewport zoom-LOD cache state.
-                let mut temp_cache = StrokeRenderCache::default();
-                let cache = if stroke.render_cache.valid
-                    && stroke.render_cache.outline_valid
-                    && (stroke.render_cache.tessellation_scale - 1.0).abs() < 0.01
-                {
-                    &stroke.render_cache
-                } else {
-                    build_stroke_render_cache(
-                        stroke.tool,
-                        pts,
-                        stroke.width,
-                        stroke.opacity,
-                        &stroke.pressure_mapping,
-                        &stroke.brush_params,
-                        stroke.id,
-                        &mut temp_cache,
-                    );
-                    &temp_cache
-                };
-
-                if cache.has_variable_width && cache.outline.len() >= 3 {
-                    let mut d = String::with_capacity(cache.outline.len() * 14);
-                    for (i, p) in cache.outline.iter().enumerate() {
-                        if i == 0 {
-                            d.push_str(&format!("M {:.2} {:.2}", p[0], p[1]));
-                        } else {
-                            d.push_str(&format!(" L {:.2} {:.2}", p[0], p[1]));
-                        }
-                    }
-                    d.push_str(" Z");
-                    svg.push_str(&format!(
-                        "    <path d=\"{}\" fill=\"{}\" fill-opacity=\"{:.3}\" stroke=\"none\"/>\n",
-                        d, col, stroke.opacity
-                    ));
-                } else if pts.len() >= 2 {
-                    // Use the exact Catmull-Rom resampled curve for multi-point curved paths
-                    // while keeping 2-point straight lines lean and exact.
-                    let resampled;
-                    let curve_pts: &[crate::model::StrokePoint] = if pts.len() >= 3 {
-                        resampled = resample_dense_spine(pts, stroke.width);
-                        &resampled
-                    } else {
-                        pts
-                    };
-                    let mut d = String::with_capacity(curve_pts.len() * 14);
-                    for (i, p) in curve_pts.iter().enumerate() {
-                        if i == 0 {
-                            d.push_str(&format!("M {:.2} {:.2}", p.x, p.y));
-                        } else {
-                            d.push_str(&format!(" L {:.2} {:.2}", p.x, p.y));
-                        }
-                    }
-                    let linecap = if stroke.tool == ToolKind::Marker {
-                        "square"
-                    } else {
-                        "round"
-                    };
-                    svg.push_str(&format!(
-                        "    <path d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-opacity=\"{:.3}\" stroke-width=\"{:.2}\" stroke-linecap=\"{}\" stroke-linejoin=\"round\"/>\n",
-                        d, col, stroke.opacity, stroke.width, linecap
-                    ));
-                } else {
-                    let r = (stroke.width * 0.5).max(0.5);
-                    svg.push_str(&format!(
-                        "    <circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"{}\" fill-opacity=\"{:.3}\"/>\n",
-                        pts[0].x, pts[0].y, r, col, stroke.opacity
-                    ));
-                }
-            } else if pts.len() >= 2 {
-                let resampled;
-                let curve_pts: &[crate::model::StrokePoint] = if pts.len() >= 3 {
-                    resampled = resample_dense_spine(pts, stroke.width);
-                    &resampled
-                } else {
-                    pts
-                };
-                let mut d = String::with_capacity(curve_pts.len() * 14);
-                for (i, p) in curve_pts.iter().enumerate() {
-                    if i == 0 {
-                        d.push_str(&format!("M {:.2} {:.2}", p.x, p.y));
-                    } else {
-                        d.push_str(&format!(" L {:.2} {:.2}", p.x, p.y));
-                    }
-                }
-                svg.push_str(&format!(
-                    "    <path d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-opacity=\"{:.3}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n",
-                    d, col, stroke.opacity, stroke.width
-                ));
-            } else if pts.len() == 1
-                && matches!(stroke.tool, ToolKind::WirePen | ToolKind::Airbrush)
-            {
-                let r = (stroke.width * 0.5).max(0.5);
-                svg.push_str(&format!(
-                    "    <circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"{}\" fill-opacity=\"{:.3}\"/>\n",
-                    pts[0].x, pts[0].y, r, col, stroke.opacity
-                ));
-            }
+            write_svg_stroke(&mut svg, stroke);
         }
         for shape in &layer.shapes {
             write_svg_shape(&mut svg, shape);

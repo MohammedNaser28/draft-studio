@@ -9,7 +9,7 @@ Draft Studio combines an uncluttered paper workspace, a floating radial tool whe
 ## Features
 
 - **Infinite Vector Canvas** — Pan and zoom freely across an endless canvas with selectable paper surfaces (Drafting Paper, White, Kraft, Blueprint, and Darkroom) and light or dark interface themes.
-- **Radial Tool Wheel & Brush Engine** — Switch quickly between Pen, Fountain Pen, Pencil, Marker, Airbrush, Fill, Wire Pen, Select, and Slice tools with crisp vector rendering.
+- **Radial Tool Wheel & Brush Engine** — Switch quickly between Pen, Fountain Pen, Pencil, Marker, Airbrush, Fill, Wire Pen, Select, Slice, and Eraser tools with GPU-accelerated vector rendering.
 - **Customizable Brush Dynamics** — Shape stroke feel with interactive pressure curves, width and opacity response, smoothing, stabilization, nib angle, and graphite grain.
 - **Native Linux Tablet Support** — Works out of the box with drawing tablets on Wayland (`tablet-v2`), X11 (`XInput`), and Linux `evdev`, including pen pressure, tilt, and eraser switching.
 - **Parametric Vector Shapes** — Draw and edit lines, arrows, rectangles, rounded rectangles, ellipses, triangles, polygons, polylines, and arcs with live transform handles and stroke or fill controls.

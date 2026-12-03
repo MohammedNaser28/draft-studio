@@ -9,6 +9,12 @@ use crate::canvas::{
     draw_stroke_run_batched, draw_stroke_selection_halo, polyline_vertex_handles,
     selection_handles, CanvasGridCache, SelectionHandleHover,
 };
+use crate::clipboard::{
+    ClipboardError, ClipboardFormat, ClipboardManager, ClipboardPayload, ClipboardStroke,
+    CopiedStyle, DecodedClipboardContent,
+};
+#[cfg(target_os = "linux")]
+use crate::clipboard_wayland::create_linux_clipboard_provider;
 use crate::export::{
     export_svg, load_brush_slots, load_library, save_brush_slots, save_library,
     write_color_image_png,
@@ -144,6 +150,19 @@ struct LiveEraserSession {
     modified: bool,
 }
 
+#[derive(Clone)]
+struct UndoSnapshot {
+    layers: Vec<Layer>,
+    selected: HashSet<SceneObjectRef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PasteMode {
+    Standard,
+    InPlace,
+    AtCursor(Pos2),
+}
+
 const TOOL_IDX_SELECT: usize = 7;
 const TOOL_IDX_SLICE: usize = 8;
 const TOOL_IDX_ERASER: usize = 9;
@@ -242,8 +261,13 @@ pub struct DraftStudioApp {
     cursor_world: Pos2,
 
     // Undo/Redo stacks for active document
-    undo_stack: Vec<Vec<Layer>>,
-    redo_stack: Vec<Vec<Layer>>,
+    undo_stack: Vec<UndoSnapshot>,
+    redo_stack: Vec<UndoSnapshot>,
+
+    // Clipboard state (internal + style + multi-MIME system clipboard)
+    clipboard: ClipboardManager,
+    pending_egui_copy_text: Option<String>,
+    pending_paste_text: Option<String>,
 
     // Toast notification
     toast: Option<(String, Instant)>,
@@ -333,6 +357,12 @@ impl DraftStudioApp {
                 }
             }
         }
+
+        #[cfg(target_os = "linux")]
+        let system_clipboard =
+            create_linux_clipboard_provider(wayland_handles, screenshot_path.is_some());
+        #[cfg(not(target_os = "linux"))]
+        let system_clipboard = None;
 
         #[cfg(target_os = "linux")]
         let mut wayland_tablet = wayland_handles.and_then(WaylandTabletBackend::attach);
@@ -512,6 +542,9 @@ impl DraftStudioApp {
             cursor_world: Pos2::ZERO,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            clipboard: ClipboardManager::new(system_clipboard),
+            pending_egui_copy_text: None,
+            pending_paste_text: None,
             toast: None,
             screenshot_path,
             screenshot_started: Instant::now(),
@@ -540,7 +573,10 @@ impl DraftStudioApp {
 
     fn push_undo(&mut self) {
         self.mark_scene_dirty();
-        let snapshot = self.doc().layers.clone();
+        let snapshot = UndoSnapshot {
+            layers: self.doc().layers.clone(),
+            selected: self.selected_objects.clone(),
+        };
         self.undo_stack.push(snapshot);
         if self.undo_stack.len() > 60 {
             self.undo_stack.remove(0);
@@ -552,12 +588,17 @@ impl DraftStudioApp {
         self.commit_eraser_session();
         if let Some(prev) = self.undo_stack.pop() {
             self.mark_scene_dirty();
-            let cur = std::mem::replace(&mut self.doc_mut().layers, prev);
-            self.redo_stack.push(cur);
+            let cur_layers = std::mem::replace(&mut self.doc_mut().layers, prev.layers);
+            let cur_selected = std::mem::replace(&mut self.selected_objects, prev.selected);
+            self.redo_stack.push(UndoSnapshot {
+                layers: cur_layers,
+                selected: cur_selected,
+            });
             let max_idx = self.doc().layers.len().saturating_sub(1);
             if self.doc().active_layer > max_idx {
                 self.doc_mut().active_layer = max_idx;
             }
+            self.doc_mut().ensure_next_id_valid();
             self.prune_invalid_selection();
             self.active_polyline.clear();
             self.active_shape_drag = None;
@@ -570,12 +611,17 @@ impl DraftStudioApp {
         self.commit_eraser_session();
         if let Some(next) = self.redo_stack.pop() {
             self.mark_scene_dirty();
-            let cur = std::mem::replace(&mut self.doc_mut().layers, next);
-            self.undo_stack.push(cur);
+            let cur_layers = std::mem::replace(&mut self.doc_mut().layers, next.layers);
+            let cur_selected = std::mem::replace(&mut self.selected_objects, next.selected);
+            self.undo_stack.push(UndoSnapshot {
+                layers: cur_layers,
+                selected: cur_selected,
+            });
             let max_idx = self.doc().layers.len().saturating_sub(1);
             if self.doc().active_layer > max_idx {
                 self.doc_mut().active_layer = max_idx;
             }
+            self.doc_mut().ensure_next_id_valid();
             self.prune_invalid_selection();
             self.active_polyline.clear();
             self.active_shape_drag = None;
@@ -869,6 +915,7 @@ impl DraftStudioApp {
             single_polyline_closed,
             single_polyline_min_vertices,
             selected_vertex_index,
+            has_copied_style: self.clipboard.has_copied_style(),
         }
     }
 
@@ -975,18 +1022,83 @@ impl DraftStudioApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context, actions: &mut Vec<UiAction>) {
-        if ctx.wants_keyboard_input() {
+        if ctx.wants_keyboard_input() || self.show_gallery {
+            // Drain any Wayland non-text paste flag so it never fires late after leaving a TextEdit
+            let _ = self.clipboard.take_non_text_paste_shortcut();
             return;
         }
         let mut finish_poly = false;
         let mut cancel_poly = false;
         let mut nudge_delta = Vec2::ZERO;
         let mut cycle_vertex: i32 = 0;
+        let mut saw_clipboard_event = false;
 
         ctx.input(|i| {
-            let ctrl = i.modifiers.ctrl || i.modifiers.mac_cmd;
+            let ctrl = i.modifiers.ctrl || i.modifiers.mac_cmd || i.modifiers.command;
             let shift = i.modifiers.shift;
             let alt = i.modifiers.alt;
+
+            // 1) Native `egui::Event::{Copy, Cut, Paste}` translated by `egui-winit`
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Copy => {
+                        saw_clipboard_event = true;
+                        if alt {
+                            actions.push(UiAction::ClipboardCopyStyle);
+                        } else {
+                            actions.push(UiAction::ClipboardCopy);
+                        }
+                    }
+                    egui::Event::Cut => {
+                        saw_clipboard_event = true;
+                        actions.push(UiAction::ClipboardCut);
+                    }
+                    egui::Event::Paste(text) => {
+                        saw_clipboard_event = true;
+                        if alt && shift {
+                            self.pending_paste_text = Some(text.clone());
+                            actions.push(UiAction::ClipboardPasteAtCursor);
+                        } else if alt {
+                            actions.push(UiAction::ClipboardPasteStyle);
+                        } else {
+                            self.pending_paste_text = Some(text.clone());
+                            if shift {
+                                actions.push(UiAction::ClipboardPasteInPlace);
+                            } else {
+                                actions.push(UiAction::ClipboardPaste);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // 2) Direct key-event fallback (for synthetic `RawInput` tests or platforms that
+            //    emit `Event::Key` instead of `Event::{Copy, Cut, Paste}`)
+            if !saw_clipboard_event && ctrl {
+                if i.key_pressed(Key::C) {
+                    if alt {
+                        actions.push(UiAction::ClipboardCopyStyle);
+                    } else {
+                        actions.push(UiAction::ClipboardCopy);
+                    }
+                    saw_clipboard_event = true;
+                } else if i.key_pressed(Key::X) {
+                    actions.push(UiAction::ClipboardCut);
+                    saw_clipboard_event = true;
+                } else if i.key_pressed(Key::V) {
+                    if alt && shift {
+                        actions.push(UiAction::ClipboardPasteAtCursor);
+                    } else if alt {
+                        actions.push(UiAction::ClipboardPasteStyle);
+                    } else if shift {
+                        actions.push(UiAction::ClipboardPasteInPlace);
+                    } else {
+                        actions.push(UiAction::ClipboardPaste);
+                    }
+                    saw_clipboard_event = true;
+                }
+            }
 
             if ctrl && i.key_pressed(Key::Z) {
                 if shift {
@@ -998,7 +1110,7 @@ impl DraftStudioApp {
             if ctrl && i.key_pressed(Key::Y) {
                 actions.push(UiAction::Redo);
             }
-            if ctrl && i.key_pressed(Key::D) && !self.selected_objects.is_empty() {
+            if ctrl && i.key_pressed(Key::D) {
                 actions.push(UiAction::SelectionDuplicate);
             }
             if ctrl && i.key_pressed(Key::Num0) {
@@ -1147,6 +1259,16 @@ impl DraftStudioApp {
         }
         if cycle_vertex != 0 {
             self.cycle_selected_vertex(cycle_vertex);
+        }
+        // 3) Native Wayland non-text paste shortcut (`image/svg+xml` / `image/png` offers without `text/plain`)
+        if let Some(shift_held) = self.clipboard.take_non_text_paste_shortcut() {
+            if !saw_clipboard_event {
+                if shift_held {
+                    actions.push(UiAction::ClipboardPasteInPlace);
+                } else {
+                    actions.push(UiAction::ClipboardPaste);
+                }
+            }
         }
     }
 
@@ -1482,6 +1604,35 @@ impl DraftStudioApp {
                         Ok(_) => self.set_toast("Saved library & brush presets"),
                         Err(e) => self.set_toast(e),
                     }
+                }
+                UiAction::ClipboardCopy => {
+                    self.copy_selection();
+                }
+                UiAction::ClipboardCut => {
+                    self.cut_selection();
+                }
+                UiAction::ClipboardPaste => {
+                    let pasted_txt = self.pending_paste_text.take();
+                    self.paste_clipboard(PasteMode::Standard, pasted_txt.as_deref(), viewport);
+                }
+                UiAction::ClipboardPasteInPlace => {
+                    let pasted_txt = self.pending_paste_text.take();
+                    self.paste_clipboard(PasteMode::InPlace, pasted_txt.as_deref(), viewport);
+                }
+                UiAction::ClipboardPasteAtCursor => {
+                    let pasted_txt = self.pending_paste_text.take();
+                    let target = self.cursor_world;
+                    self.paste_clipboard(
+                        PasteMode::AtCursor(target),
+                        pasted_txt.as_deref(),
+                        viewport,
+                    );
+                }
+                UiAction::ClipboardCopyStyle => {
+                    self.copy_style();
+                }
+                UiAction::ClipboardPasteStyle => {
+                    self.paste_style();
                 }
                 UiAction::SelectionDuplicate => self.duplicate_selection(),
                 UiAction::SelectionFlipH => self.flip_selection(true),
@@ -1902,27 +2053,287 @@ impl DraftStudioApp {
         self.selected_vertex = Some((id, next));
     }
 
-    fn duplicate_selection(&mut self) {
+    fn copy_selection(&mut self) -> bool {
+        self.commit_eraser_session();
+        let Some(payload) = ClipboardPayload::from_selection(self.doc(), &self.selected_objects)
+        else {
+            self.set_toast("Select objects to copy");
+            return false;
+        };
+        let count = payload.len();
+        match self.clipboard.store_payload(payload, false) {
+            Ok(fallback_text) => {
+                if let Some(txt) = fallback_text {
+                    self.pending_egui_copy_text = Some(txt);
+                }
+                self.set_toast(format!(
+                    "Copied {count} {}",
+                    if count == 1 { "object" } else { "objects" }
+                ));
+                true
+            }
+            Err(e) => {
+                self.set_toast(e.to_string());
+                false
+            }
+        }
+    }
+
+    fn cut_selection(&mut self) -> bool {
+        self.commit_eraser_session();
         if self.selected_objects.is_empty() {
+            self.set_toast("Select objects to cut");
+            return false;
+        }
+
+        let mut editable_selected = HashSet::new();
+        for layer in &self.doc().layers {
+            if !layer.is_editable() {
+                continue;
+            }
+            for s in &layer.strokes {
+                let r = SceneObjectRef::Stroke(s.id);
+                if self.selected_objects.contains(&r) {
+                    editable_selected.insert(r);
+                }
+            }
+            for sh in &layer.shapes {
+                let r = SceneObjectRef::Shape(sh.id);
+                if self.selected_objects.contains(&r) {
+                    editable_selected.insert(r);
+                }
+            }
+        }
+        let Some(payload) = ClipboardPayload::from_selection(self.doc(), &editable_selected) else {
+            self.set_toast("Selected layer is locked or hidden");
+            return false;
+        };
+        let count = payload.len();
+        match self.clipboard.store_payload(payload, true) {
+            Ok(fallback_text) => {
+                if let Some(txt) = fallback_text {
+                    self.pending_egui_copy_text = Some(txt);
+                }
+            }
+            Err(e) => {
+                self.set_toast(e.to_string());
+                return false;
+            }
+        }
+
+        self.push_undo();
+        for layer in &mut self.doc_mut().layers {
+            if layer.is_editable() {
+                layer
+                    .strokes
+                    .retain(|s| !editable_selected.contains(&SceneObjectRef::Stroke(s.id)));
+                layer
+                    .shapes
+                    .retain(|sh| !editable_selected.contains(&SceneObjectRef::Shape(sh.id)));
+            }
+        }
+        self.selected_objects
+            .retain(|r| !editable_selected.contains(r));
+        self.selected_vertex = None;
+        self.set_toast(format!(
+            "Cut {count} {}",
+            if count == 1 { "object" } else { "objects" }
+        ));
+        true
+    }
+
+    fn paste_clipboard(
+        &mut self,
+        mode: PasteMode,
+        egui_paste_text: Option<&str>,
+        viewport: Rect,
+    ) -> bool {
+        self.commit_eraser_session();
+        self.active_polyline.clear();
+
+        let decoded = match self.clipboard.resolve_for_paste(egui_paste_text) {
+            Ok(content) => content,
+            Err(ClipboardError::Empty) => {
+                self.set_toast("Clipboard is empty");
+                return false;
+            }
+            Err(e) => {
+                self.set_toast(e.to_string());
+                return false;
+            }
+        };
+
+        match decoded {
+            DecodedClipboardContent::VectorObjects {
+                payload,
+                source_format,
+            } => {
+                let target_layer = self.doc().active_layer;
+                let layer_editable = self
+                    .doc()
+                    .layers
+                    .get(target_layer)
+                    .map(|l| l.is_editable())
+                    .unwrap_or(false);
+                if !layer_editable {
+                    self.set_toast("Active layer is locked or hidden");
+                    return false;
+                }
+
+                let cam = self.doc().camera;
+                let cam_center = Pos2::new(cam.center[0], cam.center[1]);
+                let delta = match mode {
+                    PasteMode::InPlace => Vec2::ZERO,
+                    PasteMode::AtCursor(target_wp) => target_wp - payload.center(),
+                    PasteMode::Standard => match source_format {
+                        ClipboardFormat::DraftStudioNative => {
+                            self.clipboard.next_standard_paste_delta(
+                                &payload,
+                                cam_center,
+                                cam.zoom,
+                                viewport.size(),
+                            )
+                        }
+                        ClipboardFormat::Svg => {
+                            let half_w = (viewport.width() / cam.zoom.max(0.05)) * 0.5;
+                            let half_h = (viewport.height() / cam.zoom.max(0.05)) * 0.5;
+                            let world_view = Rect::from_center_size(
+                                cam_center,
+                                Vec2::new((half_w * 2.0).max(64.0), (half_h * 2.0).max(64.0)),
+                            );
+                            if world_view.intersects(payload.bounds_rect()) {
+                                Vec2::ZERO
+                            } else {
+                                cam_center - payload.center()
+                            }
+                        }
+                        ClipboardFormat::PlainText | ClipboardFormat::Png => Vec2::ZERO,
+                    },
+                };
+
+                self.push_undo();
+                match payload.instantiate(self.doc_mut(), target_layer, delta) {
+                    Ok(inserted) => {
+                        let count = inserted.len();
+                        self.selected_objects = inserted.into_iter().collect();
+                        self.selected_vertex = None;
+                        self.shapes_active = false;
+                        self.show_shape_picker = false;
+                        self.active_tool = TOOL_IDX_SELECT;
+                        let label = match (mode, source_format) {
+                            (_, ClipboardFormat::Svg) => format!(
+                                "Imported SVG ({count} {})",
+                                if count == 1 { "object" } else { "objects" }
+                            ),
+                            (PasteMode::InPlace, _) => format!(
+                                "Pasted {count} {} in place",
+                                if count == 1 { "object" } else { "objects" }
+                            ),
+                            (PasteMode::AtCursor(_), _) => format!(
+                                "Pasted {count} {} at cursor",
+                                if count == 1 { "object" } else { "objects" }
+                            ),
+                            (PasteMode::Standard, _) => format!(
+                                "Pasted {count} {}",
+                                if count == 1 { "object" } else { "objects" }
+                            ),
+                        };
+                        self.set_toast(label);
+                        true
+                    }
+                    Err(e) => {
+                        // Roll back pre-pushed snapshot if instantiation failed
+                        let _ = self.undo_stack.pop();
+                        self.set_toast(e.to_string());
+                        false
+                    }
+                }
+            }
+            DecodedClipboardContent::PngImage { width, height, .. } => {
+                self.set_toast(format!(
+                    "PNG image ({width}×{height}) recognized — image paste arrives in Phase 2"
+                ));
+                false
+            }
+            DecodedClipboardContent::PlainText(_) => {
+                self.set_toast("Clipboard contains plain text (text objects not yet supported)");
+                false
+            }
+        }
+    }
+
+    fn copy_style(&mut self) -> bool {
+        let Some(style) = CopiedStyle::from_selection(self.doc(), &self.selected_objects) else {
+            self.set_toast("Select an object to copy style");
+            return false;
+        };
+        self.clipboard.set_copied_style(style);
+        self.set_toast("Copied style");
+        true
+    }
+
+    fn paste_style(&mut self) -> bool {
+        let Some(style) = self.clipboard.copied_style().cloned() else {
+            self.set_toast("No style copied yet");
+            return false;
+        };
+        if self.selected_objects.is_empty() {
+            self.set_toast("Select objects to paste style");
+            return false;
+        }
+        if !style.can_apply_to_selection(self.doc(), &self.selected_objects) {
+            self.set_toast("Selected layer is locked or hidden");
+            return false;
+        }
+        self.push_undo();
+        let active_doc = self.active_doc;
+        let count = style.apply_to_selection(&mut self.docs[active_doc], &self.selected_objects);
+        self.set_toast(format!(
+            "Pasted style to {count} {}",
+            if count == 1 { "object" } else { "objects" }
+        ));
+        count > 0
+    }
+
+    fn duplicate_selection(&mut self) {
+        self.commit_eraser_session();
+        if self.selected_objects.is_empty() {
+            self.set_toast("Select objects to duplicate");
+            return;
+        }
+        let has_editable = self.doc().layers.iter().any(|layer| {
+            layer.is_editable()
+                && (layer.strokes.iter().any(|s| {
+                    self.selected_objects
+                        .contains(&SceneObjectRef::Stroke(s.id))
+                }) || layer.shapes.iter().any(|sh| {
+                    self.selected_objects
+                        .contains(&SceneObjectRef::Shape(sh.id))
+                }))
+        });
+        if !has_editable {
+            self.set_toast("Selected layer is locked or hidden");
             return;
         }
         self.push_undo();
+        self.doc_mut().ensure_next_id_valid();
         let selected = self.selected_objects.clone();
         let mut new_sel = HashSet::new();
         let mut next_id = self.doc().next_id;
+        let offset = Vec2::new(22.0, 22.0);
         for layer in &mut self.doc_mut().layers {
-            if layer.locked {
+            if !layer.is_editable() {
                 continue;
             }
             let mut stroke_dupes = Vec::new();
             for s in &layer.strokes {
                 if selected.contains(&SceneObjectRef::Stroke(s.id)) {
-                    let mut copy = s.clone();
-                    copy.id = next_id;
-                    next_id += 1;
-                    translate_stroke(&mut copy, Vec2::new(22.0, 22.0));
-                    new_sel.insert(SceneObjectRef::Stroke(copy.id));
-                    stroke_dupes.push(copy);
+                    if let Some(cs) = ClipboardStroke::from_stroke(s) {
+                        let copy = cs.into_stroke(next_id, offset);
+                        new_sel.insert(SceneObjectRef::Stroke(copy.id));
+                        next_id += 1;
+                        stroke_dupes.push(copy);
+                    }
                 }
             }
             layer.strokes.extend(stroke_dupes);
@@ -1933,7 +2344,7 @@ impl DraftStudioApp {
                     let mut copy = sh.clone();
                     copy.id = next_id;
                     next_id += 1;
-                    copy.translate(Vec2::new(22.0, 22.0));
+                    copy.translate(offset);
                     new_sel.insert(SceneObjectRef::Shape(copy.id));
                     shape_dupes.push(copy);
                 }
@@ -4503,6 +4914,10 @@ impl eframe::App for DraftStudioApp {
         }
 
         self.apply_actions(actions, canvas_viewport);
+        self.pending_paste_text = None;
+        if let Some(copy_txt) = self.pending_egui_copy_text.take() {
+            ctx.copy_text(copy_txt);
+        }
 
         // 3) Keep native Wayland zwp_tablet_v2 polling responsive while focused (0% CPU when unfocused)
         // Immediate repaint while drawing/erasing eliminates artificial 4 ms polling latency.
@@ -4542,6 +4957,7 @@ mod tests {
     use super::*;
     use crate::export::render_svg_string;
     use crate::model::StrokePoint;
+    use crate::shapes::ShapeStyle;
     use crate::ui::SelectionCategory;
 
     #[test]
@@ -5824,5 +6240,649 @@ mod tests {
         let svg = render_svg_string(app.doc());
         assert!(svg.contains("<svg "));
         assert!(!svg.contains("NaN"));
+    }
+
+    fn make_clean_clipboard_test_app() -> DraftStudioApp {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        app.clipboard.set_system_provider(Some(Box::new(
+            crate::clipboard::MemoryClipboardProvider::default(),
+        )));
+        app.docs = vec![Document::new_blank("clip-doc", "Clipboard Studio")];
+        app.active_doc = 0;
+        app.undo_stack.clear();
+        app.redo_stack.clear();
+        app.selected_objects.clear();
+        app
+    }
+
+    #[test]
+    fn clipboard_copy_paste_in_place_at_cursor_repeated_unique_ids_and_z_order() {
+        let mut app = make_clean_clipboard_test_app();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // Populate Layer 0 and Layer 1 with ordered strokes & shapes
+        let mut s_bottom = Stroke {
+            id: 10,
+            tool: ToolKind::Pen,
+            color: [20, 30, 40, 255],
+            width: 3.0,
+            opacity: 1.0,
+            smoothing: 0.2,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+            brush_params: BrushParams::for_tool(ToolKind::Pen),
+            input_provenance: PressureProvenance::Hardware,
+            points: vec![
+                StrokePoint::from_hardware(-100.0, -40.0, 0.4, None, None, 0),
+                StrokePoint::from_hardware(-20.0, -40.0, 0.9, None, None, 8),
+            ],
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut s_bottom);
+
+        let mut s_top = Stroke {
+            id: 11,
+            tool: ToolKind::Pencil,
+            color: [70, 80, 90, 255],
+            width: 4.0,
+            opacity: 0.85,
+            smoothing: 0.15,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Pencil),
+            brush_params: BrushParams::for_tool(ToolKind::Pencil),
+            input_provenance: PressureProvenance::Hardware,
+            points: vec![
+                StrokePoint::from_hardware(20.0, 10.0, 0.5, Some(20.0), Some(-5.0), 0),
+                StrokePoint::from_hardware(110.0, 30.0, 0.8, Some(20.0), Some(-5.0), 8),
+            ],
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut s_top);
+
+        let sh_first = VectorShape::new(
+            12,
+            ShapeGeometry::Rectangle {
+                width: 80.0,
+                height: 50.0,
+            },
+            Transform::from_position(Pos2::new(-50.0, 60.0)),
+            ShapeStyle {
+                stroke_color: [200, 60, 50, 255],
+                fill_color: [240, 180, 170, 255],
+                fill_enabled: true,
+                stroke_width: 2.5,
+                opacity: 0.9,
+            },
+        );
+        let sh_second = VectorShape::new(
+            13,
+            ShapeGeometry::Ellipse { rx: 35.0, ry: 25.0 },
+            Transform {
+                position: [75.0, -35.0],
+                rotation: 0.4,
+                scale: [1.1, 0.9],
+            },
+            ShapeStyle {
+                stroke_color: [40, 120, 180, 255],
+                fill_color: [190, 220, 245, 255],
+                fill_enabled: true,
+                stroke_width: 2.0,
+                opacity: 0.95,
+            },
+        );
+
+        app.doc_mut().layers[0].strokes.push(s_bottom);
+        app.doc_mut().layers[0].shapes.push(sh_first);
+        app.doc_mut().layers[1].strokes.push(s_top);
+        app.doc_mut().layers[1].shapes.push(sh_second);
+        app.doc_mut().active_layer = 2; // Paste target: Layer 2 ("Color & Shade")
+        app.doc_mut().ensure_next_id_valid();
+
+        // Select all 4 objects across Layer 0 and Layer 1
+        app.selected_objects = [
+            SceneObjectRef::Stroke(10),
+            SceneObjectRef::Shape(12),
+            SceneObjectRef::Stroke(11),
+            SceneObjectRef::Shape(13),
+        ]
+        .into_iter()
+        .collect();
+
+        let rev_before_copy = app.scene_revision;
+        assert!(app.copy_selection());
+        // Copy MUST NOT modify source document or push undo
+        assert_eq!(app.scene_revision, rev_before_copy);
+        assert!(app.undo_stack.is_empty());
+
+        let orig_rel_stroke = Pos2::new(20.0, 10.0) - Pos2::new(-100.0, -40.0);
+        let orig_rel_shape = Pos2::new(75.0, -35.0) - Pos2::new(-50.0, 60.0);
+
+        // 1) Paste in Place into Layer 2 -> exact world coordinates & original z-order preserved
+        assert!(app.paste_clipboard(PasteMode::InPlace, None, vp));
+        assert_eq!(app.doc().layers[2].strokes.len(), 2);
+        assert_eq!(app.doc().layers[2].shapes.len(), 2);
+        let l2 = &app.doc().layers[2];
+        assert_eq!(l2.strokes[0].color, [20, 30, 40, 255]); // s_bottom first
+        assert_eq!(l2.strokes[1].color, [70, 80, 90, 255]); // s_top second
+        assert!((l2.strokes[0].points[0].pos() - Pos2::new(-100.0, -40.0)).length() < 1e-5);
+        assert!((l2.strokes[1].points[0].pos() - Pos2::new(20.0, 10.0)).length() < 1e-5);
+        assert!((l2.shapes[0].transform.pos() - Pos2::new(-50.0, 60.0)).length() < 1e-5);
+        assert!((l2.shapes[1].transform.pos() - Pos2::new(75.0, -35.0)).length() < 1e-5);
+
+        // 2) Paste at Cursor -> group center lands at cursor while pairwise relative offsets match
+        let target_cursor = Pos2::new(320.0, -210.0);
+        app.cursor_world = target_cursor;
+        app.apply_actions(vec![UiAction::ClipboardPasteAtCursor], vp);
+        assert_eq!(app.doc().layers[2].strokes.len(), 4);
+        assert_eq!(app.doc().layers[2].shapes.len(), 4);
+        let cursor_bounds = app
+            .selection_world_bounds()
+            .expect("pasted selection bounds");
+        assert!(
+            (cursor_bounds.center() - target_cursor).length() < 2.5,
+            "expected pasted center near {target_cursor:?}, got {:?}",
+            cursor_bounds.center()
+        );
+        let l2 = &app.doc().layers[2];
+        let rel_s = l2.strokes[3].points[0].pos() - l2.strokes[2].points[0].pos();
+        let rel_sh = l2.shapes[3].transform.pos() - l2.shapes[2].transform.pos();
+        assert!((rel_s - orig_rel_stroke).length() < 1e-4);
+        assert!((rel_sh - orig_rel_shape).length() < 1e-4);
+
+        // 3) Repeated Standard Paste (3x) -> cascading offsets, uncorrupted clipboard, all unique IDs
+        for _ in 0..3 {
+            assert!(app.paste_clipboard(PasteMode::Standard, None, vp));
+        }
+        assert_eq!(app.doc().layers[2].strokes.len(), 10);
+        assert_eq!(app.doc().layers[2].shapes.len(), 10);
+
+        let mut all_ids = HashSet::new();
+        for layer in &app.doc().layers {
+            assert!(all_ids.insert(layer.id));
+            for s in &layer.strokes {
+                assert!(all_ids.insert(s.id), "collision on stroke ID {}", s.id);
+            }
+            for sh in &layer.shapes {
+                assert!(all_ids.insert(sh.id), "collision on shape ID {}", sh.id);
+            }
+        }
+    }
+
+    #[test]
+    fn clipboard_cut_paste_undo_redo_exact_ids_z_order_and_cache_preservation() {
+        let mut app = make_clean_clipboard_test_app();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // Create 3 strokes on Layer 1 so we can cut the MIDDLE stroke and verify z-order restoration
+        for (idx, x) in [(-80.0_f32), 0.0, 80.0].into_iter().enumerate() {
+            let id = 20 + (idx as u64);
+            let mut st = Stroke {
+                id,
+                tool: ToolKind::FountainPen,
+                color: [(idx as u8) * 60 + 20, 40, 80, 255],
+                width: 4.5,
+                opacity: 1.0,
+                smoothing: 0.25,
+                stabilization: 0.0,
+                pressure_mapping: PressureMapping::for_tool(ToolKind::FountainPen),
+                brush_params: BrushParams::for_tool(ToolKind::FountainPen),
+                input_provenance: PressureProvenance::MouseDefault,
+                points: vec![
+                    StrokePoint::from_mouse(x, -30.0, 0),
+                    StrokePoint::from_mouse(x + 25.0, 35.0, 10),
+                ],
+                smoothed: Vec::new(),
+                render_cache: StrokeRenderCache::default(),
+            };
+            refresh_stroke_cache(&mut st);
+            app.doc_mut().layers[1].strokes.push(st);
+        }
+        app.doc_mut().ensure_next_id_valid();
+
+        // Record Arc cache pointer of untouched stroke #20 so we prove Paste/Undo never rebuilds it
+        let untouched_cache_ptr = &*app.doc().layers[1].strokes[0].render_cache as *const _;
+
+        // Select middle stroke (ID 21) and Cut (`Ctrl+X`)
+        app.selected_objects.insert(SceneObjectRef::Stroke(21));
+        assert!(app.cut_selection());
+        assert_eq!(
+            app.doc().layers[1]
+                .strokes
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![20, 22]
+        );
+        assert!(app.selected_objects.is_empty());
+
+        // Undo Cut -> restores ID 21 at exact middle index 1 with original selection!
+        app.undo();
+        assert_eq!(
+            app.doc().layers[1]
+                .strokes
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![20, 21, 22]
+        );
+        assert!(app.selected_objects.contains(&SceneObjectRef::Stroke(21)));
+
+        // Redo Cut -> removes ID 21 again
+        app.redo();
+        assert_eq!(
+            app.doc().layers[1]
+                .strokes
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![20, 22]
+        );
+
+        // Paste cut stroke onto Layer 1 -> gets fresh ID (23)
+        assert!(app.paste_clipboard(PasteMode::Standard, None, vp));
+        let pasted_id = app.doc().layers[1].strokes.last().unwrap().id;
+        assert_ne!(pasted_id, 21);
+        assert_eq!(app.doc().layers[1].strokes.len(), 3);
+
+        // Untouched stroke #20's Arc render_cache pointer must be identical (zero rebuild!)
+        let after_paste_ptr = &*app.doc().layers[1].strokes[0].render_cache as *const _;
+        assert_eq!(untouched_cache_ptr, after_paste_ptr);
+
+        // Undo Paste -> removes ONLY the pasted stroke (`pasted_id`)
+        app.undo();
+        assert_eq!(
+            app.doc().layers[1]
+                .strokes
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![20, 22]
+        );
+
+        // Redo Paste -> restores the EXACT same stroke and EXACT same `pasted_id`!
+        app.redo();
+        assert_eq!(
+            app.doc().layers[1]
+                .strokes
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![20, 22, pasted_id]
+        );
+        assert!(app
+            .selected_objects
+            .contains(&SceneObjectRef::Stroke(pasted_id)));
+    }
+
+    #[test]
+    fn duplicate_is_clipboard_independent_and_copy_paste_style_respects_compatibility() {
+        let mut app = make_clean_clipboard_test_app();
+        // Force an offline/broken OS clipboard to prove Duplicate never depends on system clipboard
+        struct BrokenClip;
+        impl crate::clipboard::SystemClipboardProvider for BrokenClip {
+            fn backend_name(&self) -> &'static str {
+                "broken"
+            }
+            fn write(
+                &mut self,
+                _: &crate::clipboard::OutgoingClipboardData,
+            ) -> Result<(), ClipboardError> {
+                Err(ClipboardError::Unavailable("offline".into()))
+            }
+            fn offered_mimes(&mut self) -> Vec<String> {
+                Vec::new()
+            }
+            fn read_mime(&mut self, _: &str) -> Result<Option<Vec<u8>>, ClipboardError> {
+                Err(ClipboardError::Unavailable("offline".into()))
+            }
+        }
+        app.clipboard
+            .set_system_provider(Some(Box::new(BrokenClip)));
+
+        // Add 1 filled RoundedRectangle, 1 open Line, and 1 Pen stroke
+        let rr = VectorShape::new(
+            30,
+            ShapeGeometry::RoundedRectangle {
+                width: 90.0,
+                height: 50.0,
+                corner_radius: 12.0,
+            },
+            Transform::from_position(Pos2::new(-60.0, 0.0)),
+            ShapeStyle {
+                stroke_color: [220, 70, 55, 255],
+                fill_color: [250, 200, 190, 255],
+                fill_enabled: true,
+                stroke_width: 4.2,
+                opacity: 0.75,
+            },
+        );
+        let open_line = VectorShape::new(
+            31,
+            ShapeGeometry::Line {
+                start: [-30.0, 0.0],
+                end: [30.0, 0.0],
+            },
+            Transform::from_position(Pos2::new(80.0, 0.0)),
+            ShapeStyle::default(),
+        );
+        let mut pen = Stroke {
+            id: 32,
+            tool: ToolKind::Pen,
+            color: [10, 10, 10, 255],
+            width: 2.0,
+            opacity: 1.0,
+            smoothing: 0.1,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+            brush_params: BrushParams::for_tool(ToolKind::Pen),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: vec![
+                StrokePoint::from_mouse(-20.0, 80.0, 0),
+                StrokePoint::from_mouse(40.0, 80.0, 8),
+            ],
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut pen);
+
+        app.doc_mut().layers[1].shapes.extend([rr, open_line]);
+        app.doc_mut().layers[1].strokes.push(pen);
+        app.doc_mut().ensure_next_id_valid();
+
+        // Copy `open_line` into clipboard, then select `rr` and Duplicate (`Ctrl+D`):
+        // Duplicate must succeed while OS clipboard is broken AND must NOT overwrite copied `open_line`!
+        app.selected_objects = [SceneObjectRef::Shape(31)].into_iter().collect();
+        assert!(app.copy_selection());
+
+        app.selected_objects = [SceneObjectRef::Shape(30)].into_iter().collect();
+        app.duplicate_selection();
+        assert_eq!(app.doc().layers[1].shapes.len(), 3);
+        assert_eq!(
+            app.clipboard.internal_payload().unwrap().entries.len(),
+            1,
+            "Duplicate must not clobber clipboard contents"
+        );
+
+        // Copy Style from filled `rr` (ID 30) and Paste Style onto open `Line` (ID 31) + `Pen` stroke (ID 32)
+        app.selected_objects = [SceneObjectRef::Shape(30)].into_iter().collect();
+        assert!(app.copy_style());
+
+        app.selected_objects = [SceneObjectRef::Shape(31), SceneObjectRef::Stroke(32)]
+            .into_iter()
+            .collect();
+        assert!(app.paste_style());
+
+        let updated_line = app.find_shape(31).unwrap();
+        assert_eq!(updated_line.style.stroke_color, [220, 70, 55, 255]);
+        assert!((updated_line.style.stroke_width - 4.2).abs() < 1e-4);
+        assert!((updated_line.style.opacity - 0.75).abs() < 1e-4);
+        assert!(
+            !updated_line.style.fill_enabled,
+            "open Line must remain unfilled when pasting style from filled shape"
+        );
+
+        let updated_stroke = &app.doc().layers[1].strokes[0];
+        assert_eq!(updated_stroke.color, [220, 70, 55, 255]);
+        assert!((updated_stroke.width - 4.2).abs() < 1e-4);
+        assert!((updated_stroke.opacity - 0.75).abs() < 1e-4);
+
+        // Undo Paste Style restores original Line & Pen styling
+        app.undo();
+        assert_eq!(app.doc().layers[1].strokes[0].color, [10, 10, 10, 255]);
+    }
+
+    #[test]
+    fn shortcuts_and_text_edit_focus_ownership_and_locked_layer_guards() {
+        let mut app = make_clean_clipboard_test_app();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // Empty selection / empty clipboard safety: no panics and no undo entries
+        assert!(!app.copy_selection());
+        assert!(!app.cut_selection());
+        assert!(!app.paste_clipboard(PasteMode::Standard, None, vp));
+        assert!(!app.copy_style());
+        assert!(!app.paste_style());
+        assert!(app.undo_stack.is_empty());
+
+        // Add one shape on Layer 1 and copy via `egui::Event::Copy`
+        let sh = VectorShape::new(
+            50,
+            ShapeGeometry::Rectangle {
+                width: 60.0,
+                height: 40.0,
+            },
+            Transform::from_position(Pos2::new(10.0, 20.0)),
+            ShapeStyle::default(),
+        );
+        app.doc_mut().layers[1].shapes.push(sh);
+        app.doc_mut().ensure_next_id_valid();
+        app.selected_objects.insert(SceneObjectRef::Shape(50));
+
+        let ctx = Context::default();
+        // Frame 1: `Event::Copy` copies selected shape
+        let mut raw = egui::RawInput {
+            screen_rect: Some(vp),
+            ..Default::default()
+        };
+        raw.events.push(egui::Event::Copy);
+        let _ = ctx.run(raw, |ctx| {
+            let mut actions = Vec::new();
+            app.handle_shortcuts(ctx, &mut actions);
+            app.apply_actions(actions, vp);
+        });
+        assert!(app.clipboard.internal_payload().is_some());
+
+        // Frame 2: Focus a `TextEdit` widget first, then send `Event::Paste("New Sketch Title")`!
+        // `wants_keyboard_input()` must prevent canvas paste while `TextEdit` receives the text!
+        let text_id = egui::Id::new("focused_title_edit");
+        let mut edit_buf = String::from("Old");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(vp),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = ui.add(egui::TextEdit::singleline(&mut edit_buf).id(text_id));
+                    r.request_focus();
+                });
+            },
+        );
+        assert!(ctx.wants_keyboard_input());
+
+        let mut paste_raw = egui::RawInput {
+            screen_rect: Some(vp),
+            ..Default::default()
+        };
+        paste_raw
+            .events
+            .push(egui::Event::Paste(" TypedTitle".into()));
+        let _ = ctx.run(paste_raw, |ctx| {
+            let mut actions = Vec::new();
+            app.handle_shortcuts(ctx, &mut actions);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut edit_buf).id(text_id));
+            });
+            app.apply_actions(actions, vp);
+        });
+        assert!(
+            edit_buf.contains("TypedTitle"),
+            "focused TextEdit should receive paste event, got '{edit_buf}'"
+        );
+        assert_eq!(
+            app.doc().layers[1].shapes.len(),
+            1,
+            "canvas must NOT paste objects when TextEdit owns keyboard focus"
+        );
+
+        // Surrender TextEdit focus, then send `Ctrl+Shift+V` (`Event::Paste` with `shift = true`)
+        ctx.memory_mut(|m| m.surrender_focus(text_id));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(vp),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        assert!(!ctx.wants_keyboard_input());
+
+        let mut canvas_paste = egui::RawInput {
+            screen_rect: Some(vp),
+            modifiers: egui::Modifiers {
+                ctrl: true,
+                command: true,
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        canvas_paste.events.push(egui::Event::Paste(String::new()));
+        let _ = ctx.run(canvas_paste, |ctx| {
+            let mut actions = Vec::new();
+            app.handle_shortcuts(ctx, &mut actions);
+            app.apply_actions(actions, vp);
+        });
+        assert_eq!(
+            app.doc().layers[1].shapes.len(),
+            2,
+            "Ctrl+Shift+V without text focus must paste onto canvas"
+        );
+        assert!(
+            (app.doc().layers[1].shapes[1].transform.pos() - Pos2::new(10.0, 20.0)).length() < 1e-5,
+            "Ctrl+Shift+V must Paste in Place"
+        );
+
+        // Locked active layer rejects Paste cleanly without mutating or pushing undo
+        let undo_before_locked = app.undo_stack.len();
+        app.doc_mut().layers[1].locked = true;
+        assert!(!app.paste_clipboard(PasteMode::Standard, None, vp));
+        assert_eq!(app.undo_stack.len(), undo_before_locked);
+    }
+
+    #[test]
+    fn benchmark_large_selection_1500_objects_clipboard_performance() {
+        let mut app = make_clean_clipboard_test_app();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+
+        // 1 untouched background stroke on Layer 0 + 1,000 strokes & 500 shapes selected on Layer 1
+        let mut bg_stroke = Stroke {
+            id: 5,
+            tool: ToolKind::Pen,
+            color: [40, 40, 40, 255],
+            width: 2.5,
+            opacity: 1.0,
+            smoothing: 0.2,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+            brush_params: BrushParams::for_tool(ToolKind::Pen),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: vec![
+                StrokePoint::from_mouse(-500.0, -500.0, 0),
+                StrokePoint::from_mouse(-450.0, -480.0, 8),
+            ],
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut bg_stroke);
+        app.doc_mut().layers[0].strokes.push(bg_stroke);
+        let bg_cache_ptr = &*app.doc().layers[0].strokes[0].render_cache as *const _;
+
+        let mut selected = HashSet::with_capacity(1500);
+        for i in 0..1000u64 {
+            let id = 100 + i;
+            let base_x = ((i % 50) as f32) * 18.0 - 450.0;
+            let base_y = ((i / 50) as f32) * 18.0 - 180.0;
+            let pts: Vec<StrokePoint> = (0..20)
+                .map(|k| {
+                    StrokePoint::from_hardware(
+                        base_x + (k as f32) * 2.5,
+                        base_y + ((k as f32) * 0.4).sin() * 4.0,
+                        0.3 + (k as f32) * 0.03,
+                        None,
+                        None,
+                        k * 4,
+                    )
+                })
+                .collect();
+            let mut st = Stroke {
+                id,
+                tool: ToolKind::Pen,
+                color: [30, 50, 80, 255],
+                width: 2.8,
+                opacity: 0.95,
+                smoothing: 0.2,
+                stabilization: 0.0,
+                pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+                brush_params: BrushParams::for_tool(ToolKind::Pen),
+                input_provenance: PressureProvenance::Hardware,
+                points: pts,
+                smoothed: Vec::new(),
+                render_cache: StrokeRenderCache::default(),
+            };
+            refresh_stroke_cache(&mut st);
+            app.doc_mut().layers[1].strokes.push(st);
+            selected.insert(SceneObjectRef::Stroke(id));
+        }
+
+        for i in 0..500u64 {
+            let id = 2000 + i;
+            let sh = VectorShape::new(
+                id,
+                ShapeGeometry::RoundedRectangle {
+                    width: 24.0,
+                    height: 16.0,
+                    corner_radius: 4.0,
+                },
+                Transform::from_position(Pos2::new((i % 25) as f32 * 30.0, (i / 25) as f32 * 24.0)),
+                ShapeStyle::default(),
+            );
+            app.doc_mut().layers[1].shapes.push(sh);
+            selected.insert(SceneObjectRef::Shape(id));
+        }
+        app.doc_mut().ensure_next_id_valid();
+        app.selected_objects = selected;
+
+        let t0 = Instant::now();
+        assert!(app.copy_selection());
+        let copy_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        assert!(app.paste_clipboard(PasteMode::Standard, None, vp));
+        let paste_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t2 = Instant::now();
+        app.undo();
+        let undo_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        let t3 = Instant::now();
+        app.redo();
+        let redo_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(app.doc().layers[1].strokes.len(), 2000);
+        assert_eq!(app.doc().layers[1].shapes.len(), 1000);
+        assert_eq!(
+            bg_cache_ptr,
+            &*app.doc().layers[0].strokes[0].render_cache as *const _,
+            "unrelated background stroke cache must never be rebuilt"
+        );
+        eprintln!(
+            "[BENCH clipboard 1500 objects (20k pts)] copy={copy_ms:.2}ms paste={paste_ms:.2}ms undo={undo_ms:.2}ms redo={redo_ms:.2}ms"
+        );
+        // Generous upper bounds for unoptimized debug profile
+        assert!(copy_ms < 2500.0, "copy too slow: {copy_ms:.2}ms");
+        assert!(paste_ms < 2500.0, "paste too slow: {paste_ms:.2}ms");
+        assert!(undo_ms < 250.0, "undo too slow: {undo_ms:.2}ms");
+        assert!(redo_ms < 250.0, "redo too slow: {redo_ms:.2}ms");
     }
 }

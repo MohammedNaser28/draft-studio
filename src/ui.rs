@@ -79,6 +79,13 @@ pub enum UiAction {
     SelectLayer(usize),
     ExportSvg,
     SaveAll,
+    ClipboardCopy,
+    ClipboardCut,
+    ClipboardPaste,
+    ClipboardPasteInPlace,
+    ClipboardPasteAtCursor,
+    ClipboardCopyStyle,
+    ClipboardPasteStyle,
     SelectionDuplicate,
     SelectionFlipH,
     SelectionFlipV,
@@ -187,6 +194,7 @@ pub struct SelectionSummary {
     pub single_polyline_closed: bool,
     pub single_polyline_min_vertices: usize,
     pub selected_vertex_index: Option<usize>,
+    pub has_copied_style: bool,
 }
 
 impl SelectionSummary {
@@ -837,6 +845,7 @@ pub fn draw_tool_wheel(
                     props_w,
                     insp,
                     shape_color_target,
+                    selection.has_copied_style,
                     actions,
                 );
             } else if selection.total() > 0 {
@@ -1825,6 +1834,7 @@ fn draw_selected_shape_properties_card(
     inner_width: f32,
     insp: &SelectedShapeInspector,
     color_target: ShapeColorTarget,
+    has_copied_style: bool,
     actions: &mut Vec<UiAction>,
 ) {
     theme
@@ -2145,7 +2155,62 @@ fn draw_selected_shape_properties_card(
                 ShapeColorTarget::Fill => insp.fill_color32(),
             };
             draw_quick_swatch_row(ui, theme, cur_col, actions);
+            draw_selection_clipboard_row(ui, theme, has_copied_style, actions);
         });
+}
+
+fn draw_selection_clipboard_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    has_copied_style: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    separator_h(ui, theme);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = space::XS;
+        ui.spacing_mut().item_spacing.y = space::XS;
+        if text_pill_button(
+            ui,
+            theme,
+            "Copy",
+            PillState::Idle,
+            "Copy selected objects (Ctrl+C)",
+        ) {
+            actions.push(UiAction::ClipboardCopy);
+        }
+        if text_pill_button(
+            ui,
+            theme,
+            "Cut",
+            PillState::Idle,
+            "Cut selected objects (Ctrl+X)",
+        ) {
+            actions.push(UiAction::ClipboardCut);
+        }
+        if text_pill_button(
+            ui,
+            theme,
+            "Copy Style",
+            PillState::Idle,
+            "Copy visual style from selection (Ctrl+Alt+C)",
+        ) {
+            actions.push(UiAction::ClipboardCopyStyle);
+        }
+        if text_pill_button_enabled(
+            ui,
+            theme,
+            "Paste Style",
+            PillState::Idle,
+            if has_copied_style {
+                "Apply copied style to selection (Ctrl+Alt+V)"
+            } else {
+                "Copy a style first (Ctrl+Alt+C)"
+            },
+            has_copied_style,
+        ) {
+            actions.push(UiAction::ClipboardPasteStyle);
+        }
+    });
 }
 
 /// Compact summary card for multi-object selections (strokes, multiple shapes, or mixed).
@@ -2200,6 +2265,7 @@ fn draw_selection_summary_card(
 
             ui.add_space(space::XS);
             draw_quick_swatch_row(ui, theme, swatch_col, actions);
+            draw_selection_clipboard_row(ui, theme, selection.has_copied_style, actions);
         });
 }
 
@@ -3023,7 +3089,7 @@ pub fn draw_bottom_bar(
                                     theme,
                                     "Duplicate",
                                     PillState::Idle,
-                                    "Duplicate selected objects",
+                                    "Duplicate selected objects (Ctrl+D)",
                                 ) {
                                     actions.push(UiAction::SelectionDuplicate);
                                 }

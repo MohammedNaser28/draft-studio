@@ -3,6 +3,9 @@
 mod app;
 mod brush;
 mod canvas;
+mod clipboard;
+#[cfg(target_os = "linux")]
+mod clipboard_wayland;
 mod export;
 mod geometry;
 mod gpu_canvas;
@@ -150,7 +153,11 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([840.0, 560.0]);
 
     if is_screenshot {
-        viewport = viewport.with_active(false);
+        viewport = viewport
+            .with_active(false)
+            .with_min_inner_size(cli.window_size)
+            .with_max_inner_size(cli.window_size)
+            .with_resizable(false);
         #[cfg(target_os = "windows")]
         {
             viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
