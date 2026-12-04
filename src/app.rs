@@ -609,7 +609,8 @@ impl DraftStudioApp {
         }
         #[cfg(not(target_os = "linux"))]
         let input_collector = {
-            let _ = (x11_window_id, repaint_ctx);
+            let _ = x11_window_id;
+            let _ = &repaint_ctx;
             InputCollector::mouse_only()
         };
         let repaint_for_images = repaint_ctx.clone();

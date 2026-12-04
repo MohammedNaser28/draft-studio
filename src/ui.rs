@@ -4214,7 +4214,6 @@ fn resolve_floating_panel_pos(
                     let c = clamp(Pos2::new(x, y));
                     if !intersects_any(c) {
                         resolved = c;
-                        found = true;
                         break 'outer;
                     }
                     x += step;
