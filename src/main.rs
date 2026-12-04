@@ -25,6 +25,8 @@ mod starter;
 mod text;
 mod theme;
 mod ui;
+mod update;
+mod update_install;
 
 use app::{DraftStudioApp, ShowcasePreset};
 use std::path::PathBuf;
@@ -154,6 +156,21 @@ fn parse_cli() -> CliOptions {
 }
 
 fn main() -> eframe::Result<()> {
+    // Separate updater helper process (Phase 2): no app needed; does not run the app.
+    let argv: Vec<String> = std::env::args().collect();
+    if let Some(idx) = argv.iter().position(|a| a == update_install::HELPER_FLAG) {
+        let get = |n: usize| argv.get(idx + n).cloned().unwrap_or_default();
+        let code = update_install::run_helper(
+            std::path::PathBuf::from(get(1)),
+            std::path::PathBuf::from(get(2)),
+            std::path::PathBuf::from(get(3)),
+            std::path::PathBuf::from(get(4)),
+            std::path::PathBuf::from(get(5)),
+            get(6).parse::<u64>().unwrap_or(60),
+        );
+        std::process::exit(code);
+    }
+
     let cli = parse_cli();
 
     if let Some(svg_path) = cli.export_svg {

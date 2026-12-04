@@ -461,6 +461,8 @@ pub struct DraftStudioApp {
     screenshot_started: Instant,
     /// Screenshot-only scenario queue: panels opened one per frame, in order.
     scenario_queue: std::collections::VecDeque<ScenarioPanel>,
+    /// Cross-platform update system (GitHub Releases; explicit user actions).
+    update_manager: crate::update::UpdateManager,
     /// Math object prepared for scenario panels; math_edit restored when queued.
     pending_scenario_math: Option<u64>,
     screenshot_frames: u32,
@@ -891,6 +893,7 @@ impl DraftStudioApp {
             screenshot_requested: false,
             screenshot_saved: false,
             scenario_queue: std::collections::VecDeque::new(),
+            update_manager: crate::update::UpdateManager::new(),
             pending_scenario_math: None,
         };
         // Loaded documents may not carry measured text bounds yet.
@@ -3600,6 +3603,24 @@ impl DraftStudioApp {
                 }
                 UiAction::SetUnit(u) => {
                     self.doc_mut().settings.unit = u;
+                }
+                UiAction::CheckForUpdates => {
+                    if self.screenshot_path.is_none() {
+                        self.update_manager.start_check(ctx);
+                    }
+                }
+                UiAction::DownloadUpdate => {
+                    if self.screenshot_path.is_none() {
+                        self.update_manager.start_download(ctx);
+                    }
+                }
+                UiAction::CancelUpdateDownload => {
+                    self.update_manager.cancel_download();
+                }
+                UiAction::InstallUpdate => {
+                    if self.screenshot_path.is_none() {
+                        self.update_manager.start_install(ctx);
+                    }
                 }
                 UiAction::SetUiTheme(t) => {
                     self.ui_theme = t;
@@ -7552,6 +7573,9 @@ impl eframe::App for DraftStudioApp {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Drain update-system background messages (never blocks UI).
+        self.update_manager.poll(ctx);
+
         // Screenshot-only ordered scenario stepping (Phase E verification).
         if let Some(panel) = self.scenario_queue.pop_front() {
             match panel {
@@ -8798,6 +8822,7 @@ impl eframe::App for DraftStudioApp {
                 self.ui_theme,
                 self.guide.enabled,
                 &tablet_diag,
+                &self.update_manager,
                 &mut actions,
             );
         }

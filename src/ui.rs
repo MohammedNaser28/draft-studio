@@ -191,6 +191,11 @@ pub enum UiAction {
     SetGrid(GridType),
     SetUnit(MeasureUnit),
     SetUiTheme(UiTheme),
+    /// Update system (Phase 1). Explicit user actions; never automatic.
+    CheckForUpdates,
+    DownloadUpdate,
+    CancelUpdateDownload,
+    InstallUpdate,
 }
 
 pub struct TopBarState<'a> {
@@ -3363,6 +3368,174 @@ pub fn draw_layers_drawer(
         });
 }
 
+/// Updates section (Phase 1 update system). Consistent style; no beta selector;
+/// explicit user actions only.
+fn draw_updates_section(
+    ui: &mut Ui,
+    theme: &Theme,
+    updates: &crate::update::UpdateManager,
+    actions: &mut Vec<UiAction>,
+) {
+    use crate::update::UpdateState;
+
+    ui.label(theme.rich(TypeRole::PropertyLabel, "Updates"));
+    ui.add_space(space::XS);
+
+    Frame::new()
+        .fill(theme.surface_alt)
+        .corner_radius(CornerRadius::same(radius::MD))
+        .inner_margin(padding::CALLOUT)
+        .show(ui, |ui| {
+            // About + current version
+            ui.label(theme.rich(
+                TypeRole::HelperText,
+                format!("Draft Studio v{}", updates.current_version()),
+            ));
+            ui.add_space(space::XS);
+
+            // Status line
+            let (status, _color_label): (String, bool) = match &updates.state {
+                UpdateState::Idle => ("Not checked".into(), false),
+                UpdateState::Checking => ("Checking for updates…".into(), false),
+                UpdateState::UpToDate => ("Up to date".into(), false),
+                UpdateState::UpdateAvailable => ("Update available".into(), true),
+                UpdateState::Downloading { received, total } => {
+                    let pct = match total {
+                        Some(t) if *t > 0 => format!(
+                            " {:.0}%",
+                            (*received as f64 / *t as f64 * 100.0).clamp(0.0, 100.0)
+                        ),
+                        _ => format!(" {} bytes", received),
+                    };
+                    (format!("Downloading…{pct}"), false)
+                }
+                UpdateState::Verifying => ("Verifying integrity…".into(), false),
+                UpdateState::ReadyToInstall => ("Ready to install".into(), true),
+                UpdateState::WaitingForApplicationExit => ("Closing app to install…".into(), true),
+                UpdateState::Installing => ("Installing…".into(), false),
+                UpdateState::InstallationSucceeded => ("Installation succeeded".into(), true),
+                UpdateState::RollingBack => ("Rolling back previous installation…".into(), false),
+                UpdateState::RestartRequired => ("Restart required".into(), true),
+                UpdateState::Failed(e) => (format!("Update error: {e}"), true),
+                UpdateState::Unsupported(m) => (format!("Unsupported: {m}"), false),
+            };
+            ui.label(theme.rich(TypeRole::HelperText, status));
+
+            // Latest stable version + release notes
+            if let Some(info) = &updates.available {
+                ui.add_space(space::XS);
+                ui.label(theme.rich(
+                    TypeRole::HelperText,
+                    format!("Latest stable: v{}", info.version),
+                ));
+                if !info.notes.trim().is_empty() {
+                    ui.add_space(space::XS);
+                    ui.label(theme.rich(TypeRole::PropertyLabel, "Release notes"));
+                    let mut notes = info.notes.trim().to_string();
+                    if notes.len() > 600 {
+                        notes.truncate(600);
+                        notes.push('…');
+                    }
+                    ui.label(theme.rich(TypeRole::HelperText, notes));
+                }
+            }
+
+            // Last successful check
+            if let Some(last) = &updates.last_successful_check {
+                ui.add_space(space::XS);
+                ui.label(theme.rich(TypeRole::HelperText, format!("Last checked: {last}")));
+            }
+
+            // Download progress bar
+            if let UpdateState::Downloading { received, total } = &updates.state {
+                ui.add_space(space::XS);
+                let frac = match total {
+                    Some(t) if *t > 0 => (*received as f32 / *t as f32).clamp(0.0, 1.0),
+                    _ => 0.0,
+                };
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, radius::SM as f32, theme.divider);
+                let mut fill = rect;
+                fill.set_right(rect.left() + rect.width() * frac);
+                ui.painter()
+                    .rect_filled(fill, radius::SM as f32, theme.accent);
+            }
+
+            // Verification status
+            match updates.state {
+                UpdateState::Verifying => {
+                    ui.add_space(space::XS);
+                    ui.label(theme.rich(TypeRole::HelperText, "SHA-256 verifying…"));
+                }
+                UpdateState::ReadyToInstall | UpdateState::RestartRequired => {
+                    ui.add_space(space::XS);
+                    ui.label(theme.rich(TypeRole::HelperText, "Integrity verified (SHA-256)"));
+                }
+                _ => {}
+            }
+
+            // Manual handoff notice
+            if let Some(notice) = &updates.notice {
+                ui.add_space(space::XS);
+                ui.label(theme.rich(TypeRole::HelperText, notice));
+            }
+            if let Some(notice) = &updates.install_notice {
+                ui.add_space(space::XS);
+                ui.label(theme.rich(TypeRole::HelperText, notice));
+            }
+
+            // Actions
+            ui.add_space(space::SM);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(space::XS + 2.0);
+                let checking = matches!(updates.state, UpdateState::Checking);
+                if text_pill_button(
+                    ui,
+                    theme,
+                    if checking {
+                        "Checking…"
+                    } else {
+                        "Check for Updates"
+                    },
+                    PillState::Idle,
+                    "Check GitHub Releases for a newer stable version",
+                ) && !checking
+                {
+                    actions.push(UiAction::CheckForUpdates);
+                }
+                if updates.can_download() {
+                    if text_pill_button(
+                        ui,
+                        theme,
+                        "Download Update",
+                        PillState::Idle,
+                        "Download + verify the update",
+                    ) {
+                        actions.push(UiAction::DownloadUpdate);
+                    }
+                }
+                if matches!(updates.state, UpdateState::Downloading { .. }) {
+                    if text_pill_button(ui, theme, "Cancel", PillState::Idle, "Cancel download") {
+                        actions.push(UiAction::CancelUpdateDownload);
+                    }
+                }
+                if updates.can_install()
+                    && text_pill_button(
+                        ui,
+                        theme,
+                        "Install & Restart",
+                        PillState::Active,
+                        "Install verified update",
+                    )
+                {
+                    actions.push(UiAction::InstallUpdate);
+                }
+            });
+        });
+}
+
 /// Settings Popover (dynamically positioned below Guide sub-pill so it never overlaps).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_settings_popover(
@@ -3372,6 +3545,7 @@ pub fn draw_settings_popover(
     ui_theme: UiTheme,
     guide_enabled: bool,
     tablet: &TabletDiagnostics<'_>,
+    updates: &crate::update::UpdateManager,
     actions: &mut Vec<UiAction>,
 ) {
     let _screen = ctx.screen_rect();
@@ -3575,6 +3749,11 @@ pub fn draw_settings_popover(
                                     actions.push(UiAction::FitCanvas);
                                 }
                             });
+
+                            ui.add_space(space::MD);
+                            separator_h(ui, theme);
+                            ui.add_space(space::SM);
+                            draw_updates_section(ui, theme, updates, actions);
 
                             ui.add_space(space::MD);
                             Frame::new()
