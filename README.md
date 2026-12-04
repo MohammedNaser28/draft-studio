@@ -15,6 +15,7 @@ Draft Studio combines an uncluttered paper workspace, a floating radial tool whe
 - **Parametric Vector Shapes** — Draw and edit lines, arrows, rectangles, rounded rectangles, ellipses, triangles, polygons, polylines, and arcs with live transform handles and stroke or fill controls.
 - **Precision Drafting Aids** — Toggle dot, graph, or isometric grids, grid snapping, live on-canvas measurements, and movable shape guides.
 - **Layers & Clean Export** — Organize sketches across layers with visibility, locking, opacity, and ordering controls, then save locally or export crisp SVG and PNG artwork.
+- **Stable Floating Panels** — Layers, Workspace & Canvas, Math Editor, Color Wheel, and Brush Dynamics have explicit preferred placement with deterministic non-overlapping collision resolution; positions stay put across opening order, panel close/open, and viewport resize.
 
 ## Screenshots
 
@@ -29,6 +30,20 @@ Draft Studio combines an uncluttered paper workspace, a floating radial tool whe
 
 ### Color Palette & Wheel
 ![Radial color wheel and studio swatches](docs/screenshots/color-palette.png)
+
+### Stable Floating Panels
+Panels have explicit preferred placement and deterministic, non-overlapping layout; opening order doesn't shuffle them, valid positions are preserved, and closing a panel doesn't reflow the rest.
+
+**Workspace & Canvas · Layers · Math Editor** (ordered opening; right dock stacks Layers → Workspace → Math):
+![Workspace, layers, and math editor panels](docs/screenshots/panels/scenario_A.png)
+
+**Brush → Color Wheel → Layers** (left tools + right layers):
+![Brush dynamics, color wheel, and layers](docs/screenshots/panels/scenario_D.png)
+
+**Text → Color Wheel → Workspace → Layers**:
+![Text properties, color wheel, workspace, layers](docs/screenshots/panels/scenario_E.png)
+
+Full Phase E analysis, root causes, and verification: `docs/phase_e_layout.md`. Before/after captures: `shots/phase_e/`.
 
 ## Running Draft Studio
 
@@ -67,4 +82,4 @@ cargo run --release
 
 ## Automated Releases
 
-The GitHub Actions workflow builds and tests Draft Studio for both Linux (`AppImage`) and macOS (universal `.dmg`), validates packaging metadata and icons, and uploads build artifacts with checksums. Pushing a version tag (for example `v0.1.0-beta`) automatically publishes both downloads to GitHub Releases.
+The GitHub Actions workflow builds and tests Draft Studio for both Linux (`AppImage`) and macOS (universal `.dmg`), validates packaging metadata and icons, and uploads build artifacts with checksums. Pushing a version tag (for example `v0.2.0`) automatically publishes both downloads to GitHub Releases. See `CHANGELOG.md` for what's new in v0.2.0.
