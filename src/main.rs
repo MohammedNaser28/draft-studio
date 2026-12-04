@@ -35,6 +35,8 @@ struct CliOptions {
     preset: ShowcasePreset,
     export_svg: Option<PathBuf>,
     window_size: [f32; 2],
+    /// Screenshot-only ordered panel scenario (A|B|C|D|E).
+    scenario: Option<String>,
 }
 
 fn parse_size(s: &str) -> Option<[f32; 2]> {
@@ -54,6 +56,7 @@ fn parse_cli() -> CliOptions {
     let mut preset = ShowcasePreset::Default;
     let mut export_svg = None;
     let mut window_size = [1360.0_f32, 860.0_f32];
+    let mut scenario = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -124,6 +127,12 @@ fn parse_cli() -> CliOptions {
             if !rest.is_empty() {
                 export_svg = Some(PathBuf::from(rest));
             }
+        } else if arg == "--scenario" {
+            scenario = args.next();
+        } else if let Some(rest) = arg.strip_prefix("--scenario=") {
+            if !rest.is_empty() {
+                scenario = Some(rest.to_string());
+            }
         } else if arg == "--size" {
             if let Some(val) = args.next().and_then(|v| parse_size(&v)) {
                 window_size = val;
@@ -140,6 +149,7 @@ fn parse_cli() -> CliOptions {
         preset,
         export_svg,
         window_size,
+        scenario,
     }
 }
 
@@ -180,6 +190,7 @@ fn main() -> eframe::Result<()> {
     let screenshot_path = cli.screenshot;
     let showcase_shapes = cli.showcase_shapes;
     let preset = cli.preset;
+    let scenario = cli.scenario;
     let is_screenshot = screenshot_path.is_some();
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -264,7 +275,7 @@ fn main() -> eframe::Result<()> {
                 let _ = cc;
                 None
             };
-            Ok(Box::new(DraftStudioApp::new(
+            let mut app = DraftStudioApp::new(
                 screenshot_path,
                 showcase_shapes,
                 preset,
@@ -273,7 +284,11 @@ fn main() -> eframe::Result<()> {
                 wayland_handles,
                 Some(cc.egui_ctx.clone()),
                 cc.gl.clone(),
-            )))
+            );
+            if let Some(name) = scenario {
+                app.apply_screenshot_scenario(&name);
+            }
+            Ok(Box::new(app))
         }),
     )
 }

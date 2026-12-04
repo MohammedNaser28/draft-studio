@@ -332,6 +332,17 @@ struct MathEditState {
     is_new: bool,
 }
 
+/// Screenshot-only panel for ordered scenario capture (Phase E verification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScenarioPanel {
+    Layers,
+    Workspace,
+    Math,
+    Brush,
+    ColorWheel,
+    Text,
+}
+
 pub struct DraftStudioApp {
     docs: Vec<Document>,
     active_doc: usize,
@@ -448,6 +459,10 @@ pub struct DraftStudioApp {
     // Automated screenshot mode (--screenshot <file.png>)
     screenshot_path: Option<PathBuf>,
     screenshot_started: Instant,
+    /// Screenshot-only scenario queue: panels opened one per frame, in order.
+    scenario_queue: std::collections::VecDeque<ScenarioPanel>,
+    /// Math object prepared for scenario panels; math_edit restored when queued.
+    pending_scenario_math: Option<u64>,
     screenshot_frames: u32,
     screenshot_requested: bool,
     screenshot_saved: bool,
@@ -874,10 +889,95 @@ impl DraftStudioApp {
             screenshot_frames: 0,
             screenshot_requested: false,
             screenshot_saved: false,
+            scenario_queue: std::collections::VecDeque::new(),
+            pending_scenario_math: None,
         };
         // Loaded documents may not carry measured text bounds yet.
         app.refresh_all_text_bounds();
         app
+    }
+
+    /// Screenshot-only ordered scenario (Phase E verification; not a user feature).
+    pub fn apply_screenshot_scenario(&mut self, name: &str) {
+        // start closed
+        self.show_layers = false;
+        self.show_settings = false;
+        self.show_color_wheel = false;
+        self.show_brush_dynamics = false;
+        self.math_edit = None;
+        let order: &[ScenarioPanel] = match name.to_ascii_uppercase().as_str() {
+            // A Layers -> Workspace -> Math Editor
+            "A" => &[
+                ScenarioPanel::Layers,
+                ScenarioPanel::Workspace,
+                ScenarioPanel::Math,
+            ],
+            // B Math Editor -> Layers -> Workspace
+            "B" => &[
+                ScenarioPanel::Math,
+                ScenarioPanel::Layers,
+                ScenarioPanel::Workspace,
+            ],
+            // C Workspace -> Layers -> Math Editor
+            "C" => &[
+                ScenarioPanel::Workspace,
+                ScenarioPanel::Layers,
+                ScenarioPanel::Math,
+            ],
+            // D Brush -> Color Wheel -> Layers
+            "D" => &[
+                ScenarioPanel::Brush,
+                ScenarioPanel::ColorWheel,
+                ScenarioPanel::Layers,
+            ],
+            // E Text -> Color Wheel -> Workspace -> Layers
+            "E" => &[
+                ScenarioPanel::Text,
+                ScenarioPanel::ColorWheel,
+                ScenarioPanel::Workspace,
+                ScenarioPanel::Layers,
+            ],
+            _ => &[],
+        };
+        self.scenario_queue = order.iter().copied().collect();
+        // prepare objects referenced by panels
+        if order.contains(&ScenarioPanel::Math) {
+            let math_id = self.docs[self.active_doc].alloc_id();
+            let active_l = self.docs[self.active_doc].active_layer;
+            let latex = r"\int_0^1 x^2\,dx = \frac{1}{3}".to_string();
+            let mut math = crate::model::MathObject::new(math_id, egui::Pos2::new(220.0, 220.0));
+            math.latex = latex.clone();
+            self.docs[self.active_doc].layers[active_l]
+                .maths
+                .push(math.clone());
+            self.math_edit = Some(MathEditState {
+                layer_idx: active_l,
+                math_id,
+                latex: latex.clone(),
+                original_latex: latex.clone(),
+                last_valid_latex: latex,
+                error: None,
+                is_new: false,
+            });
+            self.active_tool = TOOL_IDX_SELECT;
+            // keep math panel out of the queue until requested
+            self.math_edit = None;
+            self.pending_scenario_math = Some(math_id);
+        }
+        if order.contains(&ScenarioPanel::Text) {
+            let text_id = self.docs[self.active_doc].alloc_id();
+            let active_l = self.docs[self.active_doc].active_layer;
+            let mut text = crate::model::TextObject::new(text_id, egui::Pos2::new(120.0, 180.0));
+            text.text = "Panel layout check".to_string();
+            text.typography.font_size_px = 28.0;
+            self.docs[self.active_doc].layers[active_l].texts.push(text);
+            self.selected_objects.insert(SceneObjectRef::Text(text_id));
+            self.active_tool = TOOL_IDX_SELECT;
+        }
+        if order.contains(&ScenarioPanel::Brush) {
+            self.active_tool = 1; // Fountain Pen
+            self.show_brush_dynamics = false;
+        }
     }
 
     fn doc(&self) -> &Document {
@@ -7451,6 +7551,37 @@ impl eframe::App for DraftStudioApp {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Screenshot-only ordered scenario stepping (Phase E verification).
+        if let Some(panel) = self.scenario_queue.pop_front() {
+            match panel {
+                ScenarioPanel::Layers => self.show_layers = true,
+                ScenarioPanel::Workspace => self.show_settings = true,
+                ScenarioPanel::Math => {
+                    if let Some(math_id) = self.pending_scenario_math {
+                        let active_l = self.docs[self.active_doc].active_layer;
+                        let latex = self.docs[self.active_doc].layers[active_l]
+                            .maths
+                            .iter()
+                            .find(|m| m.id == math_id)
+                            .map(|m| m.latex.clone())
+                            .unwrap_or_default();
+                        self.math_edit = Some(MathEditState {
+                            layer_idx: active_l,
+                            math_id,
+                            latex: latex.clone(),
+                            original_latex: latex.clone(),
+                            last_valid_latex: latex,
+                            error: None,
+                            is_new: false,
+                        });
+                    }
+                }
+                ScenarioPanel::Brush => self.show_brush_dynamics = true,
+                ScenarioPanel::ColorWheel => self.show_color_wheel = true,
+                ScenarioPanel::Text => {}
+            }
+            ctx.request_repaint();
+        }
         let theme = Theme::for_mode(self.ui_theme);
         theme.apply_to_context(ctx);
 

@@ -2821,21 +2821,14 @@ pub fn draw_shape_picker_popover(
     fill_color: Color32,
     actions: &mut Vec<UiAction>,
 ) {
-    let anim = ctx.animate_bool_with_time(Id::new("shape_picker_open_anim"), true, 0.14);
     let _screen = ctx.screen_rect();
     let safe = safe_panel_viewport(ctx);
     let popover_w = 246.0_f32;
     let est_h = 266.0_f32;
     let outer = panel_outer_size(popover_w, est_h, padding::PANEL);
-    let left = (safe.min.x + metrics::TOOL_WHEEL_WIDTH + space::MD - (1.0 - anim) * 8.0)
+    let left = (safe.min.x + metrics::TOOL_WHEEL_WIDTH + space::MD)
         .min((safe.max.x - outer.x).max(safe.min.x));
-    let mut top = safe.min.y;
-    if let Some(r) = ctx.memory(|m| m.area_rect(Id::new("brush_dynamics_popover"))) {
-        top = top.max(r.max.y + space::SM);
-    }
-    if let Some(r) = ctx.memory(|m| m.area_rect(Id::new("studio_color_wheel_popover"))) {
-        top = top.max(r.max.y + space::SM);
-    }
+    let top = safe.min.y;
     let pos = resolve_floating_panel_pos(
         ctx,
         Id::new("floating_shape_picker"),
@@ -2971,10 +2964,7 @@ pub fn draw_color_wheel_popover(
     let outer = panel_outer_size(metrics::COLOR_POPOVER_WIDTH, content_h, padding::PANEL);
     let left = (safe.min.x + metrics::TOOL_WHEEL_WIDTH + space::MD)
         .min((safe.max.x - outer.x).max(safe.min.x));
-    let mut top = safe.min.y;
-    if let Some(r) = ctx.memory(|m| m.area_rect(Id::new("brush_dynamics_popover"))) {
-        top = top.max(r.max.y + space::SM);
-    }
+    let top = safe.min.y;
     let pos = resolve_floating_panel_pos(
         ctx,
         Id::new("studio_color_wheel_popover"),
@@ -3119,17 +3109,13 @@ pub fn draw_layers_drawer(
     let frame_oh = panel_frame_overhead(padding::PANEL);
     let max_outer_h = (safe.height() - space::SM).max(140.0);
     let max_list_h = (max_outer_h - 72.0 - frame_oh.y).clamp(80.0, 420.0);
-    let est_h = (max_list_h + 72.0 + frame_oh.y).clamp(180.0, max_outer_h);
+    let est_h = (max_list_h + 72.0 + frame_oh.y).clamp(
+        180.0_f32.min(max_outer_h),
+        max_outer_h.max(180.0_f32.min(max_outer_h)),
+    );
     let outer_w = panel_w + frame_oh.x;
     let right_dock_x = (safe.max.x - outer_w).max(safe.min.x);
-    let mut desired_y = safe.min.y;
-    if let Some(r) = ctx.memory(|m| m.area_rect(Id::new("settings_popover"))) {
-        desired_y = desired_y.max(r.max.y + space::SM);
-    }
-    if let Some(r) = ctx.memory(|m| m.area_rect(Id::new("math_editor_popover"))) {
-        desired_y = desired_y.max(r.max.y + space::SM);
-    }
-    let desired = Pos2::new(right_dock_x, desired_y);
+    let desired = Pos2::new(right_dock_x, safe.min.y);
     let pos = resolve_floating_panel_pos(
         ctx,
         Id::new("layers_drawer"),
@@ -3736,8 +3722,98 @@ fn is_persistent_hud(id: Id) -> bool {
         || id == Id::new("bottom_hud")
 }
 
+/// Minimum spacing kept between a floating panel and any protected region or other panel.
+const PANEL_GAP: f32 = 6.0;
+/// Which side of the safe viewport a floating panel prefers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PanelDock {
+    Left,
+    Right,
+}
+
+/// Explicit, per-panel placement policy (Phase E): preferred dock + deterministic
+/// stacking priority. Lower `priority` claims its preferred slot first and packs
+/// toward the top of the dock; collisions always fall back within the same dock.
+#[derive(Clone, Copy, Debug)]
+struct PanelPlacement {
+    dock: PanelDock,
+    priority: i32,
+}
+
+/// Preferred placement for every floating panel. These are preferences, not
+/// rigid coordinates: viewport boundaries, measured sizes and already-placed
+/// panels still adjust the final rect, but never via opening order.
+///
+/// - Brush / Text / Math properties & the Shape picker: left, below the radial tool wheel.
+///   (Text / Math properties are drawn inside the `studio_tool_wheel` Area itself.)
+/// - Color Wheel: left, beside the tool controls, never covering the Brush panel.
+/// - Layers: right, near the top.
+/// - Workspace & Canvas (`settings_popover`): right, below Layers when both are open.
+/// - Math Editor: right, below Workspace, else next available right-side slot.
+fn panel_placement(id: Id) -> PanelPlacement {
+    // Left dock packs toward the top below the tool wheel; Brush first, then
+    // Color Wheel, then Shape picker so nothing covers the Brush panel.
+    if id == Id::new("brush_dynamics_popover") {
+        return PanelPlacement {
+            dock: PanelDock::Left,
+            priority: 0,
+        };
+    }
+    if id == Id::new("studio_color_wheel_popover") {
+        return PanelPlacement {
+            dock: PanelDock::Left,
+            priority: 1,
+        };
+    }
+    if id == Id::new("floating_shape_picker") {
+        return PanelPlacement {
+            dock: PanelDock::Left,
+            priority: 2,
+        };
+    }
+    // Right dock stacking order: Layers, Workspace & Canvas, Math Editor.
+    if id == Id::new("layers_drawer") {
+        return PanelPlacement {
+            dock: PanelDock::Right,
+            priority: 0,
+        };
+    }
+    if id == Id::new("settings_popover") {
+        return PanelPlacement {
+            dock: PanelDock::Right,
+            priority: 1,
+        };
+    }
+    if id == Id::new("math_editor_popover") {
+        return PanelPlacement {
+            dock: PanelDock::Right,
+            priority: 2,
+        };
+    }
+    PanelPlacement {
+        dock: PanelDock::Right,
+        priority: 3,
+    }
+}
+
+/// Snapshot key: per-frame copy of every floating panel's recorded rect,
+/// taken before any panel renders, so collision reads never depend on
+/// render/opening order within a frame.
+const RESOLVED_SNAPSHOT_KEY: &str = "resolved_pos_frame_snapshot";
+
 pub fn set_active_floating_panels(ctx: &Context, panels: &[Id]) {
-    ctx.data_mut(|d| d.insert_temp(Id::new("active_floating_panels"), panels.to_vec()));
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new("active_floating_panels"), panels.to_vec());
+        // Snapshot stable rects recorded at the end of the previous frame.
+        let snapshot: Vec<(Id, Pos2, Vec2)> = floating_panel_ids()
+            .iter()
+            .filter_map(|id| {
+                d.get_temp::<ResolvedPanelPos>(id.with("resolved_pos"))
+                    .map(|rp| (*id, rp.pos, rp.eff_size))
+            })
+            .collect();
+        d.insert_temp(Id::new(RESOLVED_SNAPSHOT_KEY), snapshot);
+    });
 }
 
 fn active_floating_panels(ctx: &Context) -> Vec<Id> {
@@ -3900,35 +3976,30 @@ fn resolve_floating_panel_pos(
 ) -> Pos2 {
     let screen = ctx.screen_rect();
     let safe = safe_panel_viewport(ctx);
-    // Use actual measured outer size when available to avoid estimate drift.
-    let actual_size = ctx
+    let placement = panel_placement(self_id);
+
+    // Respect actual dimensions: prefer the real measured outer size once known,
+    // falling back to the caller's estimate before first layout. (Not `max`, which
+    // would inflate panels to the caller's worst-case `outer` and defeat collision
+    // resolution.) Clamped to the safe viewport.
+    let measured = ctx
         .memory(|m| m.area_rect(self_id))
         .map(|r| r.size())
-        .unwrap_or(size);
-    let target_size = Vec2::new(actual_size.x.max(size.x), actual_size.y.max(size.y));
+        .filter(|s| s.x > 1.0 && s.y > 1.0);
+    let target_size = measured.unwrap_or(size);
     let eff_size = Vec2::new(
         target_size.x.clamp(120.0, safe.width().max(120.0)),
         target_size.y.clamp(120.0, safe.height().max(120.0)),
     );
-    let clamp = |p: Pos2| {
-        let max_x = (safe.max.x - eff_size.x).max(safe.min.x);
-        let max_y = (safe.max.y - eff_size.y).max(safe.min.y);
-        Pos2::new(p.x.clamp(safe.min.x, max_x), p.y.clamp(safe.min.y, max_y))
-    };
+    let max_x = (safe.max.x - eff_size.x).max(safe.min.x);
+    let max_y = (safe.max.y - eff_size.y).max(safe.min.y);
+    let clamp = |p: Pos2| Pos2::new(p.x.clamp(safe.min.x, max_x), p.y.clamp(safe.min.y, max_y));
     let desired = clamp(desired);
 
+    // ---- Protected regions + already-placed panels, in deterministic order. ----
     let mut avoids: Vec<Rect> = Vec::new();
-    let mut avoid_sig: u64 = 0;
-    let mut push_avoid = |r: Rect| {
-        // simple signature for invalidation
-        let q = |v: f32| (v.round() as i32) as u64;
-        avoid_sig = avoid_sig.wrapping_mul(1315423911)
-            ^ (q(r.min.x)
-                .wrapping_add(q(r.min.y).wrapping_mul(31))
-                .wrapping_add(q(r.max.x).wrapping_mul(131))
-                .wrapping_add(q(r.max.y).wrapping_mul(1313)));
-        avoids.push(r.expand(6.0));
-    };
+    let push_avoid = |avoids: &mut Vec<Rect>, r: Rect| avoids.push(r.expand(PANEL_GAP));
+
     // Protected regions: top HUDs, left tool wheel and bottom HUD (always active).
     for id in [
         Id::new("top_left_hud"),
@@ -3941,28 +4012,64 @@ fn resolve_floating_panel_pos(
             .memory(|m| m.area_rect(id))
             .or_else(|| estimated_panel_rect(ctx, id))
         {
-            push_avoid(r);
+            push_avoid(&mut avoids, r);
         }
     }
+
     let active_panels = active_floating_panels(ctx);
+    // Every active floating panel is avoidable, not only those a caller remembered to list.
+    let mut avoid_panel_ids: Vec<Id> = active_panels
+        .iter()
+        .copied()
+        .filter(|id| *id != self_id)
+        .collect();
     for id in avoid_ids {
-        if *id == self_id {
-            continue;
+        if *id != self_id && !avoid_panel_ids.contains(id) {
+            avoid_panel_ids.push(*id);
         }
-        if floating_panel_ids().contains(id) && !active_panels.contains(id) {
-            continue;
-        }
-        let resolved_rect = ctx.data(|d| {
-            d.get_temp::<ResolvedPanelPos>(id.with("resolved_pos"))
-                .map(|rp| Rect::from_min_size(rp.pos, rp.eff_size))
-        });
-        if let Some(r) = ctx
-            .memory(|m| m.area_rect(*id))
-            .filter(|_| is_persistent_hud(*id) || active_panels.contains(id))
-            .or_else(|| resolved_rect.filter(|_| active_panels.contains(id)))
-            .or_else(|| estimated_panel_rect(ctx, *id))
-        {
-            push_avoid(r);
+    }
+    // Deterministic order independent of render/opening order: explicit placement
+    // priority first, then stable id; closed panels reserve nothing.
+    avoid_panel_ids.retain(|id| {
+        is_persistent_hud(*id) || active_panels.contains(id) || !floating_panel_ids().contains(id)
+    });
+    avoid_panel_ids.sort_by_key(|id| (panel_placement(*id).priority, id.value()));
+    let snapshot: Vec<(Id, Pos2, Vec2)> = ctx.data(|d| {
+        d.get_temp(Id::new(RESOLVED_SNAPSHOT_KEY))
+            .unwrap_or_default()
+    });
+    for id in avoid_panel_ids {
+        // Order-independent reads: use the frame-start snapshot of our own
+        // recorded rects; never this-frame rendering side effects.
+        let recorded = snapshot
+            .iter()
+            .find(|(sid, _, _)| *sid == id)
+            .map(|(_, pos, eff)| Rect::from_min_size(*pos, *eff))
+            .or_else(|| {
+                ctx.data(|d| d.get_temp::<ResolvedPanelPos>(id.with("resolved_pos")))
+                    .map(|rp| Rect::from_min_size(rp.pos, rp.eff_size))
+            });
+        let r = recorded
+            .filter(|_| active_panels.contains(&id) || is_persistent_hud(id))
+            // Our recorded rect is preferred over egui internals; fall back to the
+            // real measured rect.
+            .or_else(|| {
+                ctx.memory(|m| m.area_rect(id))
+                    .filter(|_| active_panels.contains(&id) || is_persistent_hud(id))
+            })
+            // A pure "preferred rect" estimate is used only for protected HUDs.
+            // An active floating panel that hasn't been placed yet places itself
+            // around us; synthesizing a reservation for it would destabilize
+            // already-valid panels and reintroduce order dependence.
+            .or_else(|| {
+                if floating_panel_ids().contains(&id) {
+                    None
+                } else {
+                    estimated_panel_rect(ctx, id)
+                }
+            });
+        if let Some(r) = r {
+            push_avoid(&mut avoids, r);
         }
     }
 
@@ -3971,160 +4078,159 @@ fn resolve_floating_panel_pos(
         !safe.contains_rect(r) || avoids.iter().any(|a| a.intersects(r))
     };
 
+    // ---- Position stability (Phase E): a still-valid recorded position always wins. ----
+    // We do NOT require an unchanged avoid set: opening/closing an unrelated
+    // panel, or a panel moving elsewhere, must not relocate a panel whose own
+    // rect is still inside the safe viewport and not overlapping anything.
     let pos_key = self_id.with("resolved_pos");
     let last: Option<ResolvedPanelPos> = ctx.data(|d| d.get_temp(pos_key));
-    let same_layout = last.is_some_and(|l| {
-        (l.screen.min - screen.min).length_sq() < 0.5
-            && (l.screen.max - screen.max).length_sq() < 0.5
-            && l.avoid_sig == avoid_sig
-            && (l.eff_size - eff_size).length_sq() < 0.5
-    });
-    if same_layout {
-        if let Some(last) = last {
-            let last_pos = clamp(last.pos);
-            if !intersects_any(last_pos) {
-                ctx.data_mut(|d| {
-                    d.insert_temp(
-                        pos_key,
-                        ResolvedPanelPos {
-                            pos: last_pos,
-                            screen,
-                            avoid_sig,
-                            eff_size,
-                        },
-                    )
-                });
-                return last_pos;
-            }
+    if let Some(last) = last {
+        // Preserve a still-valid recorded position; on screen/size changes only
+        // re-clamp and re-check validity, recalculating only what is no longer valid.
+        let last_pos = clamp(last.pos);
+        if !intersects_any(last_pos) {
+            let avoid_sig = last.avoid_sig;
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    pos_key,
+                    ResolvedPanelPos {
+                        pos: last_pos,
+                        screen,
+                        avoid_sig,
+                        eff_size,
+                    },
+                )
+            });
+            return last_pos;
         }
     }
 
-    if !intersects_any(desired) {
-        ctx.data_mut(|d| {
-            d.insert_temp(
-                pos_key,
-                ResolvedPanelPos {
-                    pos: desired,
-                    screen,
-                    avoid_sig,
-                    eff_size,
-                },
-            )
-        });
-        return desired;
-    }
+    // ---- Deterministic collision resolution. ----
+    // 1) preferred position
+    let mut resolved = desired;
+    let mut found = !intersects_any(desired);
 
-    // Dock by desired position; never cross to opposite dock.
-    let center_x = screen.center().x;
-    let prefer_left = desired.x + eff_size.x * 0.5 < center_x;
-    let left_dock_x = (safe.min.x + metrics::TOOL_WHEEL_WIDTH + space::MD)
-        .min((safe.max.x - eff_size.x).max(safe.min.x));
-    let right_dock_x = (safe.max.x - eff_size.x).max(safe.min.x);
-    let dock_x = if prefer_left {
-        left_dock_x
-    } else {
-        right_dock_x
+    // Explicit preferred dock for known panels; infer from `desired` otherwise.
+    let prefer_left = match placement.dock {
+        PanelDock::Left => true,
+        PanelDock::Right => false,
+    };
+    let dock_x = match placement.dock {
+        PanelDock::Left => (safe.min.x + metrics::TOOL_WHEEL_WIDTH + space::MD).min(max_x),
+        PanelDock::Right => max_x,
     };
 
-    let mut candidates: Vec<Pos2> = Vec::new();
-    let step = 32.0_f32;
-    // Deterministic dock scan: top-to-bottom on the chosen dock, then small horizontal nudges.
-    let mut y = safe.min.y;
-    while y <= safe.max.y - eff_size.y + 0.5 {
-        candidates.push(Pos2::new(dock_x, y));
-        y += step;
-    }
-    let mut dy = step;
-    while dy <= 1200.0 {
-        candidates.push(Pos2::new(dock_x, desired.y + dy));
-        candidates.push(Pos2::new(dock_x, desired.y - dy));
-        dy += step;
-    }
-    let mut dx = step;
-    while dx <= 240.0 {
-        if prefer_left {
-            let nx = (dock_x + dx).min((safe.max.x - eff_size.x).max(safe.min.x));
-            candidates.push(Pos2::new(nx, desired.y));
-            candidates.push(Pos2::new(nx, desired.y + dx));
-            candidates.push(Pos2::new(nx, desired.y - dx));
-        } else {
-            let nx = (dock_x - dx).max(safe.min.x);
-            candidates.push(Pos2::new(nx, desired.y));
-            candidates.push(Pos2::new(nx, desired.y + dx));
-            candidates.push(Pos2::new(nx, desired.y - dx));
-        }
-        dx += step;
-    }
-
-    let center_band = Rect::from_min_max(
-        Pos2::new(screen.center().x - screen.width() * 0.18, safe.min.y),
-        Pos2::new(screen.center().x + screen.width() * 0.18, safe.max.y),
-    );
-    let mut resolved = clamp(desired);
-    let mut found = false;
-    for c in &candidates {
-        let c = clamp(*c);
-        let r = Rect::from_min_size(c, eff_size);
-        if !intersects_any(c) && !center_band.intersects(r) {
-            resolved = c;
-            found = true;
-            break;
-        }
-    }
     if !found {
+        let mut candidates: Vec<Pos2> = Vec::new();
+        let step = 32.0_f32;
+        // 2) nearby positions within the preferred dock: downward first, then upward.
+        let mut dy = step;
+        while dy <= 1200.0 {
+            candidates.push(Pos2::new(dock_x, desired.y + dy));
+            candidates.push(Pos2::new(dock_x, desired.y - dy));
+            dy += step;
+        }
+        // small inward horizontal nudges at the preferred height
+        let mut dx = step;
+        while dx <= 240.0 {
+            let nx = if prefer_left {
+                (dock_x + dx).min(max_x)
+            } else {
+                (dock_x - dx).max(safe.min.x)
+            };
+            candidates.push(Pos2::new(nx, desired.y));
+            candidates.push(Pos2::new(nx, desired.y + step));
+            candidates.push(Pos2::new(nx, desired.y - step));
+            dx += step;
+        }
+        // 3) secondary positions in the same dock: full top-to-bottom scan,
+        //    then a secondary column one step toward the canvas center.
+        let scan_col = |x: f32, out: &mut Vec<Pos2>| {
+            let mut y = safe.min.y;
+            while y <= safe.max.y - eff_size.y + 0.5 {
+                out.push(Pos2::new(x, y));
+                y += step;
+            }
+        };
+        scan_col(dock_x, &mut candidates);
+        let secondary_x = if prefer_left {
+            (dock_x + step).min(max_x)
+        } else {
+            (dock_x - step).max(safe.min.x)
+        };
+        if (secondary_x - dock_x).abs() > 0.5 {
+            scan_col(secondary_x, &mut candidates);
+        }
+
+        let center_band = Rect::from_min_max(
+            Pos2::new(screen.center().x - screen.width() * 0.18, safe.min.y),
+            Pos2::new(screen.center().x + screen.width() * 0.18, safe.max.y),
+        );
+        // Prefer slots that don't cover the canvas center band...
         for c in &candidates {
             let c = clamp(*c);
-            if !intersects_any(c) {
+            let r = Rect::from_min_size(c, eff_size);
+            if !intersects_any(c) && !center_band.intersects(r) {
                 resolved = c;
                 found = true;
                 break;
             }
         }
-    }
-    // Last resort: try opposite dock, then full safe scan to avoid overlapping active panels.
-    if !found {
-        let other_dock_x = if prefer_left {
-            right_dock_x
-        } else {
-            left_dock_x
-        };
-        let mut y = safe.min.y;
-        while y <= safe.max.y - eff_size.y + 0.5 {
-            let c = clamp(Pos2::new(other_dock_x, y));
-            if !intersects_any(c) {
-                resolved = c;
-                found = true;
-                break;
-            }
-            y += step;
-        }
-    }
-    if !found {
-        let mut y = safe.min.y;
-        while y <= safe.max.y - eff_size.y + 0.5 {
-            let mut x = safe.min.x;
-            while x <= safe.max.x - eff_size.x + 0.5 {
-                let c = clamp(Pos2::new(x, y));
+        // ...but accept any in-viewport non-overlapping slot in the same dock.
+        if !found {
+            for c in &candidates {
+                let c = clamp(*c);
                 if !intersects_any(c) {
                     resolved = c;
                     found = true;
                     break;
                 }
-                x += step;
             }
-            if found {
-                break;
+        }
+        // 4) opposite dock only when no reasonable placement remains in ours.
+        if !found {
+            let other_dock_x = if prefer_left {
+                max_x
+            } else {
+                (safe.min.x + metrics::TOOL_WHEEL_WIDTH + space::MD).min(max_x)
+            };
+            let mut y = safe.min.y;
+            while y <= safe.max.y - eff_size.y + 0.5 {
+                let c = clamp(Pos2::new(other_dock_x, y));
+                if !intersects_any(c) {
+                    resolved = c;
+                    found = true;
+                    break;
+                }
+                y += step;
             }
-            y += step;
+        }
+        // Final resort: full safe-viewport scan to avoid overlapping active panels.
+        if !found {
+            let mut y = safe.min.y;
+            'outer: while y <= safe.max.y - eff_size.y + 0.5 {
+                let mut x = safe.min.x;
+                while x <= safe.max.x - eff_size.x + 0.5 {
+                    let c = clamp(Pos2::new(x, y));
+                    if !intersects_any(c) {
+                        resolved = c;
+                        found = true;
+                        break 'outer;
+                    }
+                    x += step;
+                }
+                y += step;
+            }
         }
     }
+
     ctx.data_mut(|d| {
         d.insert_temp(
             pos_key,
             ResolvedPanelPos {
                 pos: resolved,
                 screen,
-                avoid_sig,
+                avoid_sig: 0,
                 eff_size,
             },
         )
@@ -4146,11 +4252,7 @@ pub fn draw_math_editor_popover(
     let max_h = (max_outer_h - frame_oh.y).clamp(220.0, 620.0);
     let outer = panel_outer_size(panel_w, max_h, padding::PANEL);
     let right_dock_x = (safe.max.x - outer.x).max(safe.min.x);
-    let mut default_y = safe.min.y;
-    if let Some(sr) = ctx.memory(|m| m.area_rect(Id::new("settings_popover"))) {
-        default_y = default_y.max(sr.max.y + space::SM);
-    }
-    let default_pos = Pos2::new(right_dock_x, default_y);
+    let default_pos = Pos2::new(right_dock_x, safe.min.y);
     let pos = resolve_floating_panel_pos(
         ctx,
         Id::new("math_editor_popover"),
@@ -6007,6 +6109,8 @@ mod tests {
 
     #[test]
     fn closing_math_releases_space_for_layers() {
+        // Phase E: closing a panel must not relocate remaining panels, while a
+        // closed panel reserves no space for panels placed afterwards.
         let ctx = Context::default();
         let scr = screen();
         let layers = panel_id("layers_drawer");
@@ -6016,6 +6120,7 @@ mod tests {
         let l_outer = panel_outer_size(metrics::DRAWER_WIDTH, 260.0, padding::PANEL);
         let s_outer = panel_outer_size(metrics::SETTINGS_WIDTH, 260.0, padding::POPOVER);
 
+        let mut layers_before = Pos2::ZERO;
         run_frame(&ctx, scr, |ctx| {
             set_active_floating_panels(ctx, &[settings, math, layers]);
             let s_pos = resolve_floating_panel_pos(
@@ -6032,7 +6137,7 @@ mod tests {
                 m_outer,
                 &[settings, layers],
             );
-            let _l_pos = resolve_floating_panel_pos(
+            layers_before = resolve_floating_panel_pos(
                 ctx,
                 layers,
                 Pos2::new(1000.0, m_pos.y + m_outer.y + 8.0),
@@ -6061,9 +6166,9 @@ mod tests {
             );
             let math_rect = estimated_panel_rect(ctx, math);
             assert!(math_rect.is_none(), "closed math must not reserve space");
-            assert!(
-                l_pos.y < s_pos.y + s_outer.y + 220.0,
-                "layers should move up into released space, got {l_pos:?} s_pos={s_pos:?}"
+            assert_eq!(
+                l_pos, layers_before,
+                "layers must stay put when unrelated math closes"
             );
         });
     }
@@ -6209,5 +6314,353 @@ mod tests {
             // Persistent HUD fallback still works
             assert!(estimated_panel_rect(ctx, Id::new("bottom_hud")).is_some());
         });
+    }
+
+    // ================= Phase E: deterministic placement & layout stability =================
+
+    const SC_APP_ORDER: &[&str] = &[
+        "brush_dynamics_popover",
+        "floating_shape_picker",
+        "studio_color_wheel_popover",
+        "layers_drawer",
+        "settings_popover",
+        "math_editor_popover",
+    ];
+
+    fn sc_id(name: &str) -> Id {
+        Id::new(name)
+    }
+
+    fn sc_size(id: Id) -> Vec2 {
+        if id == sc_id("layers_drawer") {
+            Vec2::new(metrics::DRAWER_WIDTH + 28.0, 320.0)
+        } else if id == sc_id("settings_popover") {
+            Vec2::new(metrics::SETTINGS_WIDTH + 32.0, 300.0)
+        } else if id == sc_id("math_editor_popover") {
+            Vec2::new(372.0 + 28.0, 460.0)
+        } else if id == sc_id("brush_dynamics_popover") {
+            Vec2::new(278.0 + 28.0, 500.0)
+        } else if id == sc_id("studio_color_wheel_popover") {
+            Vec2::new(metrics::COLOR_POPOVER_WIDTH + 28.0, 454.0)
+        } else {
+            Vec2::new(246.0 + 28.0, 266.0)
+        }
+    }
+
+    fn sc_frame(ctx: &Context, scr: Rect, active: &[Id]) {
+        run_frame(ctx, scr, |ctx| {
+            set_active_floating_panels(ctx, active);
+            let safe = safe_panel_viewport(ctx);
+            for name in SC_APP_ORDER {
+                let id = sc_id(name);
+                if !active.contains(&id) {
+                    continue;
+                }
+                let sz = sc_size(id);
+                let right = safe.max.x - sz.x;
+                let left = safe.min.x + metrics::TOOL_WHEEL_WIDTH + space::MD;
+                let d = match name {
+                    n if *n == "layers_drawer"
+                        || *n == "settings_popover"
+                        || *n == "math_editor_popover" =>
+                    {
+                        Pos2::new(right.max(safe.min.x), safe.min.y)
+                    }
+                    _ => Pos2::new(left.min(right).max(safe.min.x), safe.min.y),
+                };
+                let p = resolve_floating_panel_pos(ctx, id, d, sz, &[]);
+                ctx.data_mut(|dd| dd.insert_temp(id.with("sc_pos"), p));
+            }
+        });
+    }
+
+    /// Simulate requirement-6 sequential opening order; render order inside each
+    /// frame always follows the app order. Returns settled rects keyed by id value.
+    fn sc_scenario(scr: Rect, order: &[Id]) -> Vec<(u64, Rect)> {
+        let ctx = Context::default();
+        let mut opened: Vec<Id> = Vec::new();
+        for panel in order {
+            opened.push(*panel);
+            for _ in 0..4 {
+                sc_frame(&ctx, scr, &opened);
+            }
+        }
+        for _ in 0..4 {
+            sc_frame(&ctx, scr, &opened);
+        }
+        let mut out = Vec::new();
+        for id in &opened {
+            let p: Pos2 = ctx
+                .data(|d| d.get_temp(id.with("sc_pos")))
+                .unwrap_or(Pos2::ZERO);
+            out.push((id.value(), Rect::from_min_size(p, sc_size(*id))));
+        }
+        out.sort_by_key(|x| x.0);
+        out
+    }
+
+    fn assert_inside(layout: &[(u64, Rect)], safe: Rect, label: &str) {
+        for (id, r) in layout {
+            assert!(
+                safe.contains_rect(r.expand(-0.5)),
+                "{label}: panel {id} outside safe viewport: {r:?} safe={safe:?}"
+            );
+        }
+    }
+
+    fn assert_no_overlap(layout: &[(u64, Rect)], label: &str) {
+        for i in 0..layout.len() {
+            for j in (i + 1)..layout.len() {
+                assert!(
+                    !layout[i].1.intersects(layout[j].1),
+                    "{label}: overlap {} vs {}: {:?} {:?}",
+                    layout[i].0,
+                    layout[j].0,
+                    layout[i].1,
+                    layout[j].1
+                );
+            }
+        }
+    }
+
+    fn assert_no_overlap_inside(layout: &[(u64, Rect)], safe: Rect, label: &str) {
+        assert_inside(layout, safe, label);
+        assert_no_overlap(layout, label);
+    }
+
+    fn sc_safe_rect(scr: Rect) -> Rect {
+        // Conservative inner rect for assertion bounds.
+        Rect::from_min_max(
+            Pos2::new(scr.min.x + space::LG, scr.min.y + space::LG),
+            Pos2::new(scr.max.x - space::LG, scr.max.y - space::LG),
+        )
+    }
+
+    fn scenarios() -> Vec<(&'static str, Vec<Id>)> {
+        let l = sc_id("layers_drawer");
+        let s = sc_id("settings_popover");
+        let m = sc_id("math_editor_popover");
+        let b = sc_id("brush_dynamics_popover");
+        let c = sc_id("studio_color_wheel_popover");
+        vec![
+            ("A Layers->Workspace->Math", vec![l, s, m]),
+            ("B Math->Layers->Workspace", vec![m, l, s]),
+            ("C Workspace->Layers->Math", vec![s, l, m]),
+            ("D Brush->ColorWheel->Layers", vec![b, c, l]),
+            ("E Text->ColorWheel->Workspace->Layers", vec![c, s, l]),
+        ]
+    }
+
+    #[test]
+    fn phase_e_scenarios_stable_nonoverlapping() {
+        let scr = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+        let safe = sc_safe_rect(scr);
+        for (name, order) in scenarios() {
+            let layout = sc_scenario(scr, &order);
+            assert!(!layout.is_empty());
+            assert_no_overlap_inside(&layout, safe, name);
+        }
+    }
+
+    #[test]
+    fn phase_e_opening_order_is_deterministic() {
+        let scr = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+        let l = sc_id("layers_drawer");
+        let s = sc_id("settings_popover");
+        let m = sc_id("math_editor_popover");
+
+        // Running the exact same sequence twice must give byte-identical layouts.
+        for order in [
+            vec![l, s, m], // A
+            vec![m, l, s], // B
+            vec![s, l, m], // C
+        ] {
+            let first = sc_scenario(scr, &order);
+            let second = sc_scenario(scr, &order);
+            assert_eq!(first, second, "same sequence must be deterministic");
+        }
+    }
+
+    #[test]
+    fn phase_e_opening_unrelated_panel_does_not_move_others() {
+        let scr = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+        let l = sc_id("layers_drawer");
+        let s = sc_id("settings_popover");
+        let m = sc_id("math_editor_popover");
+
+        // Build settled {l, s}; capture rects; then open m; unrelated panels stay put.
+        let ctx = Context::default();
+        let mut opened = vec![l, s];
+        for _ in 0..6 {
+            sc_frame(&ctx, scr, &opened);
+        }
+        let pos_of = |ctx: &Context, id: Id| -> Pos2 {
+            ctx.data(|d| d.get_temp(id.with("sc_pos")))
+                .unwrap_or(Pos2::ZERO)
+        };
+        let l_before = pos_of(&ctx, l);
+        let s_before = pos_of(&ctx, s);
+        opened.push(m);
+        for _ in 0..6 {
+            sc_frame(&ctx, scr, &opened);
+        }
+        assert_eq!(
+            pos_of(&ctx, l),
+            l_before,
+            "layers must not move when math opens"
+        );
+        assert_eq!(
+            pos_of(&ctx, s),
+            s_before,
+            "workspace must not move when math opens"
+        );
+    }
+
+    #[test]
+    fn phase_e_closing_panel_keeps_remaining_stable() {
+        let scr = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+        let l = sc_id("layers_drawer");
+        let s = sc_id("settings_popover");
+        let m = sc_id("math_editor_popover");
+
+        let ctx = Context::default();
+        let mut opened = vec![l, s, m];
+        for _ in 0..6 {
+            sc_frame(&ctx, scr, &opened);
+        }
+        let pos_of = |ctx: &Context, id: Id| -> Pos2 {
+            ctx.data(|d| d.get_temp(id.with("sc_pos")))
+                .unwrap_or(Pos2::ZERO)
+        };
+        let snapshot: Vec<(Id, Pos2)> = opened.iter().map(|id| (*id, pos_of(&ctx, *id))).collect();
+        // close one panel
+        let closed = m;
+        opened.retain(|id| *id != closed);
+        clear_panel_resolved_pos(&ctx, closed);
+        for _ in 0..6 {
+            sc_frame(&ctx, scr, &opened);
+        }
+        for (id, p) in snapshot.iter().filter(|(id, _)| *id != closed) {
+            assert_eq!(
+                pos_of(&ctx, *id),
+                *p,
+                "remaining panel {id:?} moved after close"
+            );
+        }
+    }
+
+    #[test]
+    fn phase_e_reopen_is_deterministic() {
+        let scr = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+        let l = sc_id("layers_drawer");
+        let s = sc_id("settings_popover");
+        let m = sc_id("math_editor_popover");
+
+        let ctx = Context::default();
+        let pos_of = |ctx: &Context, id: Id| -> Pos2 {
+            ctx.data(|d| d.get_temp(id.with("sc_pos")))
+                .unwrap_or(Pos2::ZERO)
+        };
+
+        // open set, close m, capture reopen target
+        let mut opened = vec![l, s, m];
+        for _ in 0..6 {
+            sc_frame(&ctx, scr, &opened);
+        }
+        let m_first = pos_of(&ctx, m);
+        opened.retain(|id| *id != m);
+        clear_panel_resolved_pos(&ctx, m);
+        for _ in 0..4 {
+            sc_frame(&ctx, scr, &opened);
+        }
+        // reopen; deterministic placement
+        opened.push(m);
+        clear_panel_resolved_pos(&ctx, m);
+        for _ in 0..6 {
+            sc_frame(&ctx, scr, &opened);
+        }
+        let m_reopened = pos_of(&ctx, m);
+        assert_eq!(m_first, m_reopened, "reopen must place deterministically");
+        // no stale reservation while closed
+        assert!(estimated_panel_rect(&ctx, m).is_some()); // currently open again
+    }
+
+    #[test]
+    fn phase_e_no_oscillation_across_frames() {
+        let scr = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+        let l = sc_id("layers_drawer");
+        let s = sc_id("settings_popover");
+        let m = sc_id("math_editor_popover");
+        let ctx = Context::default();
+        let opened = vec![l, s, m];
+        for _ in 0..8 {
+            sc_frame(&ctx, scr, &opened);
+        }
+        let snap = |ctx: &Context| -> Vec<Pos2> {
+            opened
+                .iter()
+                .map(|id| {
+                    ctx.data(|d| d.get_temp(id.with("sc_pos")))
+                        .unwrap_or(Pos2::ZERO)
+                })
+                .collect()
+        };
+        let a = snap(&ctx);
+        sc_frame(&ctx, scr, &opened);
+        let b = snap(&ctx);
+        sc_frame(&ctx, scr, &opened);
+        let c = snap(&ctx);
+        assert_eq!(a, b, "no oscillation frame N vs N+1");
+        assert_eq!(b, c, "no oscillation frame N+1 vs N+2");
+    }
+
+    #[test]
+    fn phase_e_small_viewport_keeps_panels_inside() {
+        let scr = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 640.0));
+        let safe = sc_safe_rect(scr);
+        for (name, order) in scenarios() {
+            let layout = sc_scenario(scr, &order);
+            // On a small viewport panels may not all fit without overlap, but
+            // every panel must remain inside the visible viewport.
+            assert_inside(&layout, safe, name);
+        }
+    }
+
+    #[test]
+    fn phase_e_small_viewport_no_overlap_when_it_fits() {
+        // Smaller than 1360x860 but still enough room for the scenario-A set.
+        let scr = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 860.0));
+        let l = sc_id("layers_drawer");
+        let s = sc_id("settings_popover");
+        let m = sc_id("math_editor_popover");
+        let safe = sc_safe_rect(scr);
+        let layout = sc_scenario(scr, &[l, s, m]);
+        assert_no_overlap_inside(&layout, safe, "small viewport fits");
+    }
+
+    #[test]
+    fn phase_e_suggested_right_dock_order() {
+        // Suggested arrangement: Layers right-top; Workspace below Layers; Math below Workspace.
+        let scr = Rect::from_min_size(Pos2::ZERO, Vec2::new(2000.0, 1400.0));
+        let l = sc_id("layers_drawer");
+        let s = sc_id("settings_popover");
+        let m = sc_id("math_editor_popover");
+        let layout = sc_scenario(scr, &[l, s, m]);
+        let rect_of = |id: Id| {
+            layout
+                .iter()
+                .find(|(i, _)| *i == id.value())
+                .map(|(_, r)| *r)
+                .unwrap()
+        };
+        let lr = rect_of(l);
+        let sr = rect_of(s);
+        let mr = rect_of(m);
+        // all right-docked in this wide viewport
+        assert!(lr.min.x > scr.center().x, "layers right");
+        assert!(sr.min.x > scr.center().x, "workspace right");
+        assert!(mr.min.x > scr.center().x, "math right");
+        assert!(lr.min.y < sr.min.y, "workspace below layers");
+        assert!(sr.min.y < mr.min.y, "math below workspace");
     }
 }
