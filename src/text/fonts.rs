@@ -560,7 +560,10 @@ impl FontManager {
                     .unwrap_or_else(|| face.post_script_name.clone()),
                 post_script_name: face.post_script_name.clone(),
                 style: FontStyleKind::from(face.style),
-                weight: face.weight.0,
+                // CSS font-weight is valid in 1..=1000; some platform/system
+                // fonts (e.g. macOS) report 0. Normalize so catalog metadata
+                // always satisfies weight >= 1. has_bold (>=700) unaffected.
+                weight: face.weight.0.max(1),
                 stretch: face.stretch.to_number(),
                 monospaced: face.monospaced,
                 source_kind,
