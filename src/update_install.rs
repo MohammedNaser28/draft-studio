@@ -491,22 +491,45 @@ pub fn wait_for_app_exit(install_target: &Path, timeout: Duration) -> bool {
 }
 
 fn target_replaceable(target: &Path) -> bool {
-    // Probe rename-ability without mutating: try opening exe for append (Windows lock test);
-    // on success close. Never truncate.
+    // Probe replaceability without mutating. Never truncate/delete.
     if !target.exists() {
         return true;
     }
     #[cfg(windows)]
     {
-        if let Ok(f) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(target)
-        {
-            drop(f);
+        // Directories can't be opened with write access on Windows. Probe any
+        // top-level .exe for a running-process lock; otherwise treat the dir as
+        // replaceable and let rename_retry handle transient dir locks.
+        if target.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(target) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let is_exe = p
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("exe"));
+                    if p.is_file() && is_exe {
+                        if std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&p)
+                            .is_err()
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
             return true;
         }
-        return false;
+        // File target (e.g. AppImage/exe): write-open probe detects running lock.
+        match std::fs::OpenOptions::new().read(true).write(true).open(target) {
+            Ok(f) => {
+                drop(f);
+                true
+            }
+            Err(_) => false,
+        }
     }
     #[cfg(not(windows))]
     {
