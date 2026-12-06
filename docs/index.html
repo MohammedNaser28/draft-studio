@@ -508,9 +508,29 @@
                 <li><strong>Environment:</strong> Built on Ubuntu 24.04 (x86_64), X11 or Wayland with OpenGL/EGL</li>
                 <li><strong>Run:</strong> Make executable and launch from terminal or file manager</li>
               </ul>
-              <div class="mini-cmd">
-                <code>chmod +x Draft-Studio-*.AppImage &amp;&amp; ./Draft-Studio-*.AppImage</code>
-                <button type="button" class="mini-copy" data-copy="chmod +x Draft-Studio-*.AppImage && ./Draft-Studio-*.AppImage" aria-label="Copy Linux launch command">Copy</button>
+              <div class="linux-commands" aria-label="Linux setup commands">
+                <div class="linux-command-row">
+                  <span class="linux-command-number">1</span>
+                  <code>chmod +x Draft-Studio-*.AppImage</code>
+                </div>
+
+                <div class="linux-command-row">
+                  <span class="linux-command-number">2</span>
+                  <code>./Draft-Studio-*.AppImage</code>
+                </div>
+
+                <button
+                  type="button"
+                  class="copy-icon"
+                  data-copy="chmod +x Draft-Studio-*.AppImage&#10;./Draft-Studio-*.AppImage"
+                  aria-label="Copy Linux commands"
+                  title="Copy commands"
+                >
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/>
+                    <path d="M10.5 5.5V3.5a1.5 1.5 0 0 0-1.5-1.5H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2"/>
+                  </svg>
+                </button>
               </div>
             </div>
           </article>

@@ -256,17 +256,34 @@
   }
 
   document.querySelectorAll("[data-copy]").forEach((btn) => {
+    const isIconBtn = btn.classList.contains("copy-icon");
+    const origHtml = btn.innerHTML;
+    const origLabel = btn.getAttribute("aria-label") || "Copy";
+    const checkSvg =
+      '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>';
+
     btn.addEventListener("click", async () => {
       const text = btn.dataset.copy;
       if (!text) return;
       try {
         await navigator.clipboard.writeText(text);
-        btn.textContent = "Copied";
-        setTimeout(() => {
-          btn.textContent = "Copy";
-        }, 1600);
+        if (isIconBtn) {
+          btn.classList.add("is-copied");
+          btn.innerHTML = checkSvg;
+          btn.setAttribute("aria-label", "Copied");
+          setTimeout(() => {
+            btn.classList.remove("is-copied");
+            btn.innerHTML = origHtml;
+            btn.setAttribute("aria-label", origLabel);
+          }, 1600);
+        } else {
+          btn.textContent = "Copied";
+          setTimeout(() => {
+            btn.textContent = "Copy";
+          }, 1600);
+        }
       } catch {
-        btn.textContent = "Select";
+        if (!isIconBtn) btn.textContent = "Select";
       }
     });
   });
