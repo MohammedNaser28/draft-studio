@@ -2,6 +2,7 @@
 name = "draft-studio"
 version = "0.2.0"
 edition = "2021"
+license = "Apache-2.0"
 description = "Infinite-canvas vector sketching and studio drafting app for Linux and desktop"
 
 [dependencies]
