@@ -680,9 +680,9 @@ impl Engine<'_> {
         })
     }
 
-    fn fraction(&self, _num: &MathNode, _den: &MathNode, style: MathStyle) -> Result<Item, Error> {
-        let num_b = self.take_box()?;
-        let den_b = self.take_box()?;
+    fn fraction(&self, num: &MathNode, den: &MathNode, style: MathStyle) -> Result<Item, Error> {
+        let num_b = append_fraction_italic_correction(num, self.take_box()?);
+        let den_b = append_fraction_italic_correction(den, self.take_box()?);
         let s = self.params.scale(style);
         let axis = &self.params.axis_height * &s;
         let thick = &self.params.fraction_rule_thickness * &s;
@@ -2925,6 +2925,36 @@ fn pad_box(inner: MathBox, pad: &Dim) -> MathBox {
             inner,
             MathBox::kern(pad.clone()),
         ]),
+    }
+}
+
+fn append_fraction_italic_correction(node: &MathNode, bx: MathBox) -> MathBox {
+    if !fraction_needs_math_italic_kern(node)
+        || !matches!(bx.italic.cmp(&Dim::zero()), Some(Ordering::Greater))
+    {
+        return bx;
+    }
+    let h = bx.height.clone();
+    let d = bx.depth.clone();
+    let italic = bx.italic.clone();
+    let mut packed = MathBox::hpack(vec![bx, MathBox::kern(italic)]);
+    MathBox {
+        width: packed.width.clone(),
+        height: h,
+        depth: d,
+        italic: Dim::zero(),
+        shift: Dim::zero(),
+        content: std::mem::replace(&mut packed.content, BoxContent::Empty),
+    }
+}
+
+fn fraction_needs_math_italic_kern(mut node: &MathNode) -> bool {
+    loop {
+        match node {
+            MathNode::Color(_, body) | MathNode::TextColor(_, body) => node = body,
+            MathNode::Phantom(PhantomKind::Full | PhantomKind::Horizontal, body) => node = body,
+            _ => return row_needs_math_italic_kern(node),
+        }
     }
 }
 

@@ -166,6 +166,10 @@ name = "frac_style"
 path = "tests/frac_style.rs"
 
 [[test]]
+name = "fraction_italic_width"
+path = "tests/fraction_italic_width.rs"
+
+[[test]]
 name = "fraction_null_delimiter"
 path = "tests/fraction_null_delimiter.rs"
 

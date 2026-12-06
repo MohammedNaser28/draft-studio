@@ -1515,4 +1515,41 @@ mod tests {
             "math should export vector content"
         );
     }
+
+    #[test]
+    fn svg_export_fraction_rule_matches_drawlist_width() {
+        let mut doc = Document::new_blank("m", "MathFrac");
+        let mut m = crate::model::MathObject::new(100, egui::Pos2::new(10.0, 20.0));
+        m.latex = r"\frac{V}{x}".to_string();
+        m.display = crate::model::MathDisplayMode::Display;
+        doc.layers[0].push_math(m);
+
+        let svg = render_svg_string(&doc);
+        let dl = crate::math_poc::layout_latex(r"\frac{V}{x}", true, egui::Color32::BLACK)
+            .expect("layout_latex");
+        let rule_w = dl
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                crate::math_poc::MathDrawCommand::RectFill {
+                    rect, transform, ..
+                } => {
+                    let p0 = transform.apply(rect[0]);
+                    let p1 = transform.apply(rect[1]);
+                    Some((p1.x - p0.x).abs())
+                }
+                _ => None,
+            })
+            .expect("fraction rule rect");
+
+        let expected_attr = format!("width=\"{rule_w:.4}\"");
+        assert!(
+            svg.contains(&expected_attr),
+            "exported SVG should contain fraction rule {expected_attr}; got:\n{svg}"
+        );
+        assert!(
+            rule_w >= 0.739,
+            "fraction rule width {rule_w:.4} should cover V right ink edge (0.739)"
+        );
+    }
 }

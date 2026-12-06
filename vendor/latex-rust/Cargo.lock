@@ -396,6 +396,7 @@ dependencies = [
  "egui",
  "epaint",
  "proptest",
+ "self_cell",
  "skrifa 0.39.0",
  "tempfile",
  "tiny-skia",
