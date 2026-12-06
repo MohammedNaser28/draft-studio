@@ -233,7 +233,7 @@
     }
   }
 
-  // ── 7. Copy Build-from-Source Commands ────────────────────────────────────
+  // ── 7. Copy Buttons (Build from source + per-OS commands) ─────────────────
   const copyBtn = document.getElementById("copy-source-btn");
   if (copyBtn) {
     const cmds = [
@@ -254,6 +254,22 @@
       }
     });
   }
+
+  document.querySelectorAll("[data-copy]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const text = btn.dataset.copy;
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = "Copied";
+        setTimeout(() => {
+          btn.textContent = "Copy";
+        }, 1600);
+      } catch {
+        btn.textContent = "Select";
+      }
+    });
+  });
 
   // ── 8. Subtle Scroll Reveal ───────────────────────────────────────────────
   const reveals = document.querySelectorAll(".reveal");

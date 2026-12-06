@@ -234,8 +234,7 @@
               <div class="topbar-ribbon">
                 <picture>
                   <source type="image/avif" srcset="assets/img/topbar-closeup-2400.avif">
-                  <source type="image/webp" srcset="assets/img/topbar-closeup-1200.webp 1200w, assets/img/topbar-closeup-2400.webp 2400w" sizes="(max-width: 960px) 96vw, 480px">
-                  <img src="assets/img/topbar-closeup-2400.webp" alt="Close-up of the floating top toolbar with Gallery, Zoom, Grid, Snap, Measure, Guide, Import, Export, Layers, and Settings" width="2400" height="138" loading="lazy">
+                  <img src="assets/img/topbar-closeup-2400.webp" alt="Close-up of the floating top-right precision toolbar with Grid, Snap, Measure, Guide, Import, Export, Layers, and Settings" width="1022" height="120" loading="lazy">
                 </picture>
               </div>
             </div>
@@ -491,49 +490,78 @@
 
           <!-- Linux -->
           <article class="platform-card" data-os="linux">
-            <span class="os-badge">Detected OS</span>
-            <h3>Linux</h3>
+            <div class="platform-head">
+              <h3>Linux</h3>
+              <span class="os-badge">Detected OS</span>
+            </div>
             <div class="platform-meta">AppImage · x86_64 · 11.42 MB</div>
             <a class="btn btn-primary platform-dl" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-linux-x86_64.AppImage">
               Download AppImage
             </a>
-            <a class="platform-sha" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-linux-x86_64.AppImage.sha256">
-              SHA-256 checksum
-            </a>
-            <div class="platform-note">
-              Make executable and run: <code>chmod +x Draft-Studio-*.AppImage &amp;&amp; ./Draft-Studio-*.AppImage</code>. Built on Ubuntu 24.04 (X11/Wayland + OpenGL/EGL).
+            <div class="platform-sub-row">
+              <a class="platform-sha" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-linux-x86_64.AppImage.sha256">SHA-256 checksum</a>
+              <span class="platform-status">Portable binary</span>
+            </div>
+            <div class="platform-details">
+              <div class="details-title">Requirements &amp; Setup</div>
+              <ul class="platform-list">
+                <li><strong>Environment:</strong> Built on Ubuntu 24.04 (x86_64), X11 or Wayland with OpenGL/EGL</li>
+                <li><strong>Run:</strong> Make executable and launch from terminal or file manager</li>
+              </ul>
+              <div class="mini-cmd">
+                <code>chmod +x Draft-Studio-*.AppImage &amp;&amp; ./Draft-Studio-*.AppImage</code>
+                <button type="button" class="mini-copy" data-copy="chmod +x Draft-Studio-*.AppImage && ./Draft-Studio-*.AppImage" aria-label="Copy Linux launch command">Copy</button>
+              </div>
             </div>
           </article>
 
           <!-- macOS -->
           <article class="platform-card" data-os="macos">
-            <span class="os-badge">Detected OS</span>
-            <h3>macOS</h3>
+            <div class="platform-head">
+              <h3>macOS</h3>
+              <span class="os-badge">Detected OS</span>
+            </div>
             <div class="platform-meta">Universal DMG · arm64 + x86_64 · 20.08 MB</div>
             <a class="btn btn-primary platform-dl" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-macos-universal.dmg">
               Download Universal DMG
             </a>
-            <a class="platform-sha" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-macos-universal.dmg.sha256">
-              SHA-256 checksum
-            </a>
-            <div class="platform-note">
-              Requires <strong>macOS 11.0+</strong>. Ad-hoc signed (not notarized): on first launch, Right-click → <strong>Open</strong>, or System Settings → Privacy &amp; Security → <strong>Open Anyway</strong>, or run <code>xattr -cr "/Applications/Draft Studio.app"</code>.
+            <div class="platform-sub-row">
+              <a class="platform-sha" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-macos-universal.dmg.sha256">SHA-256 checksum</a>
+              <span class="platform-status">Ad-hoc signed</span>
+            </div>
+            <div class="platform-details">
+              <div class="details-title">Requirements &amp; First Launch</div>
+              <ul class="platform-list">
+                <li><strong>OS:</strong> macOS 11.0 (Big Sur) or later · Apple Silicon &amp; Intel</li>
+                <li><strong>Gatekeeper:</strong> Not notarized — Right-click → <strong>Open</strong>, or <em>Privacy &amp; Security</em> → <strong>Open Anyway</strong></li>
+              </ul>
+              <div class="mini-cmd">
+                <code>xattr -cr "/Applications/Draft Studio.app"</code>
+                <button type="button" class="mini-copy" data-copy='xattr -cr "/Applications/Draft Studio.app"' aria-label="Copy macOS quarantine command">Copy</button>
+              </div>
             </div>
           </article>
 
           <!-- Windows -->
           <article class="platform-card" data-os="windows">
-            <span class="os-badge">Detected OS</span>
-            <h3>Windows</h3>
+            <div class="platform-head">
+              <h3>Windows</h3>
+              <span class="os-badge">Detected OS</span>
+            </div>
             <div class="platform-meta">Portable ZIP · x86_64 · 10.83 MB</div>
             <a class="btn btn-primary platform-dl" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-windows-x86_64.zip">
               Download Portable ZIP
             </a>
-            <a class="platform-sha" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-windows-x86_64.zip.sha256">
-              SHA-256 checksum
-            </a>
-            <div class="platform-note">
-              Unzip and run <code>Draft Studio.exe</code>. Unsigned build: if Windows SmartScreen warns you, click <strong>More info</strong> → <strong>Run anyway</strong>.
+            <div class="platform-sub-row">
+              <a class="platform-sha" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-windows-x86_64.zip.sha256">SHA-256 checksum</a>
+              <span class="platform-status">Unsigned build</span>
+            </div>
+            <div class="platform-details">
+              <div class="details-title">Requirements &amp; First Launch</div>
+              <ul class="platform-list">
+                <li><strong>Install:</strong> Extract the ZIP archive and launch <code>Draft Studio.exe</code> directly — no installer required</li>
+                <li><strong>SmartScreen:</strong> If Windows warns on first run, click <strong>More info</strong> → <strong>Run anyway</strong></li>
+              </ul>
             </div>
           </article>
 
