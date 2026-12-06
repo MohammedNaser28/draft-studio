@@ -1,0 +1,595 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Draft Studio — Sketch without limits.</title>
+  <meta name="description" content="Draft Studio is a calm, offline-first infinite vector sketchbook for architects and designers. Native desktop app for Linux, macOS, and Windows. Open source under Apache-2.0.">
+  <meta property="og:title" content="Draft Studio — Sketch without limits.">
+  <meta property="og:description" content="An offline-first infinite vector sketchbook for architects and designers. Native desktop app in Rust, free and open source.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="assets/img/pavilion-light-1200.webp">
+  <link rel="icon" type="image/svg+xml" href="assets/brand/logo.svg">
+  <link rel="apple-touch-icon" href="assets/brand/logo-512.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+  <!-- Top Navigation -->
+  <header class="site-header">
+    <nav class="nav-inner" aria-label="Primary">
+      <a href="#top" class="brand-link">
+        <img src="assets/brand/logo.svg" alt="Draft Studio logo" width="34" height="34">
+        <span>Draft Studio</span>
+      </a>
+      <div class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#studios" class="nav-hide-mobile">Studios</a>
+        <a href="#surfaces" class="nav-hide-mobile">Surfaces</a>
+        <a href="#offline" class="nav-hide-mobile">Offline-first</a>
+        <a href="#get">Download</a>
+        <a href="https://github.com/MohammedNaser28/draft-studio" class="nav-github" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+          </svg>
+          GitHub
+        </a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="top">
+
+    <!-- HERO STAGE -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-copy">
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            Draft Studio v0.2.1
+          </div>
+          <h1>Sketch without <span class="hero-underline">limits.</span></h1>
+          <p class="hero-sub">
+            An offline-first infinite vector sketchbook for architects and designers — built natively in Rust.
+          </p>
+          <div class="hero-actions">
+            <a id="hero-download-btn" href="#get" class="btn btn-primary">
+              <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 2v9M5 8l4 4 4-4M3 15h12"/>
+              </svg>
+              <span id="hero-download-label">Download v0.2.1</span>
+            </a>
+            <a href="#build-from-source" class="btn btn-secondary">Build from source</a>
+          </div>
+          <div class="hero-meta">Linux · macOS · Windows · Free &amp; open source · Apache-2.0</div>
+        </div>
+
+        <div class="hero-window-wrap">
+          <figure class="app-frame zoomable" data-lightbox-src="assets/img/pavilion-light-2400.webp" data-lightbox-caption="Pavilion Elevation Study in Light Studio — radial wheel, 4 layers, dot grid">
+            <picture>
+              <source type="image/avif" srcset="assets/img/pavilion-light-2400.avif">
+              <source type="image/webp" srcset="assets/img/pavilion-light-1200.webp 1200w, assets/img/pavilion-light-2400.webp 2400w" sizes="(max-width: 1140px) 96vw, 1100px">
+              <img src="assets/img/pavilion-light-2400.webp" alt="Draft Studio running on desktop showing the Pavilion Elevation Study architectural sketch in Light Studio with the radial tool wheel and layers drawer" width="2400" height="1350" fetchpriority="high">
+            </picture>
+          </figure>
+        </div>
+
+        <div class="hero-spec-strip">Native desktop app · Offline-first · Infinite vector canvas</div>
+      </div>
+    </section>
+
+    <!-- 01–06 FEATURES -->
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head reveal">
+          <div class="eyebrow">What it does</div>
+          <h2>Calm tools. Precise results.</h2>
+          <p>Every panel stays out of your way until you reach for it — giving you a clean sheet of paper with full vector control underneath.</p>
+        </div>
+
+        <div class="feature-list">
+
+          <!-- 01 · TOOLS -->
+          <article class="feature-row reveal">
+            <div class="feature-text">
+              <div class="feature-num">01 · Tools</div>
+              <h3>Twelve tools. One radial wheel.</h3>
+              <p>Switch effortlessly between Pen, Fountain, Pencil, Marker, Airbrush, Fill, Wire, Select, Slice, Eraser, Text, and Math. Adjust size, opacity, smoothing, nib angle, and grain right below the wheel.</p>
+              <div class="media-controls" role="tablist" aria-label="Tools view">
+                <button type="button" class="tab-btn active" data-swap-target="tools" data-swap-view="wheel" role="tab" aria-selected="true">Radial wheel close-up</button>
+                <button type="button" class="tab-btn" data-swap-target="tools" data-swap-view="canvas" role="tab" aria-selected="false">Full studio view</button>
+              </div>
+            </div>
+            <div class="feature-media">
+              <div class="app-frame zoomable" id="tools-frame" data-lightbox-src="assets/img/radial-wheel-closeup-740.webp" data-lightbox-caption="12-tool Radial Wheel with Pen active and Shapes pill">
+                <div class="wheel-stage" id="tools-view-wheel">
+                  <picture>
+                    <source type="image/avif" srcset="assets/img/radial-wheel-closeup-740.avif">
+                    <img src="assets/img/radial-wheel-closeup-740.webp" alt="Close-up of the Draft Studio radial wheel displaying all 12 tools around the central color hub" width="740" height="630" loading="lazy">
+                  </picture>
+                </div>
+                <div id="tools-view-canvas" hidden>
+                  <picture>
+                    <source type="image/avif" srcset="assets/img/pavilion-light-2400.avif">
+                    <source type="image/webp" srcset="assets/img/pavilion-light-1200.webp 1200w, assets/img/pavilion-light-2400.webp 2400w" sizes="(max-width: 960px) 96vw, 680px">
+                    <img src="assets/img/pavilion-light-2400.webp" alt="Draft Studio full workspace with radial tool wheel and brush properties" width="2400" height="1350" loading="lazy">
+                  </picture>
+                </div>
+              </div>
+              <div class="media-caption">
+                <span id="tools-caption">Radial wheel close-up · 2× Retina capture</span>
+                <span>Click to inspect</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- 02 · COLOR -->
+          <article class="feature-row reverse reveal">
+            <div class="feature-text">
+              <div class="feature-num">02 · Color</div>
+              <h3>Sixty studio colors.</h3>
+              <p>Twelve curated architectural hue families — Coral Red, Terracotta, Ochre Gold, Studio Sage, Draft Teal, Blueprint, Graphite, and more — each stepped across five tonal shades, plus a custom RGB picker.</p>
+            </div>
+            <div class="feature-media">
+              <div class="app-frame zoomable" data-lightbox-src="assets/img/color-wheel-2400.webp" data-lightbox-caption="Studio Color Wheel — 12 hue families × 5 shades plus custom RGB picker">
+                <picture>
+                  <source type="image/avif" srcset="assets/img/color-wheel-2400.avif">
+                  <source type="image/webp" srcset="assets/img/color-wheel-1200.webp 1200w, assets/img/color-wheel-2400.webp 2400w" sizes="(max-width: 960px) 96vw, 680px">
+                  <img src="assets/img/color-wheel-2400.webp" alt="Draft Studio 60-color radial color wheel open with Studio Coral #E05A47 selected" width="2400" height="1350" loading="lazy">
+                </picture>
+              </div>
+              <div class="media-caption">
+                <span>12 families × 5 shades + custom RGB</span>
+                <span>Click to inspect</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- 03 · SHAPES -->
+          <article class="feature-row reveal">
+            <div class="feature-text">
+              <div class="feature-num">03 · Shapes</div>
+              <h3>Parametric shapes. Pure vector.</h3>
+              <p>Draft crisp lines, arrows, rectangles, rounded rectangles, ellipses, triangles, polygons, polylines, and arcs with independent stroke and fill controls, corner radius, and live transform handles.</p>
+            </div>
+            <div class="feature-media">
+              <div class="app-frame zoomable" data-lightbox-src="assets/img/shape-picker-2400.webp" data-lightbox-caption="3×3 Parametric Shapes picker — Line, Arrow, Rectangle, Rounded, Ellipse, Triangle, Polygon, Polyline, Arc">
+                <picture>
+                  <source type="image/avif" srcset="assets/img/shape-picker-2400.avif">
+                  <source type="image/webp" srcset="assets/img/shape-picker-1200.webp 1200w, assets/img/shape-picker-2400.webp 2400w" sizes="(max-width: 960px) 96vw, 680px">
+                  <img src="assets/img/shape-picker-2400.webp" alt="Draft Studio 3 by 3 parametric shapes picker popover showing all nine vector shapes" width="2400" height="1350" loading="lazy">
+                </picture>
+              </div>
+              <div class="media-caption">
+                <span>9 parametric shapes · Shift constrain · Alt from center</span>
+                <span>Click to inspect</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- 04 · TEXT & MATH -->
+          <article class="feature-row reverse reveal">
+            <div class="feature-text">
+              <div class="feature-num">04 · Text &amp; Math</div>
+              <h3>Notes and math, right on the sketch.</h3>
+              <p>Annotate drawings with editable vector text in four bundled studio typefaces — IBM Plex Sans, IBM Plex Sans Arabic (with full right-to-left shaping), Excalifont, and Caveat — or place rendered LaTeX equations via the Math Editor.</p>
+              <div class="feature-note">check roof overhang? · واجهة زجاجية</div>
+              <div class="media-controls" role="tablist" aria-label="Text and Math view">
+                <button type="button" class="tab-btn active" data-swap-target="textmath" data-swap-view="text" role="tab" aria-selected="true">Editable Text &amp; Arabic RTL</button>
+                <button type="button" class="tab-btn" data-swap-target="textmath" data-swap-view="math" role="tab" aria-selected="false">LaTeX Math Block</button>
+              </div>
+            </div>
+            <div class="feature-media">
+              <div class="app-frame zoomable" id="textmath-frame" data-lightbox-src="assets/img/text-2400.webp" data-lightbox-caption="Editable Text tool — IBM Plex Sans, handwritten Caveat, and right-to-left IBM Plex Sans Arabic">
+                <div id="textmath-view-text">
+                  <picture>
+                    <source type="image/avif" srcset="assets/img/text-2400.avif">
+                    <source type="image/webp" srcset="assets/img/text-1200.webp 1200w, assets/img/text-2400.webp 2400w" sizes="(max-width: 960px) 96vw, 680px">
+                    <img src="assets/img/text-2400.webp" alt="Pavilion sketch annotated with IBM Plex Sans, handwritten Caveat, and right-to-left Arabic text" width="2400" height="1350" loading="lazy">
+                  </picture>
+                </div>
+                <div id="textmath-view-math" hidden>
+                  <picture>
+                    <source type="image/avif" srcset="assets/img/math-2400.avif">
+                    <source type="image/webp" srcset="assets/img/math-1200.webp 1200w, assets/img/math-2400.webp 2400w" sizes="(max-width: 960px) 96vw, 680px">
+                    <img src="assets/img/math-2400.webp" alt="Pavilion sketch annotated with a Studio Coral LaTeX thermal expansion equation rendered via STIX Two Math" width="2400" height="1350" loading="lazy">
+                  </picture>
+                </div>
+              </div>
+              <div class="media-caption">
+                <span id="textmath-caption">Four bundled studio fonts incl. RTL Arabic</span>
+                <span>Click to inspect</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- 05 · LAYERS -->
+          <article class="feature-row reveal">
+            <div class="feature-text">
+              <div class="feature-num">05 · Layers</div>
+              <h3>Keep every pass separate.</h3>
+              <p>Organize construction geometry, color washes, ink linework, and dimensions on independent layers. Add, rename, reorder, lock, toggle visibility, and dial per-layer opacity without flattening a single stroke.</p>
+            </div>
+            <div class="feature-media">
+              <div class="app-frame zoomable" data-lightbox-src="assets/img/layers-2400.webp" data-lightbox-caption="Layers drawer — Dimensions, Ink Linework, Color &amp; Shade, and Construction">
+                <picture>
+                  <source type="image/avif" srcset="assets/img/layers-2400.avif">
+                  <source type="image/webp" srcset="assets/img/layers-1200.webp 1200w, assets/img/layers-2400.webp 2400w" sizes="(max-width: 960px) 96vw, 680px">
+                  <img src="assets/img/layers-2400.webp" alt="Draft Studio Layers drawer showing four architectural layers with visibility, lock, and opacity controls" width="2400" height="1350" loading="lazy">
+                </picture>
+              </div>
+              <div class="media-caption">
+                <span>Non-destructive layers with per-layer opacity &amp; lock</span>
+                <span>Click to inspect</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- 06 · CANVAS -->
+          <article class="feature-row reverse reveal">
+            <div class="feature-text">
+              <div class="feature-num">06 · Canvas</div>
+              <h3>Start with a line.</h3>
+              <p>Pan and zoom freely across an infinite vector sheet with dot, graph, or isometric grids, snapping, movable drafting guides, and live on-canvas measurements in mm, cm, in, or px.</p>
+              <div class="topbar-ribbon">
+                <picture>
+                  <source type="image/avif" srcset="assets/img/topbar-closeup-2400.avif">
+                  <source type="image/webp" srcset="assets/img/topbar-closeup-1200.webp 1200w, assets/img/topbar-closeup-2400.webp 2400w" sizes="(max-width: 960px) 96vw, 480px">
+                  <img src="assets/img/topbar-closeup-2400.webp" alt="Close-up of the floating top toolbar with Gallery, Zoom, Grid, Snap, Measure, Guide, Import, Export, Layers, and Settings" width="2400" height="138" loading="lazy">
+                </picture>
+              </div>
+            </div>
+            <div class="feature-media">
+              <div class="app-frame zoomable" data-lightbox-src="assets/img/grid-isometric-2400.webp" data-lightbox-caption="Infinite vector canvas with Isometric grid overlay and drafting toolbar">
+                <picture>
+                  <source type="image/avif" srcset="assets/img/grid-isometric-2400.avif">
+                  <source type="image/webp" srcset="assets/img/grid-isometric-1200.webp 1200w, assets/img/grid-isometric-2400.webp 2400w" sizes="(max-width: 960px) 96vw, 680px">
+                  <img src="assets/img/grid-isometric-2400.webp" alt="Pavilion Elevation Study on Paper surface with Isometric drafting grid enabled" width="2400" height="1350" loading="lazy">
+                </picture>
+              </div>
+              <div class="media-caption">
+                <span>Infinite pan/zoom · Dot, Graph &amp; Isometric grids</span>
+                <span>Click to inspect</span>
+              </div>
+            </div>
+          </article>
+
+        </div>
+      </div>
+    </section>
+
+    <!-- FINISHED STUDY + WORKSPACE SETTINGS -->
+    <section class="section section-paper">
+      <div class="container">
+        <div class="section-head centered reveal">
+          <div class="eyebrow">Built for real studies</div>
+          <h2>Start with a line. Finish with a study.</h2>
+          <p>Construction arcs, architectural ink, dimensions, and stable non-overlapping floating panels — all inside a single fast desktop binary.</p>
+        </div>
+
+        <div class="study-tabs reveal">
+          <div class="media-controls" role="tablist" aria-label="Study view">
+            <button type="button" class="tab-btn active" data-swap-target="study" data-swap-view="clean" role="tab" aria-selected="true">Finished Pavilion Study</button>
+            <button type="button" class="tab-btn" data-swap-target="study" data-swap-view="settings" role="tab" aria-selected="false">Workspace &amp; Canvas Settings</button>
+          </div>
+        </div>
+
+        <div class="study-frame-wrap reveal">
+          <div class="app-frame zoomable" id="study-frame" data-lightbox-src="assets/img/pavilion-light-2400.webp" data-lightbox-caption="Finished Pavilion Elevation Study in Light Studio">
+            <div id="study-view-clean">
+              <picture>
+                <source type="image/avif" srcset="assets/img/pavilion-light-2400.avif">
+                <source type="image/webp" srcset="assets/img/pavilion-light-1200.webp 1200w, assets/img/pavilion-light-2400.webp 2400w" sizes="(max-width: 1180px) 96vw, 1132px">
+                <img src="assets/img/pavilion-light-2400.webp" alt="Finished Pavilion Elevation Study in Light Studio" width="2400" height="1350" loading="lazy">
+              </picture>
+            </div>
+            <div id="study-view-settings" hidden>
+              <picture>
+                <source type="image/avif" srcset="assets/img/settings-panel-2400.avif">
+                <source type="image/webp" srcset="assets/img/settings-panel-1200.webp 1200w, assets/img/settings-panel-2400.webp 2400w" sizes="(max-width: 1180px) 96vw, 1132px">
+                <img src="assets/img/settings-panel-2400.webp" alt="Workspace and Canvas settings popover open showing Paper Type, Grid Overlay, Units, and Interface Theme" width="2400" height="1350" loading="lazy">
+              </picture>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TWO STUDIOS — MATCHED BEFORE/AFTER SLIDER -->
+    <section id="studios" class="section section-dark">
+      <div class="container">
+        <div class="section-head centered reveal">
+          <div class="eyebrow">Two studios</div>
+          <h2>Light Studio. Dark Studio.</h2>
+          <p>One sketch, two rooms. Switch the interface theme without touching your drawing, zoom, paper surface, or grid. Drag the divider to compare.</p>
+        </div>
+
+        <div class="compare-wrap reveal">
+          <div
+            class="compare-stage"
+            id="compare-stage"
+            role="slider"
+            tabindex="0"
+            aria-label="Compare Light Studio and Dark Studio interface themes"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="50"
+          >
+            <div class="compare-layer compare-light">
+              <picture>
+                <source type="image/avif" srcset="assets/img/matched-light-2400.avif">
+                <source type="image/webp" srcset="assets/img/matched-light-1200.webp 1200w, assets/img/matched-light-2400.webp 2400w" sizes="(max-width: 1120px) 96vw, 1080px">
+                <img src="assets/img/matched-light-2400.webp" alt="Draft Studio in Light Studio theme on Paper surface with Dot grid" width="2400" height="1350" loading="lazy">
+              </picture>
+            </div>
+
+            <div class="compare-layer compare-dark" id="compare-dark-layer">
+              <picture>
+                <source type="image/avif" srcset="assets/img/matched-dark-2400.avif">
+                <source type="image/webp" srcset="assets/img/matched-dark-1200.webp 1200w, assets/img/matched-dark-2400.webp 2400w" sizes="(max-width: 1120px) 96vw, 1080px">
+                <img src="assets/img/matched-dark-2400.webp" alt="Draft Studio in Dark Studio theme at identical zoom, Paper surface, and Dot grid" width="2400" height="1350" loading="lazy">
+              </picture>
+            </div>
+
+            <span class="compare-label compare-label-left">Light Studio</span>
+            <span class="compare-label compare-label-right">Dark Studio</span>
+
+            <div class="compare-divider" aria-hidden="true"></div>
+            <div class="compare-handle" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M7 6l-4 4 4 4M13 6l4 4-4 4"/>
+              </svg>
+            </div>
+          </div>
+
+          <div class="compare-presets" aria-label="Slider quick positions">
+            <button type="button" class="preset-btn" data-split="15">Mostly Dark</button>
+            <button type="button" class="preset-btn active" data-split="50">50 / 50 Split</button>
+            <button type="button" class="preset-btn" data-split="85">Mostly Light</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- FIVE PAPERS · THREE GRIDS — INTERACTIVE SWITCHER -->
+    <section id="surfaces" class="section">
+      <div class="container">
+        <div class="section-head reveal">
+          <div class="eyebrow">Surfaces &amp; grids</div>
+          <h2>Five papers. Three grids.</h2>
+          <p>Switch between Drafting Paper, White, Kraft, Blueprint, and Darkroom — or overlay a Dot, Graph, or Isometric grid with snapping and live measurements.</p>
+        </div>
+
+        <div class="surface-controls reveal">
+          <div class="swatch-group" role="group" aria-label="Paper surfaces">
+            <span class="group-label">Paper</span>
+            <button type="button" class="paper-btn active" data-surface="surface-paper" data-desc="Drafting Paper (#F5F3EE) · Dot Grid">
+              <span class="paper-chip" style="background:#F5F3EE"></span>Paper
+            </button>
+            <button type="button" class="paper-btn" data-surface="surface-white" data-desc="Pure White (#FCFCFC) · Dot Grid">
+              <span class="paper-chip" style="background:#FCFCFC"></span>White
+            </button>
+            <button type="button" class="paper-btn" data-surface="surface-kraft" data-desc="Kraft Paper (#DCC8AC) · Dot Grid">
+              <span class="paper-chip" style="background:#DCC8AC"></span>Kraft
+            </button>
+            <button type="button" class="paper-btn" data-surface="surface-blueprint" data-desc="Blueprint (#1A385E) · Dark Studio UI">
+              <span class="paper-chip" style="background:#1A385E"></span>Blueprint
+            </button>
+            <button type="button" class="paper-btn" data-surface="surface-darkroom" data-desc="Darkroom (#1B1E23) · Dark Studio UI">
+              <span class="paper-chip" style="background:#1B1E23"></span>Darkroom
+            </button>
+          </div>
+
+          <div class="grid-group" role="group" aria-label="Grid overlays">
+            <span class="group-label">Grid</span>
+            <button type="button" class="grid-btn" data-surface="grid-dot" data-desc="Dot Grid · Paper Surface">Dot</button>
+            <button type="button" class="grid-btn" data-surface="grid-graph" data-desc="Graph Grid · Paper Surface">Graph</button>
+            <button type="button" class="grid-btn" data-surface="grid-isometric" data-desc="Isometric Grid · Paper Surface">Isometric</button>
+          </div>
+        </div>
+
+        <div class="surface-preview-wrap reveal">
+          <div class="app-frame zoomable" id="surface-frame" data-lightbox-src="assets/img/surface-paper-2400.webp" data-lightbox-caption="Drafting Paper (#F5F3EE) · Dot Grid">
+            <picture id="surface-picture">
+              <source id="surface-src-avif" type="image/avif" srcset="assets/img/surface-paper-2400.avif">
+              <source id="surface-src-webp" type="image/webp" srcset="assets/img/surface-paper-1200.webp 1200w, assets/img/surface-paper-2400.webp 2400w" sizes="(max-width: 1180px) 96vw, 1132px">
+              <img id="surface-img" src="assets/img/surface-paper-2400.webp" alt="Pavilion Elevation Study on Drafting Paper surface" width="2400" height="1350" loading="lazy">
+            </picture>
+          </div>
+          <div class="surface-meta-bar">
+            <span id="surface-status">Drafting Paper (#F5F3EE) · Dot Grid</span>
+            <span class="units-pill">Snap to grid · mm · cm · in · px</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- OFFLINE-FIRST -->
+    <section id="offline" class="section section-paper">
+      <div class="container">
+        <div class="section-head reveal">
+          <div class="eyebrow">Offline-first</div>
+          <h2>Your files stay local.</h2>
+          <p>No account, no subscription, and no cloud upload. Every sketch lives locally on your machine in a single readable project file, organized in the built-in Sketch Gallery.</p>
+        </div>
+
+        <div class="split-grid reveal">
+          <div class="info-card">
+            <div>
+              <span class="code-chip">library.draft.json</span>
+              <h3 style="margin-top:16px">One transparent local library</h3>
+              <p>Auto-saved to your OS user data directory with instant manual save (<kbd>Ctrl+S</kbd>) and full undo/redo history while you work.</p>
+              <ul class="fact-list">
+                <li>Switch, duplicate, rename, or start a New Canvas in the Gallery</li>
+                <li>Import PNG, JPEG, and WebP reference images directly onto layers</li>
+                <li>Zero telemetry and zero background cloud sync</li>
+              </ul>
+            </div>
+            <div style="font-size:13.5px;color:var(--text-muted)">
+              Built natively in Rust (<code class="code-chip" style="padding:2px 6px;font-size:12px">eframe</code> / <code class="code-chip" style="padding:2px 6px;font-size:12px">egui</code>) — launches instantaneously.
+            </div>
+          </div>
+
+          <div class="app-frame zoomable" data-lightbox-src="assets/img/gallery-2400.webp" data-lightbox-caption="Sketch Gallery modal — switch between studies or start a New Canvas">
+            <picture>
+              <source type="image/avif" srcset="assets/img/gallery-2400.avif">
+              <source type="image/webp" srcset="assets/img/gallery-1200.webp 1200w, assets/img/gallery-2400.webp 2400w" sizes="(max-width: 960px) 96vw, 560px">
+              <img src="assets/img/gallery-2400.webp" alt="Draft Studio Sketch Gallery modal showing Pavilion Elevation Study, Industrial Lamp, and New Canvas button" width="2400" height="1350" loading="lazy">
+            </picture>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- EXPORT — REAL INTERACTIVE VECTOR SVG PROOF -->
+    <section id="export" class="section">
+      <div class="container">
+        <div class="section-head reveal">
+          <div class="eyebrow">Export</div>
+          <h2>Pure vector out.</h2>
+          <p>Export any sketch directly to clean, standards-compliant SVG (<kbd>Ctrl+E</kbd>). It stays razor-sharp at any magnification and opens straight in browsers, Illustrator, Inkscape, or Figma.</p>
+        </div>
+
+        <div class="svg-inspector reveal">
+          <div class="svg-toolbar">
+            <div class="svg-toolbar-left">
+              <span class="svg-badge">REAL EXPORT · SVG ONLY</span>
+              <span style="font-family:var(--font-mono);font-size:13px;color:var(--text-muted)">sample.svg · 216 KB</span>
+            </div>
+            <div class="svg-toolbar-right" role="group" aria-label="SVG zoom level">
+              <button type="button" class="tab-btn active" data-svg-zoom="1">100%</button>
+              <button type="button" class="tab-btn" data-svg-zoom="2.2">220%</button>
+              <button type="button" class="tab-btn" data-svg-zoom="4">400%</button>
+            </div>
+          </div>
+
+          <div class="svg-viewport">
+            <img id="svg-zoom-img" src="assets/samples/sample.svg" alt="Real exported SVG vector file of the Pavilion Elevation Study from Draft Studio" width="960" height="410">
+          </div>
+
+          <div class="svg-footer">
+            <span>Zoom in to 400% — genuine SVG vector paths exported directly by Draft Studio.</span>
+            <div class="svg-links">
+              <a href="assets/samples/sample.svg" target="_blank" rel="noopener" class="btn btn-secondary btn-sm">Open SVG in new tab</a>
+              <a href="assets/samples/sample.svg" download="pavilion-elevation-study.svg" class="btn btn-primary btn-sm">Download sample.svg</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- GET DRAFT STUDIO — VERIFIED v0.2.1 DOWNLOADS -->
+    <section id="get" class="section section-paper">
+      <div class="container">
+        <div class="section-head centered reveal">
+          <div class="eyebrow">Get Draft Studio · v0.2.1</div>
+          <h2>Free. Open source. Yours.</h2>
+          <p>Prebuilt desktop binaries for Linux, macOS, and Windows from GitHub Releases, licensed under Apache-2.0.</p>
+        </div>
+
+        <div class="platform-grid reveal">
+
+          <!-- Linux -->
+          <article class="platform-card" data-os="linux">
+            <span class="os-badge">Detected OS</span>
+            <h3>Linux</h3>
+            <div class="platform-meta">AppImage · x86_64 · 11.42 MB</div>
+            <a class="btn btn-primary platform-dl" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-linux-x86_64.AppImage">
+              Download AppImage
+            </a>
+            <a class="platform-sha" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-linux-x86_64.AppImage.sha256">
+              SHA-256 checksum
+            </a>
+            <div class="platform-note">
+              Make executable and run: <code>chmod +x Draft-Studio-*.AppImage &amp;&amp; ./Draft-Studio-*.AppImage</code>. Built on Ubuntu 24.04 (X11/Wayland + OpenGL/EGL).
+            </div>
+          </article>
+
+          <!-- macOS -->
+          <article class="platform-card" data-os="macos">
+            <span class="os-badge">Detected OS</span>
+            <h3>macOS</h3>
+            <div class="platform-meta">Universal DMG · arm64 + x86_64 · 20.08 MB</div>
+            <a class="btn btn-primary platform-dl" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-macos-universal.dmg">
+              Download Universal DMG
+            </a>
+            <a class="platform-sha" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-macos-universal.dmg.sha256">
+              SHA-256 checksum
+            </a>
+            <div class="platform-note">
+              Requires <strong>macOS 11.0+</strong>. Ad-hoc signed (not notarized): on first launch, Right-click → <strong>Open</strong>, or System Settings → Privacy &amp; Security → <strong>Open Anyway</strong>, or run <code>xattr -cr "/Applications/Draft Studio.app"</code>.
+            </div>
+          </article>
+
+          <!-- Windows -->
+          <article class="platform-card" data-os="windows">
+            <span class="os-badge">Detected OS</span>
+            <h3>Windows</h3>
+            <div class="platform-meta">Portable ZIP · x86_64 · 10.83 MB</div>
+            <a class="btn btn-primary platform-dl" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-windows-x86_64.zip">
+              Download Portable ZIP
+            </a>
+            <a class="platform-sha" href="https://github.com/MohammedNaser28/draft-studio/releases/download/v0.2.1/Draft-Studio-0.2.1-windows-x86_64.zip.sha256">
+              SHA-256 checksum
+            </a>
+            <div class="platform-note">
+              Unzip and run <code>Draft Studio.exe</code>. Unsigned build: if Windows SmartScreen warns you, click <strong>More info</strong> → <strong>Run anyway</strong>.
+            </div>
+          </article>
+
+        </div>
+
+        <!-- Build from source -->
+        <div id="build-from-source" class="source-box reveal">
+          <div class="source-code-wrap">
+            <div class="source-label-row">
+              <span class="source-label">Or build from source with Rust</span>
+              <button type="button" class="copy-btn" id="copy-source-btn">Copy commands</button>
+            </div>
+            <pre class="terminal-pre" id="source-commands"><span class="prompt">$ </span>git clone https://github.com/MohammedNaser28/draft-studio
+<span class="prompt">$ </span>cd draft-studio
+<span class="prompt">$ </span>cargo run --release</pre>
+          </div>
+          <div class="source-links">
+            <a href="https://github.com/MohammedNaser28/draft-studio" target="_blank" rel="noopener" class="btn btn-secondary btn-sm">Source on GitHub</a>
+            <a href="https://github.com/MohammedNaser28/draft-studio/releases" target="_blank" rel="noopener" class="btn btn-secondary btn-sm">All Releases</a>
+          </div>
+        </div>
+
+        <p class="license-note">
+          Licensed under Apache-2.0. If you use or fork Draft Studio, please keep the <code>NOTICE</code> file and link back to <a href="https://github.com/MohammedNaser28/draft-studio" target="_blank" rel="noopener" style="text-decoration:underline">github.com/MohammedNaser28/draft-studio</a>.
+        </p>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Footer -->
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div class="brand-link" style="font-size:15.5px">
+        <img src="assets/brand/logo.svg" alt="" width="26" height="26" style="width:26px;height:26px;border-radius:7px">
+        <span>Draft Studio</span>
+      </div>
+      <div>Native desktop app · Offline-first · Infinite vector canvas</div>
+      <div class="footer-links">
+        <span>v0.2.1</span>
+        <span>Apache-2.0</span>
+        <a href="https://github.com/MohammedNaser28/draft-studio" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/MohammedNaser28/draft-studio/releases/tag/v0.2.1" target="_blank" rel="noopener">Releases</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Lightbox Modal -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Image preview">
+    <button type="button" class="lightbox-close" id="lightbox-close" aria-label="Close preview">&times;</button>
+    <div class="lightbox-inner">
+      <img id="lightbox-img" src="" alt="">
+      <div class="lightbox-caption" id="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

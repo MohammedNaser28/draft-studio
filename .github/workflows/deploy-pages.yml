@@ -1,0 +1,67 @@
+name: Deploy Landing Page (GitHub Pages)
+
+on:
+  push:
+    branches:
+      - master
+      - main
+    paths:
+      - "docs/**"
+      - ".github/workflows/deploy-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build & Deploy docs/ to GitHub Pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout repository (with LFS for .woff2 fonts)
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Verify static site assets
+        run: |
+          set -euo pipefail
+          test -f docs/index.html
+          test -f docs/.nojekyll
+
+          # Ensure no video files are published to Pages
+          if find docs -type f \( -name '*.mp4' -o -name '*.webm' -o -name '*.mov' \) | grep -q .; then
+            echo "::error::Video files found under docs/; remove them before deploying."
+            exit 1
+          fi
+
+          # Ensure LFS-tracked .woff2 fonts resolved to real binaries (magic header 'wOF2')
+          for f in docs/assets/fonts/*.woff2; do
+            magic="$(head -c 4 "$f")"
+            if [ "$magic" != "wOF2" ]; then
+              echo "::error::$f is not a valid WOFF2 binary (possible unresolved Git LFS pointer)."
+              exit 1
+            fi
+          done
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

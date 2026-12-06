@@ -83,3 +83,7 @@ cargo run --release
 ## Automated Releases
 
 The GitHub Actions workflow builds and tests Draft Studio for both Linux (`AppImage`) and macOS (universal `.dmg`), validates packaging metadata and icons, and uploads build artifacts with checksums. Pushing a version tag (for example `v0.2.0`) automatically publishes both downloads to GitHub Releases. See `CHANGELOG.md` for what's new in v0.2.0.
+
+## License
+
+Apache-2.0. See LICENSE and NOTICE. If you use or fork Draft Studio, please keep the NOTICE file and link back to github.com/MohammedNaser28/draft-studio. The Draft Studio name and logo are not licensed for reuse. Bundled fonts keep their own licences; see THIRD_PARTY.md.
