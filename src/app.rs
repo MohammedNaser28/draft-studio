@@ -51,6 +51,10 @@ use crate::starter::{
     architectural_pavilion_doc, brushes_showcase_doc, handwriting_verification_doc,
     images_showcase_doc, industrial_lamp_doc, shapes_verification_doc,
 };
+use crate::telemetry::{
+    estimate_shared_stroke_cache_bytes, estimate_undo_snapshot_cloned_bytes, CanvasTelemetry,
+    ExternalCounters, FrameSample, MemoryEstimate, TelemetryConfig, TelemetryPanelAction,
+};
 use crate::theme::Theme;
 use crate::ui::{
     draw_bottom_bar, draw_brush_dynamics_popover, draw_color_wheel_popover, draw_gallery_overlay,
@@ -260,6 +264,7 @@ struct LiveEraserSession {
 struct UndoSnapshot {
     layers: Vec<Layer>,
     selected: HashSet<SceneObjectRef>,
+    settings: crate::model::DrawingSettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -463,6 +468,8 @@ pub struct DraftStudioApp {
     scenario_queue: std::collections::VecDeque<ScenarioPanel>,
     /// Cross-platform update system (GitHub Releases; explicit user actions).
     update_manager: crate::update::UpdateManager,
+    /// Opt-in lightweight canvas rendering telemetry (disabled by default).
+    telemetry: CanvasTelemetry,
     /// Math object prepared for scenario panels; math_edit restored when queued.
     pending_scenario_math: Option<u64>,
     screenshot_frames: u32,
@@ -894,11 +901,154 @@ impl DraftStudioApp {
             screenshot_saved: false,
             scenario_queue: std::collections::VecDeque::new(),
             update_manager: crate::update::UpdateManager::new(),
+            telemetry: CanvasTelemetry::default(),
             pending_scenario_math: None,
         };
         // Loaded documents may not carry measured text bounds yet.
         app.refresh_all_text_bounds();
         app
+    }
+
+    /// Apply opt-in telemetry configuration (from CLI flags / environment variables).
+    pub fn configure_telemetry(&mut self, config: TelemetryConfig) {
+        self.telemetry = CanvasTelemetry::new(config);
+    }
+
+    fn collect_telemetry_external_counters(&self) -> ExternalCounters {
+        let mut ext = ExternalCounters::default();
+
+        if let Some(ref gpu) = self.gpu_canvas {
+            if let Ok(guard) = gpu.lock() {
+                let s = &guard.stats;
+                ext.gpu_available = true;
+                ext.gpu_renderer_name = s.renderer_name.clone();
+                ext.gpu_msaa_samples = s.msaa_samples;
+                ext.static_rebuilds_total = s.static_uploads;
+                ext.static_buffer_uploads_total = s.static_buffer_uploads;
+                ext.static_uploaded_vertex_bytes_total = s.static_uploaded_vertex_bytes;
+                ext.static_uploaded_index_bytes_total = s.static_uploaded_index_bytes;
+                ext.dynamic_uploads_total = s.dynamic_uploads;
+                ext.dynamic_buffer_uploads_total = s.dynamic_buffer_uploads;
+                ext.dynamic_uploaded_vertex_bytes_total = s.dynamic_uploaded_vertex_bytes;
+                ext.dynamic_uploaded_index_bytes_total = s.dynamic_uploaded_index_bytes;
+                ext.static_vertex_count = s.static_vertex_count;
+                ext.static_index_count = s.static_index_count;
+                ext.last_frame_stroke_draw_calls = s.last_frame_draw_calls;
+                ext.last_frame_rendered_strokes = s.last_frame_rendered_strokes;
+                ext.last_frame_culled_strokes = s.last_frame_culled_strokes;
+                ext.last_frame_rendered_tris = s.last_frame_rendered_tris;
+                ext.last_frame_active_stroke_tris = s.active_stroke_tris;
+            }
+        }
+
+        if let Some(ref gpu) = self.gpu_images {
+            if let Ok(guard) = gpu.lock() {
+                let s = &guard.stats;
+                ext.gpu_images_available = true;
+                ext.gpu_image_uploads_total = s.texture_uploads;
+                ext.gpu_image_uploaded_bytes_total = s.uploaded_texture_bytes;
+                ext.gpu_image_cache_hits_total = s.texture_cache_hits;
+                ext.gpu_image_evictions_total = s.texture_evictions;
+                ext.gpu_image_live_textures = s.live_textures;
+                ext.gpu_image_live_bytes = s.live_texture_bytes;
+                ext.last_frame_gpu_images = s.last_frame_images;
+                ext.last_frame_gpu_images_culled = s.last_frame_culled;
+                ext.last_frame_gpu_image_draw_calls = s.last_frame_draw_calls;
+                ext.last_frame_gpu_images_skipped_unready = s.last_frame_skipped_unready;
+            }
+        }
+
+        let (cached_verts, cached_idxs) = self.grid_cache.cached_mesh_counts();
+        ext.paper_rebuilds_total = self.grid_cache.rebuild_count;
+        ext.paper_cache_hits_total = self.grid_cache.cache_hit_count;
+        ext.paper_generated_vertices_total = self.grid_cache.total_generated_vertices;
+        ext.paper_generated_indices_total = self.grid_cache.total_generated_indices;
+        ext.paper_cached_vertices = cached_verts;
+        ext.paper_cached_indices = cached_idxs;
+        ext.paper_cached_mesh_bytes = self.grid_cache.cached_mesh_bytes();
+        ext.paper_surface_generations_total = self.grid_cache.surface_cache.generation_count;
+        ext.paper_surface_uploads_total = self.grid_cache.surface_cache.upload_count;
+        ext.paper_surface_texture_bytes = self.grid_cache.surface_cache.texture_memory_bytes();
+
+        ext.text_layout_hits_total = self.text_engine.layout_cache_hits();
+        ext.text_layout_misses_total = self.text_engine.layout_cache_misses();
+        ext.text_layout_clears_total = self.text_engine.layout_cache_clears();
+        ext.text_layout_cache_entries = self.text_engine.layout_cache_len();
+        ext.glyph_rasterized_total = self.text_engine.glyph_atlas.rasterized_glyphs();
+        ext.glyph_cache_hits_total = self.text_engine.glyph_atlas.glyph_cache_hits();
+        ext.glyph_atlas_uploads_total = self.text_engine.glyph_atlas.upload_count();
+        ext.glyph_atlas_uploaded_bytes_total = self.text_engine.glyph_atlas.uploaded_bytes();
+        ext.glyph_atlas_grows_total = self.text_engine.glyph_atlas.atlas_grows();
+        ext.glyph_atlas_placements = self.text_engine.glyph_atlas.placements_len();
+        ext.glyph_atlas_width = self.text_engine.glyph_atlas.width();
+        ext.glyph_atlas_height = self.text_engine.glyph_atlas.height();
+        ext.glyph_atlas_cpu_bytes = self.text_engine.glyph_atlas.cpu_buffer_bytes();
+
+        ext
+    }
+
+    /// Estimate CPU and GPU-side retained memory (invoked ONLY once per telemetry interval rollover).
+    fn estimate_telemetry_memory(&self, ext: &ExternalCounters) -> MemoryEstimate {
+        let gpu_static_stroke_bytes = (ext.static_vertex_count as u64)
+            .saturating_mul(std::mem::size_of::<crate::gpu_canvas::GpuStrokeVertex>() as u64)
+            .saturating_add(
+                (ext.static_index_count as u64).saturating_mul(std::mem::size_of::<u32>() as u64),
+            );
+
+        let cpu_image_texture_bytes: u64 = self
+            .image_textures
+            .values()
+            .map(|h| {
+                let sz = h.size();
+                (sz[0] as u64)
+                    .saturating_mul(sz[1] as u64)
+                    .saturating_mul(4)
+            })
+            .sum();
+
+        let mut doc_image_decoded_bytes = 0u64;
+        let mut doc_image_encoded_bytes = 0u64;
+        for asset in self.doc().assets.assets.values() {
+            doc_image_encoded_bytes =
+                doc_image_encoded_bytes.saturating_add(asset.encoded.len() as u64);
+            if let Some(d) = asset.decoded() {
+                doc_image_decoded_bytes =
+                    doc_image_decoded_bytes.saturating_add(d.rgba.len() as u64);
+            }
+        }
+
+        let undo_redo_cloned_bytes: u64 = self
+            .undo_stack
+            .iter()
+            .chain(self.redo_stack.iter())
+            .map(|snap| {
+                estimate_undo_snapshot_cloned_bytes(&snap.layers, &snap.selected, &snap.settings)
+            })
+            .sum();
+
+        let doc_shared_stroke_cache_bytes = estimate_shared_stroke_cache_bytes(&self.doc().layers);
+
+        let text_atlas_gpu_est_bytes = if ext.glyph_atlas_uploads_total > 0 {
+            ext.glyph_atlas_cpu_bytes as u64
+        } else {
+            0
+        };
+
+        MemoryEstimate {
+            gpu_static_stroke_bytes,
+            gpu_image_texture_bytes: ext.gpu_image_live_bytes,
+            cpu_image_texture_bytes,
+            doc_image_decoded_bytes,
+            doc_image_encoded_bytes,
+            paper_mesh_cpu_bytes: ext.paper_cached_mesh_bytes as u64,
+            paper_surface_texture_bytes: ext.paper_surface_texture_bytes as u64,
+            text_atlas_cpu_bytes: ext.glyph_atlas_cpu_bytes as u64,
+            text_atlas_gpu_est_bytes,
+            undo_redo_cloned_bytes,
+            doc_shared_stroke_cache_bytes,
+            undo_depth: self.undo_stack.len(),
+            redo_depth: self.redo_stack.len(),
+        }
     }
 
     /// Screenshot-only ordered scenario (Phase E verification; not a user feature).
@@ -1111,10 +1261,21 @@ impl DraftStudioApp {
     fn push_undo(&mut self) {
         // Taking a snapshot does not change the document yet; do not invalidate stroke geometry.
         self.mark_visual_dirty();
+        let t0 = self.telemetry.is_recording().then(Instant::now);
         let snapshot = UndoSnapshot {
             layers: self.doc().layers.clone(),
             selected: self.selected_objects.clone(),
+            settings: self.doc().settings.clone(),
         };
+        if let Some(t0) = t0 {
+            let dur_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let cloned_bytes = estimate_undo_snapshot_cloned_bytes(
+                &snapshot.layers,
+                &snapshot.selected,
+                &snapshot.settings,
+            );
+            self.telemetry.record_undo_snapshot(dur_ms, cloned_bytes);
+        }
         self.undo_stack.push(snapshot);
         if self.undo_stack.len() > 60 {
             self.undo_stack.remove(0);
@@ -1128,9 +1289,11 @@ impl DraftStudioApp {
             self.mark_scene_dirty();
             let cur_layers = std::mem::replace(&mut self.doc_mut().layers, prev.layers);
             let cur_selected = std::mem::replace(&mut self.selected_objects, prev.selected);
+            let cur_settings = std::mem::replace(&mut self.doc_mut().settings, prev.settings);
             self.redo_stack.push(UndoSnapshot {
                 layers: cur_layers,
                 selected: cur_selected,
+                settings: cur_settings,
             });
             let max_idx = self.doc().layers.len().saturating_sub(1);
             if self.doc().active_layer > max_idx {
@@ -1151,9 +1314,11 @@ impl DraftStudioApp {
             self.mark_scene_dirty();
             let cur_layers = std::mem::replace(&mut self.doc_mut().layers, next.layers);
             let cur_selected = std::mem::replace(&mut self.selected_objects, next.selected);
+            let cur_settings = std::mem::replace(&mut self.doc_mut().settings, next.settings);
             self.undo_stack.push(UndoSnapshot {
                 layers: cur_layers,
                 selected: cur_selected,
+                settings: cur_settings,
             });
             let max_idx = self.doc().layers.len().saturating_sub(1);
             if self.doc().active_layer > max_idx {
@@ -1320,7 +1485,18 @@ impl DraftStudioApp {
 
     /// Ensure decoded pixel buffers and (for the CPU path) egui textures exist for every image
     /// referenced by a visible layer. Runs once per frame before painting.
-    fn prepare_image_assets(&mut self, ctx: &Context) {
+    ///
+    /// When `record_stats` is `true`, returns `Some((cpu_ms, decodes, cpu_uploads, cpu_upload_bytes))`.
+    fn prepare_image_assets(
+        &mut self,
+        ctx: &Context,
+        record_stats: bool,
+    ) -> Option<(f32, u32, u32, u64)> {
+        let t0 = record_stats.then(Instant::now);
+        let mut decodes = 0u32;
+        let mut cpu_uploads = 0u32;
+        let mut cpu_upload_bytes = 0u64;
+
         let mut live: Vec<(u64, u64)> = Vec::new();
         for layer in &self.doc().layers {
             if !layer.visible {
@@ -1340,13 +1516,21 @@ impl DraftStudioApp {
             let decoded = {
                 let doc = &mut self.docs[self.active_doc];
                 match doc.assets.get_mut(asset_id) {
-                    Some(asset) => match asset.ensure_decoded() {
-                        Ok(d) => Some(Arc::clone(d)),
-                        Err(e) => {
-                            eprintln!("image asset {asset_id} decode failed: {e}");
-                            None
+                    Some(asset) => {
+                        let was_undecoded = record_stats && asset.decoded().is_none();
+                        match asset.ensure_decoded() {
+                            Ok(d) => {
+                                if was_undecoded {
+                                    decodes = decodes.saturating_add(1);
+                                }
+                                Some(Arc::clone(d))
+                            }
+                            Err(e) => {
+                                eprintln!("image asset {asset_id} decode failed: {e}");
+                                None
+                            }
                         }
-                    },
+                    }
                     None => None,
                 }
             };
@@ -1367,6 +1551,10 @@ impl DraftStudioApp {
                     color,
                     egui::TextureOptions::LINEAR,
                 );
+                if record_stats {
+                    cpu_uploads = cpu_uploads.saturating_add(1);
+                    cpu_upload_bytes = cpu_upload_bytes.saturating_add(decoded.rgba.len() as u64);
+                }
                 self.image_textures.insert(key, handle);
             }
         }
@@ -1378,6 +1566,15 @@ impl DraftStudioApp {
                 .collect();
             self.image_textures.retain(|key, _| live_keys.contains(key));
         }
+
+        t0.map(|start| {
+            (
+                start.elapsed().as_secs_f32() * 1000.0,
+                decodes,
+                cpu_uploads,
+                cpu_upload_bytes,
+            )
+        })
     }
 
     /// World-space anchor for newly imported images: cursor when over the canvas, else viewport
@@ -2217,6 +2414,7 @@ impl DraftStudioApp {
         }
         let mut finish_poly = false;
         let mut cancel_poly = false;
+        let mut toggle_telemetry = false;
         let mut nudge_delta = Vec2::ZERO;
         let mut cycle_vertex: i32 = 0;
         let mut saw_clipboard_event = false;
@@ -2312,6 +2510,10 @@ impl DraftStudioApp {
             }
             if ctrl && i.key_pressed(Key::I) {
                 actions.push(UiAction::ImportImage);
+            }
+
+            if !ctrl && !alt && i.key_pressed(Key::F3) {
+                toggle_telemetry = true;
             }
 
             if !ctrl {
@@ -2441,6 +2643,9 @@ impl DraftStudioApp {
             }
         });
 
+        if toggle_telemetry {
+            self.telemetry.toggle_panel();
+        }
         if finish_poly {
             self.commit_active_polyline();
         } else if cancel_poly {
@@ -2853,11 +3058,12 @@ impl DraftStudioApp {
                 }
                 UiAction::ToggleGrid => {
                     let g = self.doc().settings.grid;
-                    self.doc_mut().settings.grid = if g == GridType::None {
+                    let next = if g == GridType::None {
                         GridType::Dot
                     } else {
                         GridType::None
                     };
+                    self.doc_mut().settings.set_legacy_grid(next);
                 }
                 UiAction::ToggleSnap => {
                     self.doc_mut().settings.snap_to_grid = !self.doc().settings.snap_to_grid;
@@ -3596,10 +3802,60 @@ impl DraftStudioApp {
                 UiAction::PolylineAddVertex => self.polyline_add_vertex(),
                 UiAction::PolylineRemoveSelectedVertex => self.polyline_remove_selected_vertex(),
                 UiAction::SetPaper(p) => {
-                    self.doc_mut().settings.paper = p;
+                    self.mutate_paper_settings(|s| s.set_legacy_paper(p));
+                }
+                UiAction::ApplyPaperPreset(id) => {
+                    // Preserve custom modifications if the already-active preset card is re-clicked;
+                    // resetting a modified preset goes through the explicit `ResetPaperPreset` action.
+                    if self.doc().settings.paper_config.preset != Some(id) {
+                        self.mutate_paper_settings(|s| s.apply_preset(id));
+                    }
+                }
+                UiAction::ResetPaperPreset => {
+                    self.mutate_paper_settings(|s| {
+                        s.reset_to_preset();
+                    });
+                }
+                UiAction::SetPaperBaseColor(color) => {
+                    self.mutate_paper_settings(|s| s.set_paper_base_color(color));
+                }
+                UiAction::SetPaperTexture(texture) => {
+                    self.mutate_paper_settings(|s| s.set_paper_texture(texture));
+                }
+                UiAction::SetGrainIntensity {
+                    intensity,
+                    continuous,
+                } => {
+                    let mut next = self.doc().settings.clone();
+                    next.set_grain_intensity(intensity);
+                    if next != self.doc().settings {
+                        self.ensure_param_undo(continuous);
+                        self.doc_mut().settings = next;
+                    }
+                }
+                UiAction::SetPaperPattern(choice) => {
+                    self.mutate_paper_settings(|s| s.set_paper_pattern_choice(choice));
+                }
+                UiAction::SetPaperMargin(mode) => {
+                    self.mutate_paper_settings(|s| s.set_notebook_margin_mode(mode));
+                }
+                UiAction::SetPaperMarginPosition(pos) => {
+                    self.mutate_paper_settings(|s| s.set_notebook_margin_position(pos));
+                }
+                UiAction::SetWritingDirection(dir) => {
+                    self.mutate_paper_settings(|s| s.set_writing_direction(dir));
                 }
                 UiAction::SetGrid(g) => {
-                    self.doc_mut().settings.grid = g;
+                    self.mutate_paper_settings(|s| s.set_legacy_grid(g));
+                }
+                UiAction::SetGridSpacing(spacing) => {
+                    let mut next = self.doc().settings.clone();
+                    next.set_grid_spacing(spacing);
+                    if next != self.doc().settings {
+                        let continuous = ctx.input(|i| i.pointer.primary_down());
+                        self.ensure_param_undo(continuous);
+                        self.doc_mut().settings = next;
+                    }
                 }
                 UiAction::SetUnit(u) => {
                     self.doc_mut().settings.unit = u;
@@ -3626,6 +3882,17 @@ impl DraftStudioApp {
                     self.ui_theme = t;
                 }
             }
+        }
+    }
+
+    /// Apply a discrete paper-settings mutation, pushing a single undo snapshot only if the
+    /// document's `DrawingSettings` actually changed.
+    fn mutate_paper_settings(&mut self, mutate: impl FnOnce(&mut crate::model::DrawingSettings)) {
+        let mut next = self.doc().settings.clone();
+        mutate(&mut next);
+        if next != self.doc().settings {
+            self.push_undo();
+            self.doc_mut().settings = next;
         }
     }
 
@@ -4608,6 +4875,100 @@ impl DraftStudioApp {
         self.refresh_text_bounds_for(state.layer_idx, state.text_id);
         // Text content is visual-only: unchanged stroke geometry must stay resident on the GPU.
         self.mark_visual_dirty();
+    }
+
+    /// Layout all visible text objects across visible layers, ensure all their glyphs are
+    /// resident in the glyph atlas, and sync the atlas GPU texture ONCE before emitting any
+    /// text meshes for the frame.
+    ///
+    /// Doing this up front guarantees that an atlas grow or 4096x4096 reclaim triggered by a
+    /// later text object can never invalidate UVs or wipe pixels of earlier text meshes in
+    /// the same frame.
+    fn prepare_visible_text_layouts(
+        &mut self,
+        ctx: &egui::Context,
+        cam: &crate::model::Camera,
+        world_view: Rect,
+        editing_text: Option<(usize, u64)>,
+    ) -> (
+        HashMap<(usize, u64), crate::text::TextLayoutResult>,
+        Option<egui::TextureId>,
+        u32,
+        u32,
+    ) {
+        let mut prepared: HashMap<(usize, u64), crate::text::TextLayoutResult> = HashMap::new();
+        let mut visible_count = 0u32;
+        let mut culled_count = 0u32;
+
+        for (layer_idx, layer) in self.docs[self.active_doc].layers.iter().enumerate() {
+            if !layer.visible || layer.texts.is_empty() {
+                continue;
+            }
+            if layer.has_custom_z_order() {
+                for &obj_ref in &layer.z_order {
+                    let SceneObjectRef::Text(text_id) = obj_ref else {
+                        continue;
+                    };
+                    let Some(text_idx) = self.layer_object_index(layer_idx, obj_ref, layer) else {
+                        continue;
+                    };
+                    let text_obj = &layer.texts[text_idx];
+                    let is_sel = self.selected_objects.contains(&obj_ref);
+                    let must_draw = is_sel
+                        || self.hovered_object == Some(obj_ref)
+                        || editing_text == Some((layer_idx, text_id));
+                    if !must_draw && !world_view.intersects(text_obj.cull_bounds()) {
+                        culled_count = culled_count.saturating_add(1);
+                        continue;
+                    }
+                    visible_count = visible_count.saturating_add(1);
+                    let max_w = if matches!(text_obj.box_mode, crate::model::TextBoxMode::Bounded) {
+                        Some(text_obj.box_width.max(20.0) * cam.zoom)
+                    } else {
+                        None
+                    };
+                    let mut style = text_obj.typography.clone();
+                    style.font_size_px = (style.font_size_px * cam.zoom).max(1.0);
+                    let layout = self
+                        .text_engine
+                        .layout_text(&text_obj.plain_text(), &style, max_w);
+                    prepared.insert((layer_idx, text_id), layout);
+                }
+            } else {
+                for text_obj in &layer.texts {
+                    let obj_ref = SceneObjectRef::Text(text_obj.id);
+                    let is_sel = self.selected_objects.contains(&obj_ref);
+                    let must_draw = is_sel
+                        || self.hovered_object == Some(obj_ref)
+                        || editing_text == Some((layer_idx, text_obj.id));
+                    if !must_draw && !world_view.intersects(text_obj.cull_bounds()) {
+                        culled_count = culled_count.saturating_add(1);
+                        continue;
+                    }
+                    visible_count = visible_count.saturating_add(1);
+                    let max_w = if matches!(text_obj.box_mode, crate::model::TextBoxMode::Bounded) {
+                        Some(text_obj.box_width.max(20.0) * cam.zoom)
+                    } else {
+                        None
+                    };
+                    let mut style = text_obj.typography.clone();
+                    style.font_size_px = (style.font_size_px * cam.zoom).max(1.0);
+                    let layout = self
+                        .text_engine
+                        .layout_text(&text_obj.plain_text(), &style, max_w);
+                    prepared.insert((layer_idx, text_obj.id), layout);
+                }
+            }
+        }
+
+        let tex_id = if !prepared.is_empty() {
+            self.text_engine.ensure_layouts_glyphs(prepared.values());
+            Some(self.text_engine.glyph_atlas.sync_egui_texture(ctx).id())
+        } else {
+            None
+        };
+
+        (prepared, tex_id, visible_count, culled_count)
     }
 
     /// Measure a text object with its real cosmic layout at zoom 1.0.
@@ -7573,6 +7934,13 @@ impl eframe::App for DraftStudioApp {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let telemetry_frame_start = self.telemetry.begin_frame();
+        let diag = telemetry_frame_start.is_some();
+        let mut telemetry_sample = FrameSample::default();
+        if let Some((_, dt_ms)) = telemetry_frame_start {
+            telemetry_sample.frame_dt_ms = dt_ms;
+        }
+
         // Drain update-system background messages (never blocks UI).
         self.update_manager.poll(ctx);
 
@@ -7642,9 +8010,14 @@ impl eframe::App for DraftStudioApp {
 
                 self.handle_canvas_interaction(ctx, &response, rect);
 
+                let canvas_t0 = diag.then(Instant::now);
                 let painter = ui.painter_at(rect);
+                let paper_t0 = diag.then(Instant::now);
                 self.grid_cache
                     .draw(&painter, rect, &self.docs[self.active_doc]);
+                if let Some(t0) = paper_t0 {
+                    telemetry_sample.paper_cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                }
 
                 // Ensure every visible GPU-mesh stroke has a valid cache (at any zoom) and lazily
                 // upgrade visible strokes' curve/cap tessellation tier when zoomed in past 1.75x.
@@ -7672,7 +8045,9 @@ impl eframe::App for DraftStudioApp {
                     && self.eraser_session.is_none()
                     && self.last_lod_scan_key != lod_key
                 {
+                    let lod_t0 = diag.then(Instant::now);
                     let mut upgraded_any = false;
+                    let mut upgraded_count = 0u32;
                     for layer in &mut self.docs[self.active_doc].layers {
                         if !layer.visible {
                             continue;
@@ -7696,6 +8071,7 @@ impl eframe::App for DraftStudioApp {
                             }
                             if ensure_stroke_zoom_lod(stroke, cam.zoom) {
                                 upgraded_any = true;
+                                upgraded_count = upgraded_count.saturating_add(1);
                             }
                         }
                     }
@@ -7707,13 +8083,23 @@ impl eframe::App for DraftStudioApp {
                     } else {
                         self.last_lod_scan_key = lod_key;
                     }
+                    if let Some(t0) = lod_t0 {
+                        telemetry_sample.stroke_lod_cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        telemetry_sample.stroke_lod_upgrades = upgraded_count;
+                    }
                 }
 
                 // Sync GPU-resident static VBO/EBO ONLY if committed stroke geometry changed.
                 if let (Some(ref gpu), Some(ref gl)) = (&self.gpu_canvas, &self.gl) {
+                    let sync_t0 = diag.then(Instant::now);
+                    let mut rebuilt = false;
                     if let Ok(mut guard) = gpu.lock() {
-                        guard.sync_document(gl, self.doc(), self.stroke_revision);
+                        rebuilt = guard.sync_document(gl, self.doc(), self.stroke_revision);
                         guard.begin_frame_stats();
+                    }
+                    if let Some(t0) = sync_t0 {
+                        telemetry_sample.static_sync_cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        telemetry_sample.static_sync_rebuilt = rebuilt;
                     }
                 }
 
@@ -7723,7 +8109,14 @@ impl eframe::App for DraftStudioApp {
                         guard.begin_frame();
                     }
                 }
-                self.prepare_image_assets(ctx);
+                if let Some((prep_ms, decodes, cpu_uploads, cpu_bytes)) =
+                    self.prepare_image_assets(ctx, diag)
+                {
+                    telemetry_sample.image_prep_cpu_ms = prep_ms;
+                    telemetry_sample.image_decodes = decodes;
+                    telemetry_sample.cpu_image_uploads = cpu_uploads;
+                    telemetry_sample.cpu_image_upload_bytes = cpu_bytes;
+                }
 
                 // Refresh O(1) per-layer non-GPU flag cache only when stroke membership changed.
                 if self.layer_run_cache_rev != self.stroke_revision {
@@ -7741,6 +8134,19 @@ impl eframe::App for DraftStudioApp {
                     .text_edit
                     .as_ref()
                     .map(|state| (state.layer_idx, state.text_id));
+
+                // Prepare all visible text layouts and sync the glyph atlas once before emitting
+                // any text meshes in the layer loop below.
+                let txt_t0 = diag.then(Instant::now);
+                let (prepared_text_layouts, text_atlas_tex_id, visible_texts, culled_texts) =
+                    self.prepare_visible_text_layouts(ctx, &cam, world_view, editing_text);
+                if let Some(t0) = txt_t0 {
+                    telemetry_sample.visible_texts = visible_texts;
+                    telemetry_sample.culled_texts = culled_texts;
+                    telemetry_sample.text_layout_glyph_cpu_ms +=
+                        t0.elapsed().as_secs_f32() * 1000.0;
+                }
+                let glyph_atlas_gen_at_paint = self.text_engine.glyph_atlas.generation();
 
                 // Draw all visible layers bottom-to-top, preserving exact interleaved z-order.
                 let check_overlays =
@@ -7787,6 +8193,8 @@ impl eframe::App for DraftStudioApp {
                                                 }
                                                 if !frags.is_empty() {
                                                     // Render fragments in-place to preserve z-order.
+                                                    let dyn_t0 = diag.then(Instant::now);
+                                                    let frag_count = frags.len() as u32;
                                                     let frag_owned: Vec<Stroke> = frags.into_iter().cloned().collect();
                                                     if let Some(ref gpu) = self.gpu_canvas {
                                                         if let Some(cb) = GpuCanvasRenderer::build_dynamic_strokes_callback(
@@ -7802,6 +8210,10 @@ impl eframe::App for DraftStudioApp {
                                                         }
                                                     } else {
                                                         draw_stroke_run_batched(&painter, &frag_owned, layer.opacity, &cam, rect);
+                                                    }
+                                                    if let Some(t0) = dyn_t0 {
+                                                        telemetry_sample.dynamic_stroke_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
+                                                        telemetry_sample.eraser_fragments_drawn = telemetry_sample.eraser_fragments_drawn.saturating_add(frag_count);
                                                     }
                                                 }
                                             }
@@ -7849,6 +8261,7 @@ impl eframe::App for DraftStudioApp {
                                             }
                                         }
                                         if !run_indices.is_empty() {
+                                            let st_t0 = diag.then(Instant::now);
                                             let range = *run_indices.first().unwrap()..(*run_indices.last().unwrap() + 1);
                                             if let Some(ref gpu) = self.gpu_canvas {
                                                 if let Some(cb) = GpuCanvasRenderer::build_layer_run_paint_callback(gpu, layer_idx, range.clone(), cam, rect) {
@@ -7857,10 +8270,14 @@ impl eframe::App for DraftStudioApp {
                                             } else {
                                                 draw_stroke_run_batched(&painter, &layer.strokes[range], layer.opacity, &cam, rect);
                                             }
+                                            if let Some(t0) = st_t0 {
+                                                telemetry_sample.static_stroke_submit_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
+                                            }
                                         } else {
                                             i = run_start_z + 1;
                                         }
                                     } else {
+                                        let st_t0 = diag.then(Instant::now);
                                         let stroke = &layer.strokes[s_idx];
                                         let r = SceneObjectRef::Stroke(stroke.id);
                                         if self.hovered_object == Some(r) {
@@ -7868,6 +8285,9 @@ impl eframe::App for DraftStudioApp {
                                         }
                                         let is_sel = self.selected_objects.contains(&r);
                                         draw_stroke(&painter, stroke, layer.opacity, &cam, rect, is_sel);
+                                        if let Some(t0) = st_t0 {
+                                            telemetry_sample.static_stroke_submit_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
+                                        }
                                         i += 1;
                                     }
                                 }
@@ -7883,6 +8303,7 @@ impl eframe::App for DraftStudioApp {
                                             .and_then(|s| s.tombstoned_shapes.get(sh_idx).copied())
                                             .unwrap_or(false);
                                     if !is_tombstoned {
+                                        let sh_t0 = diag.then(Instant::now);
                                         let shape = &layer.shapes[sh_idx];
                                         let r = SceneObjectRef::Shape(shape.id);
                                         if self.hovered_object == Some(r) {
@@ -7890,6 +8311,10 @@ impl eframe::App for DraftStudioApp {
                                         }
                                         let is_sel = self.selected_objects.contains(&r);
                                         draw_shape(&painter, shape, layer.opacity, &cam, rect, is_sel);
+                                        if let Some(t0) = sh_t0 {
+                                            telemetry_sample.shape_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
+                                            telemetry_sample.visible_shapes = telemetry_sample.visible_shapes.saturating_add(1);
+                                        }
                                     }
                                     i += 1;
                                 }
@@ -7906,11 +8331,15 @@ impl eframe::App for DraftStudioApp {
                                     let tex = key.and_then(|k| self.image_textures.get(&k));
                                     let uv0 = Pos2::new(image.crop.x, image.crop.y);
                                     let uv1 = Pos2::new(image.crop.x + image.crop.w, image.crop.y + image.crop.h);
+                                    let img_t0 = diag.then(Instant::now);
                                     if editing {
                                         let full_q = image.world_quad_full(asset);
                                         draw_image_cpu(&painter, full_q, tex, Pos2::ZERO, Pos2::new(1.0, 1.0), Color32::from_white_alpha(255), &cam, rect, layer.opacity * 0.30);
                                         let crop_q = image.world_quad(asset);
                                         draw_image_cpu(&painter, crop_q, tex, uv0, uv1, Color32::WHITE, &cam, rect, image.opacity * layer.opacity);
+                                        if diag {
+                                            telemetry_sample.visible_cpu_images = telemetry_sample.visible_cpu_images.saturating_add(1);
+                                        }
                                     } else if self.gpu_images.is_some() && self.crop_edit.is_none() {
                                         if let Some(ref gpu) = self.gpu_images {
                                             if let Some(cb) = GpuImageRenderer::build_image_indices_callback(gpu, layer_idx, &[img_idx], &self.docs[self.active_doc], cam, rect) {
@@ -7919,10 +8348,16 @@ impl eframe::App for DraftStudioApp {
                                         }
                                     } else {
                                         draw_image_cpu(&painter, image.world_quad(asset), tex, uv0, uv1, Color32::WHITE, &cam, rect, image.opacity * layer.opacity);
+                                        if diag {
+                                            telemetry_sample.visible_cpu_images = telemetry_sample.visible_cpu_images.saturating_add(1);
+                                        }
                                         if self.hovered_object == Some(SceneObjectRef::Image(image.id)) {
                                             let q = crate::canvas::image_quad_screen(image.world_quad(asset), &cam, rect);
                                             painter.add(egui::Shape::closed_line(q.to_vec(), EguiStroke::new(1.3_f32, theme.accent)));
                                         }
+                                    }
+                                    if let Some(t0) = img_t0 {
+                                        telemetry_sample.image_submit_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
                                     }
                                     i += 1;
                                 }
@@ -7931,44 +8366,32 @@ impl eframe::App for DraftStudioApp {
                                         i += 1;
                                         continue;
                                     };
-                                    // Cull before shaping: off-screen text costs zero layout work.
-                                    // The actively edited, selected, or hovered object is never culled.
-                                    let is_sel = self.selected_objects.contains(&SceneObjectRef::Text(text_id));
-                                    let must_draw = is_sel
-                                        || self.hovered_object == Some(SceneObjectRef::Text(text_id))
-                                        || editing_text == Some((layer_idx, text_id));
-                                    if !must_draw
-                                        && !world_view.intersects(layer.texts[text_idx].cull_bounds())
-                                    {
+                                    let Some(layout) = prepared_text_layouts.get(&(layer_idx, text_id)) else {
                                         i += 1;
                                         continue;
-                                    }
-                                    let text_obj = layer.texts[text_idx].clone();
+                                    };
+                                    let is_sel = self.selected_objects.contains(&SceneObjectRef::Text(text_id));
+                                    let text_obj = &layer.texts[text_idx];
                                     if self.hovered_object == Some(SceneObjectRef::Text(text_id)) {
                                         let wb = text_obj.world_bounds();
                                         let smin = world_to_screen(wb.min, &cam, rect);
                                         let smax = world_to_screen(wb.max, &cam, rect);
-                                        painter.rect_stroke(Rect::from_min_max(smin, smax), 0.0, EguiStroke::new(1.0, theme.accent), egui::StrokeKind::Outside);
+                                        painter.rect_stroke(Rect::from_min_max(smin, smax), 0.0, EguiStroke::new(1.0_f32, theme.accent), egui::StrokeKind::Outside);
                                     }
-                                    let origin_world = text_obj.transform.pos();
-                                    let origin_screen = world_to_screen(origin_world, &cam, rect);
-                                    let max_w = if matches!(text_obj.box_mode, crate::model::TextBoxMode::Bounded) {
-                                        Some(text_obj.box_width.max(20.0) * cam.zoom)
-                                    } else {
-                                        None
-                                    };
-                                    let mut style = text_obj.typography.clone();
-                                    style.font_size_px = (style.font_size_px * cam.zoom).max(1.0);
-                                    let layout = self.text_engine.layout_text(&text_obj.plain_text(), &style, max_w);
-                                    self.text_engine.ensure_layout_glyphs(&layout);
-                                    let tex_id = self.text_engine.glyph_atlas.sync_egui_texture(ctx).id();
+                                    let origin_screen = world_to_screen(text_obj.transform.pos(), &cam, rect);
                                     let base_col = Color32::from_rgba_unmultiplied(text_obj.color[0], text_obj.color[1], text_obj.color[2], ((text_obj.opacity * layer.opacity).clamp(0.0, 1.0) * 255.0) as u8);
-                                    crate::text::paint_text_layout(&painter, &layout, &self.text_engine.glyph_atlas, tex_id, origin_screen, base_col);
+                                    if let Some(tex_id) = text_atlas_tex_id {
+                                        let mesh_t0 = diag.then(Instant::now);
+                                        crate::text::paint_text_layout(&painter, layout, &self.text_engine.glyph_atlas, tex_id, origin_screen, base_col);
+                                        if let Some(t0) = mesh_t0 {
+                                            telemetry_sample.text_mesh_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
+                                        }
+                                    }
                                     if is_sel {
                                         let wb = text_obj.world_bounds();
                                         let smin = world_to_screen(wb.min, &cam, rect);
                                         let smax = world_to_screen(wb.max, &cam, rect);
-                                        painter.rect_stroke(Rect::from_min_max(smin, smax), 0.0, EguiStroke::new(1.5, theme.accent), egui::StrokeKind::Outside);
+                                        painter.rect_stroke(Rect::from_min_max(smin, smax), 0.0, EguiStroke::new(1.5_f32, theme.accent), egui::StrokeKind::Outside);
                                     }
                                     i += 1;
                                 }
@@ -7998,9 +8421,22 @@ impl eframe::App for DraftStudioApp {
                                         }
                                         i += 1; continue;
                                     }
-                                    match crate::math_poc::layout_latex(latex_preview, display, base_col) {
+                                    if diag {
+                                        telemetry_sample.visible_maths = telemetry_sample.visible_maths.saturating_add(1);
+                                        telemetry_sample.math_layout_calls = telemetry_sample.math_layout_calls.saturating_add(1);
+                                    }
+                                    let math_l_t0 = diag.then(Instant::now);
+                                    let math_layout_res = crate::math_poc::layout_latex(latex_preview, display, base_col);
+                                    if let Some(t0) = math_l_t0 {
+                                        telemetry_sample.math_layout_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
+                                    }
+                                    match math_layout_res {
                                         Ok(dl) => {
+                                            let math_r_t0 = diag.then(Instant::now);
                                             crate::math_poc::render_drawlist(&painter, &dl, origin_screen, px_per_em);
+                                            if let Some(t0) = math_r_t0 {
+                                                telemetry_sample.math_render_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
+                                            }
                                             let b = dl.bounds_em;
                                             let min = world_to_screen(math_obj.transform.local_to_world(Pos2::new(b.min_x * 48.0, -b.max_y * 48.0)), &cam, rect);
                                             let max = world_to_screen(math_obj.transform.local_to_world(Pos2::new(b.max_x * 48.0, -b.min_y * 48.0)), &cam, rect);
@@ -8031,6 +8467,7 @@ impl eframe::App for DraftStudioApp {
                         // Fast O(1) path: pure GPU-mesh layer without selection overlays submits in a
                         // single call (zero per-stroke loop in app.rs during drawing & erasing!).
                         if !has_non_gpu && !check_overlays && self.gpu_canvas.is_some() {
+                            let st_t0 = diag.then(Instant::now);
                             if let Some(ref gpu) = self.gpu_canvas {
                                 if let Some(cb) = GpuCanvasRenderer::build_layer_run_paint_callback(
                                     gpu,
@@ -8042,7 +8479,11 @@ impl eframe::App for DraftStudioApp {
                                     painter.add(cb);
                                 }
                             }
+                            if let Some(t0) = st_t0 {
+                                telemetry_sample.static_stroke_submit_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
+                            }
                         } else {
+                            let st_t0 = diag.then(Instant::now);
                             let mut i = 0usize;
                             while i < n_strokes {
                                 if is_gpu_mesh_stroke(layer.strokes[i].tool) {
@@ -8136,6 +8577,9 @@ impl eframe::App for DraftStudioApp {
                                     i += 1;
                                 }
                             }
+                            if let Some(t0) = st_t0 {
+                                telemetry_sample.static_stroke_submit_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
+                            }
                         }
 
                         // Render live split eraser fragments via dynamic STREAM_DRAW GPU draw call
@@ -8143,6 +8587,8 @@ impl eframe::App for DraftStudioApp {
                         if eraser_on_layer && self.active_stroke.is_none() {
                             if let Some(ref session) = self.eraser_session {
                                 if !session.live_fragments.is_empty() {
+                                    let dyn_t0 = diag.then(Instant::now);
+                                    let frag_count = session.live_fragments.len() as u32;
                                     if let Some(ref gpu) = self.gpu_canvas {
                                         if let Some(cb) =
                                             GpuCanvasRenderer::build_dynamic_strokes_callback(
@@ -8164,10 +8610,15 @@ impl eframe::App for DraftStudioApp {
                                             rect,
                                         );
                                     }
+                                    if let Some(t0) = dyn_t0 {
+                                        telemetry_sample.dynamic_stroke_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
+                                        telemetry_sample.eraser_fragments_drawn = telemetry_sample.eraser_fragments_drawn.saturating_add(frag_count);
+                                    }
                                 }
                             }
                         }
 
+                        let sh_t0 = diag.then(Instant::now);
                         for (sh_idx, shape) in layer.shapes.iter().enumerate() {
                             let is_tombstoned = eraser_on_layer
                                 && self
@@ -8184,10 +8635,17 @@ impl eframe::App for DraftStudioApp {
                             }
                             let is_sel = self.selected_objects.contains(&r);
                             draw_shape(&painter, shape, layer.opacity, &cam, rect, is_sel);
+                            if diag {
+                                telemetry_sample.visible_shapes = telemetry_sample.visible_shapes.saturating_add(1);
+                            }
+                        }
+                        if let Some(t0) = sh_t0 {
+                            telemetry_sample.shape_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
                         }
 
                         // Phase 2: raster images render above strokes & shapes within their layer.
                         if !layer.images.is_empty() {
+                            let img_t0 = diag.then(Instant::now);
                             let cropping_id = self.crop_edit.as_ref().map(|c| c.image_id);
                             let use_gpu = self.gpu_images.is_some() && self.crop_edit.is_none();
                             if use_gpu {
@@ -8204,6 +8662,9 @@ impl eframe::App for DraftStudioApp {
                                 }
                             } else {
                                 for image in &layer.images {
+                                    if diag {
+                                        telemetry_sample.visible_cpu_images = telemetry_sample.visible_cpu_images.saturating_add(1);
+                                    }
                                     let asset = self.docs[self.active_doc].assets.get(image.asset_id);
                                     let editing = cropping_id == Some(image.id);
                                     let key = asset.map(|a| TextureKey::new(a.id, a.revision));
@@ -8266,42 +8727,37 @@ impl eframe::App for DraftStudioApp {
                                     }
                                 }
                             }
+                            if let Some(t0) = img_t0 {
+                                telemetry_sample.image_submit_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
+                            }
                         }
 
                         // Render text objects in canonical order (after images).
                         for text_obj in &layer.texts {
-                            // Cull before shaping; never cull edited/selected/hovered objects.
-                            let is_sel = self.selected_objects.contains(&SceneObjectRef::Text(text_obj.id));
-                            let must_draw = is_sel
-                                || self.hovered_object == Some(SceneObjectRef::Text(text_obj.id))
-                                || editing_text == Some((layer_idx, text_obj.id));
-                            if !must_draw && !world_view.intersects(text_obj.cull_bounds()) {
+                            let Some(layout) = prepared_text_layouts.get(&(layer_idx, text_obj.id)) else {
                                 continue;
-                            }
+                            };
+                            let is_sel = self.selected_objects.contains(&SceneObjectRef::Text(text_obj.id));
                             if self.hovered_object == Some(SceneObjectRef::Text(text_obj.id)) {
                                 let wb = text_obj.world_bounds();
                                 let smin = world_to_screen(wb.min, &cam, rect);
                                 let smax = world_to_screen(wb.max, &cam, rect);
-                                painter.rect_stroke(Rect::from_min_max(smin, smax), 0.0, EguiStroke::new(1.0, theme.accent), egui::StrokeKind::Outside);
+                                painter.rect_stroke(Rect::from_min_max(smin, smax), 0.0, EguiStroke::new(1.0_f32, theme.accent), egui::StrokeKind::Outside);
                             }
                             let origin_screen = world_to_screen(text_obj.transform.pos(), &cam, rect);
-                            let max_w = if matches!(text_obj.box_mode, crate::model::TextBoxMode::Bounded) {
-                                Some(text_obj.box_width.max(20.0) * cam.zoom)
-                            } else {
-                                None
-                            };
-                            let mut style = text_obj.typography.clone();
-                            style.font_size_px = (style.font_size_px * cam.zoom).max(1.0);
-                            let layout = self.text_engine.layout_text(&text_obj.plain_text(), &style, max_w);
-                            self.text_engine.ensure_layout_glyphs(&layout);
-                            let tex_id = self.text_engine.glyph_atlas.sync_egui_texture(ctx).id();
                             let base_col = Color32::from_rgba_unmultiplied(text_obj.color[0], text_obj.color[1], text_obj.color[2], ((text_obj.opacity * layer.opacity).clamp(0.0, 1.0) * 255.0) as u8);
-                            crate::text::paint_text_layout(&painter, &layout, &self.text_engine.glyph_atlas, tex_id, origin_screen, base_col);
+                            if let Some(tex_id) = text_atlas_tex_id {
+                                let mesh_t0 = diag.then(Instant::now);
+                                crate::text::paint_text_layout(&painter, layout, &self.text_engine.glyph_atlas, tex_id, origin_screen, base_col);
+                                if let Some(t0) = mesh_t0 {
+                                    telemetry_sample.text_mesh_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
+                                }
+                            }
                             if is_sel {
                                 let wb = text_obj.world_bounds();
                                 let smin = world_to_screen(wb.min, &cam, rect);
                                 let smax = world_to_screen(wb.max, &cam, rect);
-                                painter.rect_stroke(Rect::from_min_max(smin, smax), 0.0, EguiStroke::new(1.5, theme.accent), egui::StrokeKind::Outside);
+                                painter.rect_stroke(Rect::from_min_max(smin, smax), 0.0, EguiStroke::new(1.5_f32, theme.accent), egui::StrokeKind::Outside);
                             }
                         }
 
@@ -8323,9 +8779,22 @@ impl eframe::App for DraftStudioApp {
                                 }
                                 continue;
                             }
-                            match crate::math_poc::layout_latex(latex_preview, display, base_col) {
+                            if diag {
+                                telemetry_sample.visible_maths = telemetry_sample.visible_maths.saturating_add(1);
+                                telemetry_sample.math_layout_calls = telemetry_sample.math_layout_calls.saturating_add(1);
+                            }
+                            let math_l_t0 = diag.then(Instant::now);
+                            let math_layout_res = crate::math_poc::layout_latex(latex_preview, display, base_col);
+                            if let Some(t0) = math_l_t0 {
+                                telemetry_sample.math_layout_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
+                            }
+                            match math_layout_res {
                                 Ok(dl) => {
+                                    let math_r_t0 = diag.then(Instant::now);
                                     crate::math_poc::render_drawlist(&painter, &dl, origin_screen, px_per_em);
+                                    if let Some(t0) = math_r_t0 {
+                                        telemetry_sample.math_render_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
+                                    }
                                     let b = dl.bounds_em;
                                     let min = world_to_screen(math_obj.transform.local_to_world(Pos2::new(b.min_x * 48.0, -b.max_y * 48.0)), &cam, rect);
                                     let max = world_to_screen(math_obj.transform.local_to_world(Pos2::new(b.max_x * 48.0, -b.min_y * 48.0)), &cam, rect);
@@ -8348,8 +8817,18 @@ impl eframe::App for DraftStudioApp {
                     }
                 }
 
+                debug_assert_eq!(
+                    self.text_engine.glyph_atlas.generation(),
+                    glyph_atlas_gen_at_paint,
+                    "glyph atlas generation must not change while emitting text meshes"
+                );
+
                 // Live in-progress stroke (dedicated dynamic GPU draw call; zero static doc work!)
                 if let Some(ref stroke) = self.active_stroke {
+                    let dyn_t0 = diag.then(Instant::now);
+                    if diag {
+                        telemetry_sample.active_stroke_drawn = true;
+                    }
                     let layer_op = self
                         .doc()
                         .layers
@@ -8370,6 +8849,9 @@ impl eframe::App for DraftStudioApp {
                     };
                     if !drew_gpu {
                         draw_stroke(&painter, stroke, layer_op, &cam, rect, false);
+                    }
+                    if let Some(t0) = dyn_t0 {
+                        telemetry_sample.dynamic_stroke_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
                     }
 
                     if self.docs[self.active_doc].settings.show_measurements && stroke.points.len() >= 2 {
@@ -8392,6 +8874,7 @@ impl eframe::App for DraftStudioApp {
                 }
 
                 // Live in-progress shape drag preview + measurement callout
+                let overlays_t0 = diag.then(Instant::now);
                 if let Some((_, ref preview_shape)) = self.active_shape_drag {
                     let layer_op = self
                         .doc()
@@ -8670,6 +9153,12 @@ impl eframe::App for DraftStudioApp {
                         }
                     }
                 }
+                if let Some(t0) = overlays_t0 {
+                    telemetry_sample.overlays_cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                }
+                if let Some(t0) = canvas_t0 {
+                    telemetry_sample.canvas_cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                }
             });
 
         // 2) Floating Studio Chrome HUD
@@ -8888,7 +9377,36 @@ impl eframe::App for DraftStudioApp {
             }
         }
 
-        // 4) Automated screenshot capture lifecycle
+        // 4) Opt-in canvas telemetry aggregation & optional debug panel (zero work when disabled)
+        if let Some((frame_t0, _)) = telemetry_frame_start {
+            telemetry_sample.update_cpu_ms = frame_t0.elapsed().as_secs_f32() * 1000.0;
+            let ext = self.collect_telemetry_external_counters();
+            let now = Instant::now();
+            if let Some(elapsed_secs) = self.telemetry.ingest_frame(now, telemetry_sample, &ext) {
+                let mem = self.estimate_telemetry_memory(&ext);
+                self.telemetry
+                    .flush_interval_with_memory(now, elapsed_secs, &ext, mem);
+            }
+        }
+        if self.telemetry.show_panel() {
+            match self.telemetry.draw_panel(ctx, &theme) {
+                TelemetryPanelAction::None => {}
+                TelemetryPanelAction::CopyReport => {
+                    if let Some(snap) = self.telemetry.latest_snapshot() {
+                        ctx.copy_text(snap.format_report());
+                        self.set_toast("Telemetry report copied");
+                    }
+                }
+                TelemetryPanelAction::LogReport => {
+                    if let Some(snap) = self.telemetry.latest_snapshot() {
+                        eprintln!("{}", snap.format_report());
+                        self.set_toast("Telemetry report logged to stderr");
+                    }
+                }
+            }
+        }
+
+        // 5) Automated screenshot capture lifecycle
         self.handle_screenshot_lifecycle(ctx);
     }
 
@@ -9764,6 +10282,368 @@ mod tests {
         // Switching back to Pen works cleanly
         app.apply_actions(vec![UiAction::SelectTool(0)], vp, &egui::Context::default());
         assert_eq!(app.tools[app.active_tool].kind, ToolKind::Pen);
+    }
+
+    #[test]
+    fn grid_spacing_ui_action_keeps_legacy_and_paper_config_in_sync() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+        let ctx = egui::Context::default();
+        let check = |app: &DraftStudioApp, expected: f32| {
+            let s = &app.doc().settings;
+            assert_eq!(s.grid_spacing, expected);
+            assert_eq!(s.paper_config.pattern.spacing_x, expected);
+            assert_eq!(s.paper_config.pattern.spacing_y, expected);
+            assert!(s.legacy_mirrors_consistent());
+        };
+
+        // Same action the Workspace & Canvas slider emits.
+        app.apply_actions(vec![UiAction::SetGridSpacing(48.0)], vp, &ctx);
+        check(&app, 48.0);
+
+        // Invalid values follow the existing sanitize convention (default 32, clamp [4, 512]).
+        for (input, expected) in [
+            (0.0_f32, 32.0_f32),
+            (-12.0, 32.0),
+            (f32::NAN, 32.0),
+            (f32::INFINITY, 32.0),
+            (1.0, 4.0),
+            (5000.0, 512.0),
+        ] {
+            app.apply_actions(vec![UiAction::SetGridSpacing(input)], vp, &ctx);
+            check(&app, expected);
+        }
+
+        // Grid / paper actions keep spacing intact and the doc survives save/load in sync.
+        app.apply_actions(
+            vec![
+                UiAction::SetGridSpacing(64.0),
+                UiAction::SetGrid(GridType::Isometric),
+                UiAction::SetPaper(crate::model::PaperType::Kraft),
+                UiAction::ToggleGrid,
+                UiAction::ToggleGrid,
+            ],
+            vp,
+            &ctx,
+        );
+        check(&app, 64.0);
+        assert_eq!(app.doc().settings.grid, GridType::Dot);
+        let json = serde_json::to_string(app.doc()).unwrap();
+        let mut loaded: Document = serde_json::from_str(&json).unwrap();
+        loaded.normalize_loaded();
+        assert_eq!(loaded.settings, app.doc().settings);
+    }
+
+    #[test]
+    fn paper_workspace_ui_actions_presets_surface_pattern_undo_cache_and_persistence() {
+        use crate::model::{
+            NotebookMarginMode, PaperPatternChoice, PaperPatternKind, PaperPresetId, PaperTexture,
+        };
+        use std::sync::Arc;
+
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+        let ctx = egui::Context::default();
+
+        // 1. All 9 built-in presets switch cleanly and keep mirrors consistent
+        for id in PaperPresetId::ALL {
+            app.apply_actions(vec![UiAction::ApplyPaperPreset(id)], vp, &ctx);
+            let s = &app.doc().settings;
+            assert_eq!(s.paper_config.preset, Some(id));
+            assert!(!s.paper_config.is_modified_from_preset());
+            assert_eq!(s.paper_config.surface, id.preset().surface);
+            assert_eq!(s.paper_config.pattern, id.preset().pattern);
+            assert!(s.legacy_mirrors_consistent());
+        }
+
+        // 2. Custom modifications, re-click preservation, and explicit Reset
+        app.apply_actions(
+            vec![UiAction::ApplyPaperPreset(PaperPresetId::CreamDotGrid)],
+            vp,
+            &ctx,
+        );
+        let cream_base = app.doc().settings.paper_config.surface.base_color;
+        assert_eq!(
+            app.doc().settings.paper_config.surface.texture,
+            PaperTexture::Cotton
+        );
+
+        // Switching texture preserves base color and existing grain intensity
+        let orig_grain = app.doc().settings.paper_config.surface.grain_intensity;
+        app.apply_actions(
+            vec![UiAction::SetPaperTexture(PaperTexture::Fibrous)],
+            vp,
+            &ctx,
+        );
+        assert_eq!(
+            app.doc().settings.paper_config.surface.base_color,
+            cream_base
+        );
+        assert_eq!(
+            app.doc().settings.paper_config.surface.grain_intensity,
+            orig_grain
+        );
+        assert!(app.doc().settings.paper_config.is_modified_from_preset());
+
+        // Re-clicking the active preset card preserves custom modifications
+        let modified_snapshot = app.doc().settings.clone();
+        let undo_len_before = app.undo_stack.len();
+        app.apply_actions(
+            vec![UiAction::ApplyPaperPreset(PaperPresetId::CreamDotGrid)],
+            vp,
+            &ctx,
+        );
+        assert_eq!(app.doc().settings, modified_snapshot);
+        assert_eq!(app.undo_stack.len(), undo_len_before);
+
+        // Explicit Reset restores active preset defaults cleanly
+        app.apply_actions(vec![UiAction::ResetPaperPreset], vp, &ctx);
+        assert!(!app.doc().settings.paper_config.is_modified_from_preset());
+        assert_eq!(
+            app.doc().settings.paper_config.surface,
+            PaperPresetId::CreamDotGrid.preset().surface
+        );
+        assert_eq!(
+            app.doc().settings.paper_config.pattern,
+            PaperPresetId::CreamDotGrid.preset().pattern
+        );
+
+        // Undo restores the customized Fibrous state; Redo returns to reset state
+        app.undo();
+        assert_eq!(app.doc().settings, modified_snapshot);
+        app.redo();
+        assert!(!app.doc().settings.paper_config.is_modified_from_preset());
+
+        // 3. Smooth disables grain; switching from Smooth to Matte initializes default grain
+        //    without losing the selected base color
+        app.apply_actions(
+            vec![UiAction::SetPaperTexture(PaperTexture::Smooth)],
+            vp,
+            &ctx,
+        );
+        assert_eq!(
+            app.doc().settings.paper_config.surface.texture,
+            PaperTexture::Smooth
+        );
+        assert_eq!(
+            app.doc().settings.paper_config.surface.grain_intensity,
+            None
+        );
+        assert_eq!(
+            app.doc().settings.paper_config.surface.base_color,
+            cream_base
+        );
+        // Grain adjustment while Smooth remains disabled
+        app.apply_actions(
+            vec![UiAction::SetGrainIntensity {
+                intensity: 0.75,
+                continuous: false,
+            }],
+            vp,
+            &ctx,
+        );
+        assert_eq!(
+            app.doc().settings.paper_config.surface.grain_intensity,
+            None
+        );
+
+        // Switching Smooth -> Matte activates default grain while preserving base_color
+        app.apply_actions(
+            vec![UiAction::SetPaperTexture(PaperTexture::Matte)],
+            vp,
+            &ctx,
+        );
+        assert_eq!(
+            app.doc().settings.paper_config.surface.base_color,
+            cream_base
+        );
+        assert_eq!(
+            app.doc().settings.paper_config.surface.grain_intensity,
+            PaperTexture::Matte.default_grain_intensity()
+        );
+
+        // Continuous grain slider drag coalesces into ONE undo step
+        app.param_edit_undo_pushed = false;
+        let pre_drag_grain = app.doc().settings.paper_config.surface.grain_intensity;
+        let undo_before_drag = app.undo_stack.len();
+        app.apply_actions(
+            vec![
+                UiAction::SetGrainIntensity {
+                    intensity: 0.42,
+                    continuous: true,
+                },
+                UiAction::SetGrainIntensity {
+                    intensity: 0.58,
+                    continuous: true,
+                },
+                UiAction::SetGrainIntensity {
+                    intensity: 0.70,
+                    continuous: true,
+                },
+            ],
+            vp,
+            &ctx,
+        );
+        assert_eq!(app.undo_stack.len(), undo_before_drag + 1);
+        assert_eq!(
+            app.doc().settings.paper_config.surface.grain_intensity,
+            Some(0.70)
+        );
+        app.undo();
+        assert_eq!(
+            app.doc().settings.paper_config.surface.grain_intensity,
+            pre_drag_grain
+        );
+
+        // 4. All 6 pattern choices + ruled margin modes + spacing preserve surface
+        let surf_before_patterns = app.doc().settings.paper_config.surface;
+        for (choice, expected_kind) in [
+            (PaperPatternChoice::Plain, PaperPatternKind::Plain),
+            (PaperPatternChoice::Ruled, PaperPatternKind::Ruled),
+            (PaperPatternChoice::CollegeRuled, PaperPatternKind::Ruled),
+            (PaperPatternChoice::SquareGrid, PaperPatternKind::Graph),
+            (PaperPatternChoice::DotGrid, PaperPatternKind::Dot),
+            (PaperPatternChoice::Isometric, PaperPatternKind::Isometric),
+        ] {
+            app.apply_actions(vec![UiAction::SetPaperPattern(choice)], vp, &ctx);
+            assert_eq!(app.doc().settings.paper_config.pattern.kind, expected_kind);
+            assert_eq!(app.doc().settings.active_pattern_choice(), choice);
+            assert_eq!(
+                app.doc().settings.paper_config.surface,
+                surf_before_patterns
+            );
+            assert!(app.doc().settings.legacy_mirrors_consistent());
+        }
+
+        // College Ruled enables tighter spacing (28u) + margin; Margin modes switch cleanly
+        app.apply_actions(
+            vec![UiAction::SetPaperPattern(PaperPatternChoice::CollegeRuled)],
+            vp,
+            &ctx,
+        );
+        assert_eq!(app.doc().settings.paper_config.pattern.spacing_y, 28.0);
+        assert_eq!(
+            app.doc().settings.active_notebook_margin_mode(),
+            NotebookMarginMode::Single
+        );
+        app.apply_actions(
+            vec![UiAction::SetPaperMargin(NotebookMarginMode::Double)],
+            vp,
+            &ctx,
+        );
+        assert_eq!(
+            app.doc().settings.active_notebook_margin_mode(),
+            NotebookMarginMode::Double
+        );
+        app.apply_actions(
+            vec![UiAction::SetPaperMargin(NotebookMarginMode::Off)],
+            vp,
+            &ctx,
+        );
+        assert_eq!(
+            app.doc().settings.active_notebook_margin_mode(),
+            NotebookMarginMode::Off
+        );
+
+        // 5. Cache independence via UI actions:
+        //    - Surface-only changes must NOT rebuild pattern geometry
+        //    - Pattern-only changes must NOT regenerate surface textures
+        app.apply_actions(
+            vec![UiAction::ApplyPaperPreset(PaperPresetId::CreamDotGrid)],
+            vp,
+            &ctx,
+        );
+        let active = app.active_doc;
+        let _ = app
+            .grid_cache
+            .ensure_surface_mesh(&ctx, vp, &app.docs[active])
+            .expect("prime surface cache");
+        let pat_mesh_0 = app
+            .grid_cache
+            .ensure_mesh(vp, &app.docs[active], 1.0)
+            .expect("prime pattern cache");
+        let pat_rebuilds_0 = app.grid_cache.rebuild_count;
+        let surf_gens_0 = app.grid_cache.surface_cache.generation_count;
+
+        app.apply_actions(
+            vec![
+                UiAction::SetPaperBaseColor([220, 200, 172, 255]),
+                UiAction::SetPaperTexture(PaperTexture::Fibrous),
+                UiAction::SetGrainIntensity {
+                    intensity: 0.62,
+                    continuous: false,
+                },
+            ],
+            vp,
+            &ctx,
+        );
+        let _ = app
+            .grid_cache
+            .ensure_surface_mesh(&ctx, vp, &app.docs[active])
+            .expect("updated surface cache");
+        let pat_mesh_1 = app
+            .grid_cache
+            .ensure_mesh(vp, &app.docs[active], 1.0)
+            .expect("pattern still cached");
+        assert_eq!(app.grid_cache.rebuild_count, pat_rebuilds_0);
+        assert!(Arc::ptr_eq(&pat_mesh_0, &pat_mesh_1));
+        assert_eq!(
+            app.grid_cache.surface_cache.generation_count,
+            surf_gens_0 + 1
+        );
+
+        let surf_gens_1 = app.grid_cache.surface_cache.generation_count;
+        let surf_uploads_1 = app.grid_cache.surface_cache.upload_count;
+        app.apply_actions(
+            vec![
+                UiAction::SetPaperPattern(PaperPatternChoice::CollegeRuled),
+                UiAction::SetPaperMargin(NotebookMarginMode::Double),
+                UiAction::SetGridSpacing(36.0),
+            ],
+            vp,
+            &ctx,
+        );
+        let _ = app
+            .grid_cache
+            .ensure_surface_mesh(&ctx, vp, &app.docs[active])
+            .expect("surface still cached");
+        let _ = app
+            .grid_cache
+            .ensure_mesh(vp, &app.docs[active], 1.0)
+            .expect("pattern rebuilt");
+        assert_eq!(app.grid_cache.surface_cache.generation_count, surf_gens_1);
+        assert_eq!(app.grid_cache.surface_cache.upload_count, surf_uploads_1);
+        assert_eq!(app.grid_cache.rebuild_count, pat_rebuilds_0 + 1);
+
+        // 6. Save/load round-trip preserves preset provenance, custom edits, and legacy mirrors
+        let json = serde_json::to_string(app.doc()).expect("serialize customized paper doc");
+        let mut reloaded: Document = serde_json::from_str(&json).expect("deserialize paper doc");
+        reloaded.normalize_loaded();
+        assert_eq!(reloaded.settings, app.doc().settings);
+        assert_eq!(
+            reloaded.settings.paper_config.preset,
+            Some(PaperPresetId::CreamDotGrid)
+        );
+        assert!(reloaded.settings.paper_config.is_modified_from_preset());
+        assert!(reloaded.settings.legacy_mirrors_consistent());
     }
 
     #[test]
@@ -11624,5 +12504,516 @@ mod tests {
         let cursor = app.text_edit.as_ref().expect("editor").editor.cursor();
         assert_eq!(cursor.line, 1, "caret must be on the final line");
         assert_eq!(cursor.index, 4, "caret must be at the end of 'beta'");
+    }
+
+    #[test]
+    fn telemetry_is_opt_in_and_tracks_paper_text_image_and_undo_subsystems() {
+        let mut app = make_clean_clipboard_test_app();
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // 1. Disabled by default: push_undo records nothing.
+        assert!(!app.telemetry.is_enabled());
+        assert!(!app.telemetry.show_panel());
+        app.push_undo();
+        assert!(app.telemetry.latest_snapshot().is_none());
+
+        // 2. F3 toggles diagnostics on and off cleanly.
+        let _ = run_editor_frame(&mut app, &ctx, vp, vec![key_event(Key::F3)]);
+        assert!(app.telemetry.is_enabled());
+        assert!(app.telemetry.show_panel());
+        let _ = run_editor_frame(&mut app, &ctx, vp, vec![key_event(Key::F3)]);
+        assert!(!app.telemetry.is_enabled());
+        assert!(!app.telemetry.show_panel());
+
+        // 3. Configure telemetry enabled with short interval and exercise subsystems.
+        app.configure_telemetry(TelemetryConfig {
+            enabled: true,
+            show_panel: true,
+            log_intervals: false,
+            interval_ms: 100,
+        });
+
+        // Baseline frame
+        let t0 = Instant::now();
+        let ext0 = app.collect_telemetry_external_counters();
+        let _ = app
+            .telemetry
+            .ingest_frame(t0, FrameSample::default(), &ext0);
+
+        // Exercise paper surface + pattern rebuild & cache hit
+        app.doc_mut()
+            .settings
+            .apply_preset(crate::paper::PaperPresetId::IvoryRuled);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter_at(vp);
+                app.grid_cache.draw(&painter, vp, &app.docs[app.active_doc]);
+                app.grid_cache.draw(&painter, vp, &app.docs[app.active_doc]);
+            });
+        });
+
+        // Exercise text layout miss + hit + glyph rasterization + atlas upload
+        let style = crate::text::TypographyStyle::default();
+        let layout1 = app.text_engine.layout_text("Telemetry 123", &style, None);
+        let _layout2 = app.text_engine.layout_text("Telemetry 123", &style, None);
+        app.text_engine.ensure_layout_glyphs(&layout1);
+        let _ = app.text_engine.glyph_atlas.sync_egui_texture(&ctx);
+
+        // Exercise image decode + CPU texture upload via prepare_image_assets
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("png header");
+            writer
+                .write_image_data(&[255u8; 4 * 4 * 4])
+                .expect("png data");
+        }
+        let asset_id = app.doc_mut().assets.next_asset_id.max(1);
+        app.doc_mut().assets.next_asset_id = asset_id + 1;
+        let asset = ImageAsset::from_encoded(
+            asset_id,
+            "telemetry_test.png",
+            ImageFormat::Png,
+            4,
+            4,
+            Arc::new(png_bytes),
+        );
+        app.doc_mut().assets.assets.insert(asset_id, asset);
+        let img_id = app.doc_mut().alloc_id();
+        let img_obj = ImageObject::new(img_id, asset_id, Transform::from_position(Pos2::ZERO));
+        let active_l = app.doc().active_layer;
+        app.doc_mut().layers[active_l].push_image(img_obj);
+        let (prep_ms, decodes, cpu_uploads, cpu_bytes) = app
+            .prepare_image_assets(&ctx, true)
+            .expect("image prep stats when enabled");
+        assert!(prep_ms >= 0.0);
+        assert_eq!(decodes, 1);
+        assert_eq!(cpu_uploads, 1);
+        assert_eq!(cpu_bytes, 4 * 4 * 4);
+
+        // Exercise undo snapshot measurement
+        app.push_undo();
+
+        // Flush interval and validate snapshot
+        let ext1 = app.collect_telemetry_external_counters();
+        let mut sample = FrameSample::default();
+        sample.image_prep_cpu_ms = prep_ms;
+        sample.image_decodes = decodes;
+        sample.cpu_image_uploads = cpu_uploads;
+        sample.cpu_image_upload_bytes = cpu_bytes;
+        let t1 = t0 + Duration::from_millis(150);
+        let elapsed = app
+            .telemetry
+            .ingest_frame(t1, sample, &ext1)
+            .expect("interval elapsed");
+        let mem = app.estimate_telemetry_memory(&ext1);
+        app.telemetry
+            .flush_interval_with_memory(t1, elapsed, &ext1, mem);
+
+        let snap = app.telemetry.latest_snapshot().expect("flushed snapshot");
+        assert_eq!(snap.paper_rebuilds, 1);
+        assert_eq!(snap.paper_cache_hits, 1);
+        assert!(snap.paper_generated_vertices > 0);
+        assert_eq!(snap.paper_surface_generations, 1);
+        assert_eq!(snap.text_layout_misses, 1);
+        assert_eq!(snap.text_layout_hits, 1);
+        assert!(snap.glyph_rasterized > 0);
+        assert!(snap.glyph_atlas_uploads >= 1);
+        assert_eq!(snap.image_decodes, 1);
+        assert_eq!(snap.cpu_image_uploads, 1);
+        assert_eq!(snap.cpu_image_uploaded_bytes, 64);
+        assert_eq!(snap.undo.interval_snapshots, 1);
+        assert!(snap.undo.last_cloned_bytes > 0);
+        assert!(snap.memory.paper_surface_texture_bytes > 0);
+        assert!(snap.memory.undo_redo_cloned_bytes > 0);
+        assert!(snap.memory.doc_image_decoded_bytes >= 64);
+    }
+
+    #[test]
+    fn telemetry_disabled_and_enabled_recording_overhead_is_low() {
+        const ITERS: u32 = 10_000;
+        let ext = ExternalCounters::default();
+
+        // Disabled path: zero timers, zero writes.
+        let mut disabled = CanvasTelemetry::default();
+        let t_off = Instant::now();
+        for _ in 0..ITERS {
+            assert!(disabled.begin_frame().is_none());
+            assert!(disabled
+                .ingest_frame(t_off, FrameSample::default(), &ext)
+                .is_none());
+        }
+        let off_ns_per_frame = t_off.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        // Enabled path: pre-allocated windows, no interval flush per frame.
+        let mut enabled = CanvasTelemetry::new(TelemetryConfig {
+            enabled: true,
+            show_panel: false,
+            log_intervals: false,
+            interval_ms: 60_000,
+        });
+        let t_on = Instant::now();
+        let base = Instant::now();
+        for i in 0..ITERS {
+            let _ = enabled.begin_frame();
+            let sample = FrameSample {
+                frame_dt_ms: 16.6,
+                update_cpu_ms: 1.5,
+                canvas_cpu_ms: 1.2,
+                paper_cpu_ms: 0.05,
+                ..Default::default()
+            };
+            let _ = enabled.ingest_frame(base + Duration::from_micros(i as u64), sample, &ext);
+        }
+        let on_ns_per_frame = t_on.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        let t_flush = Instant::now();
+        let _ = enabled.force_flush(
+            base + Duration::from_secs(1),
+            &ext,
+            MemoryEstimate::default(),
+        );
+        let flush_us = t_flush.elapsed().as_nanos() as f64 / 1000.0;
+        println!(
+            "telemetry overhead: disabled={off_ns_per_frame:.1} ns/frame, enabled_record={on_ns_per_frame:.1} ns/frame, interval_flush(2048 samples)={flush_us:.1} us"
+        );
+
+        // Sanity bounds (generous for debug builds on shared CI hardware).
+        assert!(
+            off_ns_per_frame < 10_000.0,
+            "disabled telemetry path too slow: {off_ns_per_frame:.1} ns/frame"
+        );
+        assert!(
+            on_ns_per_frame < 50_000.0,
+            "enabled telemetry recording path too slow: {on_ns_per_frame:.1} ns/frame"
+        );
+    }
+
+    #[test]
+    fn text_objects_remain_visible_across_zoom_sweeps_and_preserve_doc_bounds() {
+        let mut app = make_clean_clipboard_test_app();
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let layer_idx = app.doc().active_layer;
+
+        let specs = [
+            (
+                Pos2::new(0.0, 0.0),
+                "IBM Plex Sans",
+                42.0_f32,
+                crate::model::TextBoxMode::Point,
+                "Architectural Pavilion — Level 01",
+            ),
+            (
+                Pos2::new(0.0, 24.0),
+                "IBM Plex Sans",
+                24.0_f32,
+                crate::model::TextBoxMode::Bounded,
+                "All structural timber dimensions in millimeters unless noted otherwise.",
+            ),
+            (
+                Pos2::new(0.0, 48.0),
+                "IBM Plex Sans",
+                14.0_f32,
+                crate::model::TextBoxMode::Point,
+                "Small annotation note 12345 — scale 1:100",
+            ),
+            (
+                Pos2::new(0.0, 72.0),
+                "IBM Plex Sans Arabic",
+                32.0_f32,
+                crate::model::TextBoxMode::Point,
+                "مرحبا بكم في مسودة الاستوديو الهندسي",
+            ),
+            (
+                Pos2::new(0.0, 96.0),
+                "IBM Plex Sans Arabic",
+                20.0_f32,
+                crate::model::TextBoxMode::Bounded,
+                "الملاحظات المعمارية والتفاصيل الإنشائية للمشروع",
+            ),
+            (
+                Pos2::new(0.0, 120.0),
+                "IBM Plex Sans",
+                16.0_f32,
+                crate::model::TextBoxMode::Point,
+                "Mixed English + العربية 2026",
+            ),
+        ];
+
+        let mut text_ids = Vec::new();
+        for (pos, family, font_size, box_mode, content) in specs {
+            let id = app.doc_mut().alloc_id();
+            let mut obj = crate::model::TextObject::new(id, pos);
+            obj.typography.font_family = family.to_string();
+            obj.typography.font_size_px = font_size;
+            obj.box_mode = box_mode;
+            obj.box_width = 260.0;
+            obj.set_plain_text(content);
+            app.doc_mut().layers[layer_idx].push_text(obj);
+            app.refresh_text_bounds_for(layer_idx, id);
+            text_ids.push(id);
+        }
+
+        let initial_bounds: Vec<(f32, Rect)> = app.doc().layers[layer_idx]
+            .texts
+            .iter()
+            .map(|t| (t.typography.font_size_px, t.world_bounds()))
+            .collect();
+
+        // Exercise both canonical and custom z-order paths across repeated zoom-in and zoom-out sweeps.
+        let zoom_levels = [
+            1.0_f32, 1.5, 2.25, 3.5, 4.5, 2.5, 1.25, 1.0, 0.75, 0.5, 0.35, 0.25, 0.18, 0.12,
+            0.5, 1.0, 3.0, 0.2, 0.12,
+        ];
+
+        for use_custom_z_order in [false, true] {
+            if use_custom_z_order {
+                let z: Vec<SceneObjectRef> =
+                    text_ids.iter().copied().map(SceneObjectRef::Text).collect();
+                app.doc_mut().layers[layer_idx].z_order = z;
+                app.mark_scene_dirty();
+                app.ensure_layer_render_indices();
+            }
+            for &zoom in &zoom_levels {
+                app.doc_mut().camera.zoom = zoom;
+                app.doc_mut().camera.center = [120.0, 60.0];
+                let cam = app.doc().camera;
+                let z_eff = cam.zoom.max(0.05);
+                let pad = 48.0 / z_eff;
+                let world_view = Rect::from_center_size(
+                    Pos2::new(cam.center[0], cam.center[1]),
+                    Vec2::new(vp.width() / z_eff + pad * 2.0, vp.height() / z_eff + pad * 2.0),
+                );
+
+                let uploads_before = app.text_engine.glyph_atlas.upload_count();
+                let (prepared, tex_id, visible_texts, culled_texts) =
+                    app.prepare_visible_text_layouts(&ctx, &cam, world_view, None);
+                let uploads_after = app.text_engine.glyph_atlas.upload_count();
+                assert_eq!(visible_texts as usize, text_ids.len());
+                assert_eq!(culled_texts, 0);
+                assert!(
+                    uploads_after - uploads_before <= 1,
+                    "at most 1 atlas upload per frame at zoom={zoom}"
+                );
+                let tex_id = tex_id.expect("atlas texture id");
+                let gen_at_paint = app.text_engine.glyph_atlas.generation();
+
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let painter = ui.painter_at(vp);
+                        for text_obj in &app.docs[app.active_doc].layers[layer_idx].texts {
+                            let layout = prepared
+                                .get(&(layer_idx, text_obj.id))
+                                .expect("prepared layout");
+                            let origin = world_to_screen(text_obj.transform.pos(), &cam, vp);
+                            crate::text::paint_text_layout(
+                                &painter,
+                                layout,
+                                &app.text_engine.glyph_atlas,
+                                tex_id,
+                                origin,
+                                Color32::BLACK,
+                            );
+                        }
+                    });
+                });
+                assert_eq!(
+                    app.text_engine.glyph_atlas.generation(),
+                    gen_at_paint,
+                    "atlas generation must stay constant during painting"
+                );
+
+                let mut text_meshes = 0usize;
+                let mut total_quads = 0usize;
+                let atlas_w = app.text_engine.glyph_atlas.width() as usize;
+                let atlas_h = app.text_engine.glyph_atlas.height() as usize;
+                let pixels = app.text_engine.glyph_atlas.pixels();
+                for cs in &output.shapes {
+                    if let egui::Shape::Mesh(m) = &cs.shape {
+                        if m.texture_id == tex_id {
+                            text_meshes += 1;
+                            assert!(
+                                !m.vertices.is_empty(),
+                                "text mesh must not be empty at zoom={zoom}"
+                            );
+                            for quad in m.vertices.chunks_exact(4) {
+                                let x0 = (quad[0].uv.x * atlas_w as f32).round() as usize;
+                                let y0 = (quad[0].uv.y * atlas_h as f32).round() as usize;
+                                let x1 = (quad[2].uv.x * atlas_w as f32)
+                                    .round()
+                                    .min(atlas_w as f32) as usize;
+                                let y1 = (quad[2].uv.y * atlas_h as f32)
+                                    .round()
+                                    .min(atlas_h as f32) as usize;
+                                let mut nz = 0usize;
+                                for y in y0..y1 {
+                                    for x in x0..x1 {
+                                        let idx = (y * atlas_w + x) * 4 + 3;
+                                        if idx < pixels.len() && pixels[idx] > 0 {
+                                            nz += 1;
+                                        }
+                                    }
+                                }
+                                assert!(
+                                    nz > 0,
+                                    "quad sampled empty atlas pixels at zoom={zoom} (z_order={use_custom_z_order})"
+                                );
+                                total_quads += 1;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    text_meshes,
+                    text_ids.len(),
+                    "every visible text object must emit a mesh at zoom={zoom} (z_order={use_custom_z_order})"
+                );
+                assert!(total_quads > 50, "expected glyph quads at zoom={zoom}");
+            }
+        }
+
+        // Document-space font sizes and world bounds must remain identical after zoom sweeps.
+        let final_bounds: Vec<(f32, Rect)> = app.doc().layers[layer_idx]
+            .texts
+            .iter()
+            .map(|t| (t.typography.font_size_px, t.world_bounds()))
+            .collect();
+        assert_eq!(initial_bounds, final_bounds);
+    }
+
+    #[test]
+    fn direction_aware_margin_ui_actions_undo_cache_and_persistence() {
+        use crate::model::{
+            NotebookMarginMode, NotebookMarginPosition, PaperPresetId, ResolvedMarginSide,
+            WritingDirection,
+        };
+
+        let mut app = make_clean_clipboard_test_app();
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+
+        // 1. Start on Ivory Ruled (matte grain texture) and enable a single margin.
+        app.apply_actions(
+            vec![
+                UiAction::ApplyPaperPreset(PaperPresetId::IvoryRuled),
+                UiAction::SetPaperMargin(NotebookMarginMode::Single),
+            ],
+            vp,
+            &ctx,
+        );
+        assert_eq!(app.doc().settings.writing_direction(), WritingDirection::Ltr);
+        assert_eq!(
+            app.doc().settings.active_notebook_margin_position(),
+            NotebookMarginPosition::Auto
+        );
+        assert_eq!(
+            app.doc().settings.resolved_notebook_margin_side(),
+            Some(ResolvedMarginSide::Left)
+        );
+
+        // Prime both surface and pattern caches.
+        let active = app.active_doc;
+        let _ = app
+            .grid_cache
+            .ensure_surface_mesh(&ctx, vp, &app.docs[active])
+            .expect("matte surface cache primed");
+        let _ = app
+            .grid_cache
+            .ensure_mesh(vp, &app.docs[active], 1.0)
+            .expect("ruled mesh primed");
+        let surf_gens_before = app.grid_cache.surface_cache.generation_count;
+        let pat_rebuilds_before = app.grid_cache.rebuild_count;
+
+        // 2. Adding an Arabic RTL text object must NOT implicitly flip global paper direction.
+        let layer_idx = app.doc().active_layer;
+        let text_id = app.doc_mut().alloc_id();
+        let mut ar_text = crate::model::TextObject::new(text_id, Pos2::ZERO);
+        ar_text.typography.direction = crate::text::TextDirection::Rtl;
+        ar_text.set_plain_text("مرحبا بكم في الاستوديو");
+        app.doc_mut().layers[layer_idx].push_text(ar_text);
+        assert_eq!(app.doc().settings.writing_direction(), WritingDirection::Ltr);
+        assert_eq!(
+            app.doc().settings.resolved_notebook_margin_side(),
+            Some(ResolvedMarginSide::Left)
+        );
+
+        // 3. Explicit workspace writing direction -> RTL flips Auto margin to Right, rebuilds
+        //    pattern mesh, and leaves surface grain texture untouched.
+        app.apply_actions(
+            vec![UiAction::SetWritingDirection(WritingDirection::Rtl)],
+            vp,
+            &ctx,
+        );
+        assert_eq!(app.doc().settings.writing_direction(), WritingDirection::Rtl);
+        assert_eq!(
+            app.doc().settings.resolved_notebook_margin_side(),
+            Some(ResolvedMarginSide::Right)
+        );
+        let _ = app
+            .grid_cache
+            .ensure_surface_mesh(&ctx, vp, &app.docs[active]);
+        let _ = app.grid_cache.ensure_mesh(vp, &app.docs[active], 1.0);
+        assert_eq!(
+            app.grid_cache.surface_cache.generation_count,
+            surf_gens_before,
+            "writing direction change must not regenerate surface texture"
+        );
+        assert_eq!(app.grid_cache.rebuild_count, pat_rebuilds_before + 1);
+
+        // 4. Manual Left override wins over RTL; Double margin preserves Left override.
+        app.apply_actions(
+            vec![
+                UiAction::SetPaperMarginPosition(NotebookMarginPosition::Left),
+                UiAction::SetPaperMargin(NotebookMarginMode::Double),
+            ],
+            vp,
+            &ctx,
+        );
+        assert_eq!(
+            app.doc().settings.active_notebook_margin_position(),
+            NotebookMarginPosition::Left
+        );
+        assert_eq!(
+            app.doc().settings.resolved_notebook_margin_side(),
+            Some(ResolvedMarginSide::Left)
+        );
+
+        // 5. Undo/redo restores margin mode, margin position, and writing direction cleanly.
+        app.undo(); // undo Double -> Single
+        assert_eq!(
+            app.doc().settings.active_notebook_margin_mode(),
+            NotebookMarginMode::Single
+        );
+        app.undo(); // undo Left -> Auto (RTL => Right)
+        assert_eq!(
+            app.doc().settings.active_notebook_margin_position(),
+            NotebookMarginPosition::Auto
+        );
+        assert_eq!(
+            app.doc().settings.resolved_notebook_margin_side(),
+            Some(ResolvedMarginSide::Right)
+        );
+        app.redo();
+        assert_eq!(
+            app.doc().settings.active_notebook_margin_position(),
+            NotebookMarginPosition::Left
+        );
+
+        // 6. Full Document JSON save/load preserves writing_direction and margin.position.
+        let json = serde_json::to_string(app.doc()).expect("serialize doc");
+        let loaded: Document = serde_json::from_str(&json).expect("deserialize doc");
+        assert_eq!(loaded.settings.writing_direction(), WritingDirection::Rtl);
+        assert_eq!(
+            loaded.settings.active_notebook_margin_position(),
+            NotebookMarginPosition::Left
+        );
+        assert_eq!(
+            loaded.settings.resolved_notebook_margin_side(),
+            Some(ResolvedMarginSide::Left)
+        );
     }
 }

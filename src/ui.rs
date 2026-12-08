@@ -2,8 +2,10 @@ use crate::brush::build_live_brush_preview_stroke;
 use crate::canvas::{draw_shape, draw_stroke};
 use crate::input::{TabletDeviceInfo, TabletStatus};
 use crate::model::{
-    Camera, Document, GridType, GuideKind, Layer, MeasureUnit, PaperType, PressureCurve,
-    PressureCurvePreset, ShapeGuide, ToolKind, ToolSlot, UiTheme,
+    Camera, Document, GridType, GuideKind, Layer, MeasureUnit, NotebookMarginMode,
+    NotebookMarginPosition, PaperPatternChoice, PaperPatternKind, PaperPresetId, PaperTexture,
+    PaperType, PressureCurve, PressureCurvePreset, ResolvedMarginSide, ShapeGuide, ToolKind,
+    ToolSlot, UiTheme, WritingDirection,
 };
 use crate::palette::{color_hex, quick_swatches, studio_families};
 use crate::pressure::{evaluate_curve, sample_curve_points};
@@ -187,8 +189,25 @@ pub enum UiAction {
     },
     PolylineAddVertex,
     PolylineRemoveSelectedVertex,
+    #[allow(dead_code)]
     SetPaper(PaperType),
+    ApplyPaperPreset(PaperPresetId),
+    ResetPaperPreset,
+    SetPaperBaseColor([u8; 4]),
+    SetPaperTexture(PaperTexture),
+    SetGrainIntensity {
+        intensity: f32,
+        continuous: bool,
+    },
+    SetPaperPattern(PaperPatternChoice),
+    SetPaperMargin(NotebookMarginMode),
+    SetPaperMarginPosition(NotebookMarginPosition),
+    SetWritingDirection(WritingDirection),
+    #[allow(dead_code)]
     SetGrid(GridType),
+    /// Grid spacing slider; routed through `DrawingSettings::set_grid_spacing` so the legacy
+    /// `grid_spacing` mirror and `paper_config.pattern.spacing_x/y` stay synchronized.
+    SetGridSpacing(f32),
     SetUnit(MeasureUnit),
     SetUiTheme(UiTheme),
     /// Update system (Phase 1). Explicit user actions; never automatic.
@@ -3603,77 +3622,27 @@ pub fn draw_settings_popover(
                         .max_height(max_body_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.label(theme.rich(TypeRole::PropertyLabel, "Paper Type"));
-                            ui.add_space(space::XS + 2.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::splat(space::XS + 2.0);
-                                for paper in PaperType::ALL {
-                                    let active = doc.settings.paper == paper;
-                                    let (r, resp) = ui
-                                        .allocate_exact_size(Vec2::new(50.0, 34.0), Sense::click());
-                                    ui.painter().rect_filled(r, radius::SM as f32, paper.bg_color());
-                                    ui.painter().rect_stroke(
-                                        r,
-                                        radius::SM as f32,
-                                        EguiStroke::new(
-                                            if active { 2.0_f32 } else { 1.0_f32 },
-                                            if active { theme.accent } else { theme.border },
-                                        ),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    let txt_col = if paper.is_dark() {
-                                        Color32::WHITE
-                                    } else {
-                                        Color32::from_rgb(30, 34, 40)
-                                    };
-                                    ui.painter().text(
-                                        r.center(),
-                                        Align2::CENTER_CENTER,
-                                        paper.label(),
-                                        FontId::proportional(10.5),
-                                        txt_col,
-                                    );
-                                    if resp.clicked() {
-                                        actions.push(UiAction::SetPaper(paper));
-                                    }
-                                }
-                            });
+                            draw_paper_system_settings(ui, theme, doc, actions);
 
                             ui.add_space(space::MD);
-                            ui.label(theme.rich(TypeRole::PropertyLabel, "Grid Overlay"));
-                            ui.add_space(space::XS + 2.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::splat(space::XS + 2.0);
-                                for grid in GridType::ALL {
-                                    let st = if doc.settings.grid == grid {
-                                        PillState::Active
-                                    } else {
-                                        PillState::Idle
-                                    };
-                                    if text_pill_button(ui, theme, grid.label(), st, "") {
-                                        actions.push(UiAction::SetGrid(grid));
-                                    }
-                                }
-                            });
-
+                            separator_h(ui, theme);
                             ui.add_space(space::SM);
                             ui.horizontal(|ui| {
-                                ui.label(theme.rich(TypeRole::PropertyLabel, "Grid Spacing"));
+                                ui.label(theme.rich(TypeRole::PropertyLabel, "Writing Direction"));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(theme.rich(
-                                        TypeRole::NumericValue,
-                                        format!("{:.0} u", doc.settings.grid_spacing),
-                                    ));
+                                    ui.spacing_mut().item_spacing.x = space::XS;
+                                    for dir in WritingDirection::ALL.into_iter().rev() {
+                                        let st = if doc.settings.writing_direction() == dir {
+                                            PillState::Active
+                                        } else {
+                                            PillState::Idle
+                                        };
+                                        if text_pill_button(ui, theme, dir.label(), st, "") {
+                                            actions.push(UiAction::SetWritingDirection(dir));
+                                        }
+                                    }
                                 });
                             });
-                            ui.add_space(space::XS);
-                            studio_slider(
-                                ui,
-                                theme,
-                                &mut doc.settings.grid_spacing,
-                                16.0..=96.0,
-                                false,
-                            );
 
                             ui.add_space(space::MD);
                             ui.label(theme.rich(TypeRole::PropertyLabel, "Measurement Units"));
@@ -3855,6 +3824,532 @@ pub fn draw_settings_popover(
                         });
                 });
         });
+}
+
+/// Short card label fitting cleanly inside the 3-column preset swatch grid.
+fn paper_preset_short_label(id: PaperPresetId) -> &'static str {
+    match id {
+        PaperPresetId::PlainWhite => "Plain White",
+        PaperPresetId::IvoryPlain => "Ivory Plain",
+        PaperPresetId::IvoryRuled => "Ivory Ruled",
+        PaperPresetId::CollegeRuled => "College",
+        PaperPresetId::LegalPad => "Legal Pad",
+        PaperPresetId::EngineeringGraph => "Eng. Graph",
+        PaperPresetId::CreamDotGrid => "Cream Dot",
+        PaperPresetId::IsometricPaper => "Isometric",
+        PaperPresetId::KraftPlain => "Kraft Plain",
+    }
+}
+
+/// Compact collapsible section header matching Draft Studio's minimal floating panel language.
+fn paper_collapsible_section(
+    ui: &mut Ui,
+    theme: &Theme,
+    id_salt: &str,
+    title: &str,
+    summary: &str,
+    default_open: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let state_id = Id::new(("workspace_paper_section", id_salt));
+    let mut open = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<bool>(state_id).unwrap_or(default_open));
+
+    let row_w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 22.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, radius::SM as f32, theme.surface_alt);
+    }
+    let chevron = if open { "▾" } else { "▸" };
+    ui.painter().text(
+        Pos2::new(rect.min.x + 2.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        format!("{chevron} {title}"),
+        TypeRole::PropertyLabel.font_id(),
+        theme.text_muted,
+    );
+    ui.painter().text(
+        Pos2::new(rect.max.x - 4.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        summary,
+        TypeRole::HelperText.font_id(),
+        theme.text_muted,
+    );
+    if resp.clicked() {
+        open = !open;
+        ui.ctx().data_mut(|d| d.insert_temp(state_id, open));
+    }
+
+    if open {
+        ui.add_space(space::XS + 2.0);
+        add_contents(ui);
+    }
+}
+
+/// Draw a single compact preset swatch card with a miniature vector preview of surface + pattern.
+fn draw_paper_preset_card(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: PaperPresetId,
+    writing_direction: WritingDirection,
+    is_active: bool,
+    is_modified: bool,
+) -> bool {
+    let preset = id.preset();
+    let bg = preset.surface.base_color32();
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(86.0, 38.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let painter = ui.painter();
+    painter.rect_filled(r, radius::SM as f32, bg);
+
+    // Subtle miniature pattern preview in the upper band of the swatch card
+    let preview = Rect::from_min_max(
+        Pos2::new(r.min.x + 5.0, r.min.y + 4.0),
+        Pos2::new(r.max.x - 5.0, r.max.y - 16.0),
+    );
+    let pat_ink = Color32::from_rgba_unmultiplied(
+        preset.pattern.color[0],
+        preset.pattern.color[1],
+        preset.pattern.color[2],
+        ((preset.pattern.opacity * 255.0).clamp(58.0, 145.0)) as u8,
+    );
+    match preset.pattern.kind {
+        PaperPatternKind::Plain => {
+            if preset.surface.texture != PaperTexture::Smooth {
+                let speck = Color32::from_rgba_unmultiplied(80, 68, 52, 42);
+                for &(fx, fy) in &[(0.18, 0.30), (0.44, 0.62), (0.72, 0.35), (0.84, 0.72)] {
+                    let pt = Pos2::new(
+                        preview.min.x + preview.width() * fx,
+                        preview.min.y + preview.height() * fy,
+                    );
+                    if preset.surface.texture == PaperTexture::Fibrous {
+                        painter.line_segment(
+                            [
+                                Pos2::new(pt.x - 3.0, pt.y - 1.0),
+                                Pos2::new(pt.x + 3.0, pt.y + 1.0),
+                            ],
+                            EguiStroke::new(0.8_f32, speck),
+                        );
+                    } else {
+                        painter.circle_filled(pt, 0.9, speck);
+                    }
+                }
+            }
+        }
+        PaperPatternKind::Ruled => {
+            let rows = if preset.pattern.spacing_y <= 30.0 {
+                4
+            } else {
+                3
+            };
+            for i in 0..rows {
+                let t = (i as f32 + 0.5) / (rows as f32);
+                let y = preview.min.y + preview.height() * t;
+                painter.line_segment(
+                    [Pos2::new(preview.min.x, y), Pos2::new(preview.max.x, y)],
+                    EguiStroke::new(0.7_f32, pat_ink),
+                );
+            }
+            if let Some(margin) = preset.pattern.margin {
+                let m_col = Color32::from_rgba_unmultiplied(
+                    margin.color[0],
+                    margin.color[1],
+                    margin.color[2],
+                    155,
+                );
+                let side = margin.position.resolve(writing_direction);
+                let (mx, gap) = match side {
+                    ResolvedMarginSide::Left => (preview.min.x + 11.0, 2.2),
+                    ResolvedMarginSide::Right => (preview.max.x - 11.0, -2.2),
+                };
+                painter.line_segment(
+                    [Pos2::new(mx, preview.min.y), Pos2::new(mx, preview.max.y)],
+                    EguiStroke::new(0.8_f32, m_col),
+                );
+                if margin.double_line {
+                    painter.line_segment(
+                        [
+                            Pos2::new(mx + gap, preview.min.y),
+                            Pos2::new(mx + gap, preview.max.y),
+                        ],
+                        EguiStroke::new(0.7_f32, m_col),
+                    );
+                }
+            }
+        }
+        PaperPatternKind::Graph => {
+            for i in 1..=5 {
+                let x = preview.min.x + preview.width() * (i as f32 / 6.0);
+                painter.line_segment(
+                    [Pos2::new(x, preview.min.y), Pos2::new(x, preview.max.y)],
+                    EguiStroke::new(0.65_f32, pat_ink),
+                );
+            }
+            for j in 1..=2 {
+                let y = preview.min.y + preview.height() * (j as f32 / 3.0);
+                painter.line_segment(
+                    [Pos2::new(preview.min.x, y), Pos2::new(preview.max.x, y)],
+                    EguiStroke::new(0.65_f32, pat_ink),
+                );
+            }
+        }
+        PaperPatternKind::Dot => {
+            for i in 1..=5 {
+                let x = preview.min.x + preview.width() * (i as f32 / 6.0);
+                for j in 1..=2 {
+                    let y = preview.min.y + preview.height() * (j as f32 / 3.0);
+                    painter.circle_filled(Pos2::new(x, y), 1.0, pat_ink);
+                }
+            }
+        }
+        PaperPatternKind::Isometric => {
+            let clipped = painter.with_clip_rect(preview);
+            let h = preview.height();
+            let dx = h * 1.15;
+            for k in -1..=4 {
+                let x0 = preview.min.x + (k as f32) * 16.0;
+                clipped.line_segment(
+                    [
+                        Pos2::new(x0, preview.max.y),
+                        Pos2::new(x0 + dx, preview.min.y),
+                    ],
+                    EguiStroke::new(0.65_f32, pat_ink),
+                );
+                clipped.line_segment(
+                    [
+                        Pos2::new(x0, preview.min.y),
+                        Pos2::new(x0 + dx, preview.max.y),
+                    ],
+                    EguiStroke::new(0.65_f32, pat_ink),
+                );
+            }
+        }
+    }
+
+    let stroke_color = if is_active {
+        theme.accent
+    } else if resp.hovered() {
+        theme.text_muted
+    } else {
+        theme.border
+    };
+    painter.rect_stroke(
+        r,
+        radius::SM as f32,
+        EguiStroke::new(if is_active { 2.0_f32 } else { 1.0_f32 }, stroke_color),
+        egui::StrokeKind::Inside,
+    );
+
+    if is_active && is_modified {
+        painter.circle_filled(Pos2::new(r.max.x - 6.0, r.min.y + 6.0), 2.5, theme.accent);
+    }
+
+    let txt_col = if preset.surface.is_dark() {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(30, 34, 40)
+    };
+    painter.text(
+        Pos2::new(r.center().x, r.max.y - 8.5),
+        Align2::CENTER_CENTER,
+        paper_preset_short_label(id),
+        FontId::proportional(10.0),
+        txt_col,
+    );
+
+    let tip = if preset.surface.texture == PaperTexture::Smooth {
+        format!("{} · Smooth · {}", preset.name, preset.pattern.kind.label())
+    } else {
+        format!(
+            "{} · {} ({:.0}%) · {}",
+            preset.name,
+            preset.surface.texture.label(),
+            preset.surface.effective_grain_intensity() * 100.0,
+            preset.pattern.kind.label()
+        )
+    };
+    resp.on_hover_text(tip).clicked()
+}
+
+/// Paper System controls inside the Workspace & Canvas panel (Presets, Surface, Pattern).
+fn draw_paper_system_settings(
+    ui: &mut Ui,
+    theme: &Theme,
+    doc: &Document,
+    actions: &mut Vec<UiAction>,
+) {
+    let paper_cfg = &doc.settings.paper_config;
+    let is_modified = paper_cfg.is_modified_from_preset();
+
+    // 1) Paper Presets (9 built-in presets + active/modified status + Reset)
+    ui.horizontal(|ui| {
+        ui.label(theme.rich(TypeRole::PropertyLabel, "Paper Presets"));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if is_modified {
+                if text_pill_button(
+                    ui,
+                    theme,
+                    "Reset",
+                    PillState::Idle,
+                    "Reset customized paper back to active preset defaults",
+                ) {
+                    actions.push(UiAction::ResetPaperPreset);
+                }
+                ui.add_space(space::XS);
+                ui.label(theme.rich(TypeRole::HelperText, "Modified"));
+            } else if let Some(preset_id) = paper_cfg.preset {
+                ui.label(theme.rich(TypeRole::HelperText, preset_id.name()));
+            } else {
+                ui.label(theme.rich(TypeRole::HelperText, "Custom"));
+            }
+        });
+    });
+    ui.add_space(space::XS + 2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+        for id in PaperPresetId::ALL {
+            let is_active = paper_cfg.preset == Some(id);
+            if draw_paper_preset_card(
+                ui,
+                theme,
+                id,
+                doc.settings.writing_direction(),
+                is_active,
+                is_active && is_modified,
+            ) {
+                actions.push(UiAction::ApplyPaperPreset(id));
+            }
+        }
+    });
+
+    ui.add_space(space::MD);
+    separator_h(ui, theme);
+    ui.add_space(space::XS + 2.0);
+
+    // 2) Surface Controls (Base Color, Texture, Grain Intensity)
+    let surface = &paper_cfg.surface;
+    let surface_summary = if surface.texture == PaperTexture::Smooth {
+        "Smooth".to_string()
+    } else {
+        format!(
+            "{} · {:.0}%",
+            surface.texture.label(),
+            surface.effective_grain_intensity() * 100.0
+        )
+    };
+    paper_collapsible_section(
+        ui,
+        theme,
+        "surface",
+        "Surface",
+        &surface_summary,
+        true,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme.rich(TypeRole::HelperText, "Base Color"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let hex = color_hex(surface.base_color32());
+                    ui.label(theme.rich(TypeRole::BadgeNumeric, hex));
+                    let (chip, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                    ui.painter().rect_filled(chip, 3.0, surface.base_color32());
+                    ui.painter().rect_stroke(
+                        chip,
+                        3.0,
+                        EguiStroke::new(1.0_f32, theme.border),
+                        egui::StrokeKind::Inside,
+                    );
+                });
+            });
+            ui.add_space(space::XS);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(5.0);
+                for paper in PaperType::ALL {
+                    let swatch_rgba = paper.bg_color().to_srgba_unmultiplied();
+                    let active = surface.base_color == swatch_rgba;
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(49.0, 26.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    ui.painter()
+                        .rect_filled(r, radius::SM as f32, paper.bg_color());
+                    ui.painter().rect_stroke(
+                        r,
+                        radius::SM as f32,
+                        EguiStroke::new(
+                            if active { 2.0_f32 } else { 1.0_f32 },
+                            if active { theme.accent } else { theme.border },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    let txt_col = if paper.is_dark() {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(30, 34, 40)
+                    };
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        paper.label(),
+                        FontId::proportional(10.0),
+                        txt_col,
+                    );
+                    if resp.clicked() {
+                        actions.push(UiAction::SetPaperBaseColor(swatch_rgba));
+                    }
+                }
+            });
+
+            ui.add_space(space::SM);
+            ui.label(theme.rich(TypeRole::HelperText, "Texture"));
+            ui.add_space(space::XS);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(space::XS + 2.0);
+                for tex in PaperTexture::ALL {
+                    let st = if surface.texture == tex {
+                        PillState::Active
+                    } else {
+                        PillState::Idle
+                    };
+                    if text_pill_button(ui, theme, tex.label(), st, "") {
+                        actions.push(UiAction::SetPaperTexture(tex));
+                    }
+                }
+            });
+
+            // Hide irrelevant grain controls when Smooth is selected
+            if surface.texture != PaperTexture::Smooth {
+                ui.add_space(space::SM);
+                let mut grain = surface.effective_grain_intensity();
+                ui.horizontal(|ui| {
+                    ui.label(theme.rich(TypeRole::HelperText, "Grain Intensity"));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            theme.rich(TypeRole::NumericValue, format!("{:.0}%", grain * 100.0)),
+                        );
+                    });
+                });
+                ui.add_space(space::XS);
+                let (changed, continuous) =
+                    studio_slider_detailed(ui, theme, &mut grain, 0.0..=1.0, false);
+                if changed {
+                    actions.push(UiAction::SetGrainIntensity {
+                        intensity: grain,
+                        continuous,
+                    });
+                }
+            }
+        },
+    );
+
+    ui.add_space(space::SM);
+    separator_h(ui, theme);
+    ui.add_space(space::XS + 2.0);
+
+    // 3) Pattern Controls (6 pattern choices + Spacing + Ruled Notebook Margin)
+    let active_choice = doc.settings.active_pattern_choice();
+    let pattern_summary = if paper_cfg.pattern.kind == PaperPatternKind::Plain {
+        "Plain".to_string()
+    } else {
+        format!(
+            "{} · {:.0} u",
+            active_choice.label(),
+            doc.settings.grid_spacing
+        )
+    };
+    paper_collapsible_section(
+        ui,
+        theme,
+        "pattern",
+        "Pattern",
+        &pattern_summary,
+        true,
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(space::XS + 2.0);
+                for choice in PaperPatternChoice::ALL {
+                    let st = if active_choice == choice {
+                        PillState::Active
+                    } else {
+                        PillState::Idle
+                    };
+                    if text_pill_button(ui, theme, choice.label(), st, "") {
+                        actions.push(UiAction::SetPaperPattern(choice));
+                    }
+                }
+            });
+
+            if paper_cfg.pattern.kind != PaperPatternKind::Plain {
+                ui.add_space(space::SM);
+                let spacing_label = if paper_cfg.pattern.kind == PaperPatternKind::Ruled {
+                    "Line Spacing"
+                } else {
+                    "Grid Spacing"
+                };
+                ui.horizontal(|ui| {
+                    ui.label(theme.rich(TypeRole::HelperText, spacing_label));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(theme.rich(
+                            TypeRole::NumericValue,
+                            format!("{:.0} u", doc.settings.grid_spacing),
+                        ));
+                    });
+                });
+                ui.add_space(space::XS);
+                let mut grid_spacing = doc.settings.grid_spacing;
+                if studio_slider(ui, theme, &mut grid_spacing, 16.0..=96.0, false) {
+                    actions.push(UiAction::SetGridSpacing(grid_spacing));
+                }
+            }
+
+            if paper_cfg.pattern.kind == PaperPatternKind::Ruled {
+                ui.add_space(space::SM);
+                let active_margin = doc.settings.active_notebook_margin_mode();
+                ui.horizontal(|ui| {
+                    ui.label(theme.rich(TypeRole::HelperText, "Margin"));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = space::XS;
+                        for mode in NotebookMarginMode::ALL.into_iter().rev() {
+                            let st = if active_margin == mode {
+                                PillState::Active
+                            } else {
+                                PillState::Idle
+                            };
+                            if text_pill_button(ui, theme, mode.label(), st, "") {
+                                actions.push(UiAction::SetPaperMargin(mode));
+                            }
+                        }
+                    });
+                });
+
+                if active_margin != NotebookMarginMode::Off {
+                    ui.add_space(space::XS + 2.0);
+                    let active_pos = doc.settings.active_notebook_margin_position();
+                    ui.horizontal(|ui| {
+                        ui.label(theme.rich(TypeRole::HelperText, "Margin Side"));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = space::XS;
+                            for pos in NotebookMarginPosition::ALL.into_iter().rev() {
+                                let st = if active_pos == pos {
+                                    PillState::Active
+                                } else {
+                                    PillState::Idle
+                                };
+                                if text_pill_button(ui, theme, pos.label(), st, "") {
+                                    actions.push(UiAction::SetPaperMarginPosition(pos));
+                                }
+                            }
+                        });
+                    });
+                }
+            }
+        },
+    );
 }
 
 /// Bottom floating Contextual Selection Bar (mixed strokes & shapes) or balanced Status Pill.
@@ -6840,5 +7335,62 @@ mod tests {
         assert!(mr.min.x > scr.center().x, "math right");
         assert!(lr.min.y < sr.min.y, "workspace below layers");
         assert!(sr.min.y < mr.min.y, "math below workspace");
+    }
+
+    #[test]
+    fn workspace_settings_panel_renders_paper_system_in_light_and_dark_themes() {
+        let tablet = TabletDiagnostics {
+            session_label: "Test",
+            status: TabletStatus::NoDevicesDetected {
+                note: "none".to_string(),
+            },
+            devices: &[],
+            live_pressure: None,
+            live_tilt: None,
+            backend_note: None,
+        };
+        let updates = crate::update::UpdateManager::new();
+
+        for ui_theme in [UiTheme::Light, UiTheme::Dark] {
+            let theme = Theme::for_mode(ui_theme);
+            for preset in [
+                PaperPresetId::PlainWhite,   // Smooth + Plain (grain & spacing hidden)
+                PaperPresetId::CreamDotGrid, // Cotton + Dot Grid
+                PaperPresetId::LegalPad,     // Matte + Ruled + Double Margin
+                PaperPresetId::KraftPlain,   // Fibrous + Plain
+            ] {
+                let ctx = Context::default();
+                let mut doc = Document::new_blank("ui-paper", "UI Paper");
+                doc.settings.apply_preset(preset);
+                if preset == PaperPresetId::CreamDotGrid {
+                    // Exercise modified preset + Reset button state
+                    doc.settings.set_paper_texture(PaperTexture::Fibrous);
+                    doc.settings.set_grain_intensity(0.55);
+                }
+
+                let mut actions = Vec::new();
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0))),
+                    ..Default::default()
+                };
+                ctx.begin_pass(input);
+                draw_settings_popover(
+                    &ctx,
+                    &theme,
+                    &mut doc,
+                    ui_theme,
+                    false,
+                    &tablet,
+                    &updates,
+                    &mut actions,
+                );
+                let out = ctx.end_pass();
+                assert!(
+                    !out.shapes.is_empty(),
+                    "settings panel should emit shapes for {ui_theme:?}/{preset:?}"
+                );
+                assert!(actions.is_empty());
+            }
+        }
     }
 }

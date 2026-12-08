@@ -841,7 +841,7 @@ pub fn render_svg_string(doc: &Document) -> String {
     let rect = bounds
         .unwrap_or(Rect::from_center_size(Pos2::ZERO, egui::vec2(800.0, 600.0)))
         .expand(48.0);
-    let bg = doc.settings.paper.bg_color();
+    let bg = doc.settings.paper_config.surface.base_color32();
 
     let mut svg = String::with_capacity(8192);
     svg.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -1551,5 +1551,95 @@ mod tests {
             rule_w >= 0.739,
             "fraction rule width {rule_w:.4} should cover V right ink edge (0.739)"
         );
+    }
+
+    #[test]
+    fn svg_background_uses_canonical_paper_config_surface_and_matches_canvas() {
+        use crate::canvas::resolved_surface_bg_color;
+        use crate::model::{PaperPresetId, PaperType};
+
+        // 1. Built-in preset whose surface color has no exact legacy PaperType match (Legal Pad).
+        let mut preset_doc = Document::new_blank("legal-svg", "Legal Pad");
+        preset_doc.settings.apply_preset(PaperPresetId::LegalPad);
+        let canvas_bg = resolved_surface_bg_color(&preset_doc);
+        assert_ne!(
+            canvas_bg,
+            preset_doc.settings.paper.bg_color(),
+            "LegalPad surface must differ from nearest legacy PaperType approximation"
+        );
+        let svg = render_svg_string(&preset_doc);
+        let expected_fill = format!(
+            "fill=\"rgb({},{},{})\"",
+            canvas_bg.r(),
+            canvas_bg.g(),
+            canvas_bg.b()
+        );
+        assert!(
+            svg.contains(&expected_fill),
+            "SVG background must match canonical canvas color {expected_fill}; got:\n{svg}"
+        );
+
+        // 2. Arbitrary custom PaperConfig surface color unrepresentable by any legacy PaperType.
+        let mut custom_doc = Document::new_blank("custom-svg", "Custom Surface");
+        custom_doc.settings.paper_config.surface.base_color = [183, 219, 197, 255];
+        custom_doc.settings.sync_legacy_mirrors();
+        let custom_canvas_bg = resolved_surface_bg_color(&custom_doc);
+        assert_eq!(
+            [
+                custom_canvas_bg.r(),
+                custom_canvas_bg.g(),
+                custom_canvas_bg.b()
+            ],
+            [183, 219, 197]
+        );
+        assert_ne!(custom_canvas_bg, custom_doc.settings.paper.bg_color());
+        let custom_svg = render_svg_string(&custom_doc);
+        assert!(
+            custom_svg.contains("fill=\"rgb(183,219,197)\""),
+            "SVG must export canonical custom PaperConfig surface; got:\n{custom_svg}"
+        );
+
+        // 3. Migrated legacy v1 documents keep exact original legacy PaperType background colors.
+        for (paper_str, paper) in [
+            ("DraftingPaper", PaperType::DraftingPaper),
+            ("PureWhite", PaperType::PureWhite),
+            ("Kraft", PaperType::Kraft),
+            ("Blueprint", PaperType::Blueprint),
+            ("Darkroom", PaperType::Darkroom),
+        ] {
+            let legacy_json = format!(
+                r#"{{
+                    "id": "leg-svg-{paper_str}",
+                    "title": "Legacy",
+                    "camera": {{ "center": [0.0, 0.0], "zoom": 1.0 }},
+                    "settings": {{
+                        "paper": "{paper_str}",
+                        "grid": "Dot",
+                        "grid_spacing": 32.0,
+                        "snap_to_grid": false,
+                        "show_measurements": true,
+                        "unit": "Millimeters"
+                    }},
+                    "layers": [],
+                    "active_layer": 0,
+                    "next_id": 10
+                }}"#
+            );
+            let mut doc: Document = serde_json::from_str(&legacy_json).expect("parse legacy doc");
+            doc.normalize_loaded();
+            let expected = paper.bg_color();
+            assert_eq!(resolved_surface_bg_color(&doc), expected);
+            let leg_svg = render_svg_string(&doc);
+            let expected_attr = format!(
+                "fill=\"rgb({},{},{})\"",
+                expected.r(),
+                expected.g(),
+                expected.b()
+            );
+            assert!(
+                leg_svg.contains(&expected_attr),
+                "legacy {paper_str} SVG must keep {expected_attr}"
+            );
+        }
     }
 }

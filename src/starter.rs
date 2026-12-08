@@ -1,8 +1,8 @@
 use crate::geometry::refresh_stroke_cache;
 use crate::image::{ImageAsset, ImageCrop, ImageFormat, ImageObject};
 use crate::model::{
-    BrushParams, Camera, Document, DrawingSettings, GridType, Layer, MeasureUnit, PaperType,
-    PressureMapping, PressureProvenance, Stroke, StrokePoint, StrokeRenderCache, ToolKind,
+    BrushParams, Camera, Document, DrawingSettings, GridType, Layer, PaperType, PressureMapping,
+    PressureProvenance, Stroke, StrokePoint, StrokeRenderCache, ToolKind,
 };
 use crate::shapes::Transform;
 
@@ -801,14 +801,7 @@ pub fn architectural_pavilion_doc() -> Document {
             center: [10.0, 8.0],
             zoom: 1.0,
         },
-        settings: DrawingSettings {
-            paper: PaperType::DraftingPaper,
-            grid: GridType::Dot,
-            grid_spacing: 32.0,
-            snap_to_grid: false,
-            show_measurements: true,
-            unit: MeasureUnit::Millimeters,
-        },
+        settings: DrawingSettings::from_legacy(PaperType::DraftingPaper, GridType::Dot, 32.0),
         layers: vec![construction, washes, ink, notes],
         active_layer: 2,
         next_id,
@@ -936,14 +929,7 @@ pub fn industrial_lamp_doc() -> Document {
         id: "studio-lamp".to_string(),
         title: "Articulated Lamp Blueprint".to_string(),
         camera: Camera::default(),
-        settings: DrawingSettings {
-            paper: PaperType::Blueprint,
-            grid: GridType::Square,
-            grid_spacing: 32.0,
-            snap_to_grid: false,
-            show_measurements: true,
-            unit: MeasureUnit::Millimeters,
-        },
+        settings: DrawingSettings::from_legacy(PaperType::Blueprint, GridType::Square, 32.0),
         layers: vec![light, base],
         active_layer: 1,
         next_id,
@@ -1168,14 +1154,7 @@ pub fn shapes_verification_doc() -> Document {
             center: [5.0, 10.0],
             zoom: 1.0,
         },
-        settings: DrawingSettings {
-            paper: PaperType::DraftingPaper,
-            grid: GridType::Dot,
-            grid_spacing: 32.0,
-            snap_to_grid: false,
-            show_measurements: true,
-            unit: MeasureUnit::Millimeters,
-        },
+        settings: DrawingSettings::from_legacy(PaperType::DraftingPaper, GridType::Dot, 32.0),
         layers: vec![base_fills, outlines, overlay],
         active_layer: 1,
         next_id: 400,
@@ -1427,12 +1406,8 @@ pub fn brushes_showcase_doc(zoom: f32, center: [f32; 2]) -> Document {
         title: "Pen & Brush Engine Showcase".to_string(),
         camera: Camera { center, zoom },
         settings: DrawingSettings {
-            paper: PaperType::DraftingPaper,
-            grid: GridType::Dot,
-            grid_spacing: 32.0,
-            snap_to_grid: false,
             show_measurements: false,
-            unit: MeasureUnit::Millimeters,
+            ..DrawingSettings::from_legacy(PaperType::DraftingPaper, GridType::Dot, 32.0)
         },
         layers: vec![washes, ink, tech],
         active_layer: 1,
@@ -1782,12 +1757,8 @@ pub fn handwriting_verification_doc(zoom: f32, center: [f32; 2]) -> Document {
         title: "Handwriting & AA Verification".to_string(),
         camera: Camera { center, zoom },
         settings: DrawingSettings {
-            paper: PaperType::DraftingPaper,
-            grid: GridType::Dot,
-            grid_spacing: 32.0,
-            snap_to_grid: false,
             show_measurements: false,
-            unit: MeasureUnit::Millimeters,
+            ..DrawingSettings::from_legacy(PaperType::DraftingPaper, GridType::Dot, 32.0)
         },
         layers: vec![layer],
         active_layer: 0,
@@ -1882,8 +1853,8 @@ fn sample_image_jpeg() -> Vec<u8> {
 /// Phase 2 image showcase for automated screenshots and manual verification.
 pub fn images_showcase_doc(preset: crate::app::ShowcasePreset) -> Document {
     let mut doc = Document::new_blank("image-showcase", "Image Engine Showcase");
-    doc.settings.paper = PaperType::DraftingPaper;
-    doc.settings.grid = GridType::Dot;
+    doc.settings.set_legacy_paper(PaperType::DraftingPaper);
+    doc.settings.set_legacy_grid(GridType::Dot);
     doc.settings.show_measurements = true;
     doc.layers = vec![Layer::new(1, "Reference"), Layer::new(2, "Markup")];
     doc.active_layer = 1;

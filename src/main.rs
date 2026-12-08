@@ -19,6 +19,8 @@ mod input_wayland;
 mod math_poc;
 mod model;
 mod palette;
+mod paper;
+mod paper_surface;
 mod pressure;
 mod shapes;
 mod starter;

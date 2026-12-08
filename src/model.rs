@@ -1,4 +1,11 @@
 use crate::image::{ImageAssetStore, ImageObject};
+use crate::paper::{closest_legacy_paper, legacy_pattern_color_and_opacity, sanitize_spacing};
+#[allow(unused_imports)]
+pub use crate::paper::{
+    NotebookMargin, NotebookMarginMode, NotebookMarginPosition, PaperConfig, PaperPattern,
+    PaperPatternChoice, PaperPatternKind, PaperPreset, PaperPresetId, PaperSurface, PaperTexture,
+    ResolvedMarginSide, WritingDirection, DRAWING_SETTINGS_SCHEMA_VERSION,
+};
 use crate::shapes::VectorShape;
 use egui::{Color32, Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
@@ -1743,6 +1750,17 @@ impl PaperType {
     pub fn is_dark(self) -> bool {
         matches!(self, PaperType::Blueprint | PaperType::Darkroom)
     }
+
+    /// Convert this legacy `PaperType` into a `PaperSurface` preserving its exact background color.
+    #[allow(dead_code)]
+    pub fn to_surface(self) -> PaperSurface {
+        PaperSurface::from_legacy(self)
+    }
+
+    /// Map a `PaperSurface` to the closest legacy `PaperType` by sRGB color distance.
+    pub fn from_surface(surface: &PaperSurface) -> Self {
+        closest_legacy_paper(surface)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1768,6 +1786,17 @@ impl GridType {
             GridType::Isometric => "Isometric",
             GridType::None => "Off",
         }
+    }
+
+    /// Convert this legacy `GridType` into a `PaperPatternKind`.
+    #[allow(dead_code)]
+    pub fn to_pattern_kind(self) -> PaperPatternKind {
+        PaperPatternKind::from_legacy_grid(self)
+    }
+
+    /// Map a `PaperPatternKind` back to the closest legacy `GridType`.
+    pub fn from_pattern_kind(kind: PaperPatternKind) -> Self {
+        kind.to_legacy_grid()
     }
 }
 
@@ -1896,26 +1925,550 @@ impl Camera {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Per-document drawing settings.
+///
+/// # Canonical precedence contract (schema v2)
+///
+/// `paper_config` is the single source of truth for paper appearance. The legacy fields
+/// `paper`, `grid`, and `grid_spacing` are **derived mirrors** — a deterministic projection of
+/// `paper_config` (see [`DrawingSettings::sync_legacy_mirrors`]) kept so the Phase 1 renderer,
+/// export, snapping, and older app versions keep working. All mutations must go through the
+/// `DrawingSettings` setters (`set_legacy_paper`, `set_legacy_grid`, `set_grid_spacing`,
+/// `apply_preset`), each of which re-projects the mirrors.
+///
+/// Documents written by a *newer* schema than this build understands are loaded in a
+/// read-preserving mode: `schema_version` is never downgraded, legacy mirrors are taken as-is,
+/// and the unparsed newer `paper_config` plus any unknown fields are written back verbatim.
+#[derive(Debug, Clone, PartialEq)]
 pub struct DrawingSettings {
+    /// Serialization schema version (`2` for current Paper System format; absent or `1` in legacy docs).
+    pub schema_version: u32,
+    /// Legacy mirror of `paper_config.surface` (nearest legacy paper). Read-only by contract.
     pub paper: PaperType,
+    /// Legacy mirror of `paper_config.pattern.kind`. Read-only by contract.
     pub grid: GridType,
+    /// Legacy mirror of `paper_config.pattern` spacing (world units). Read-only by contract.
     pub grid_spacing: f32,
     pub snap_to_grid: bool,
     pub show_measurements: bool,
     pub unit: MeasureUnit,
+    /// Explicit document/workspace writing direction (`Ltr` or `Rtl`), used by direction-aware
+    /// paper features such as `NotebookMarginPosition::Auto`.
+    pub writing_direction: WritingDirection,
+    /// Structured paper configuration separating surface appearance, pattern, and preset.
+    pub paper_config: PaperConfig,
+    /// Opaque settings fields this build does not understand (unknown keys, and the raw
+    /// `paper_config` of future-schema documents). Written back verbatim on save.
+    pub preserved_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for DrawingSettings {
     fn default() -> Self {
-        Self {
-            paper: PaperType::DraftingPaper,
-            grid: GridType::Dot,
-            grid_spacing: 32.0,
+        Self::from_legacy(PaperType::DraftingPaper, GridType::Dot, 32.0)
+    }
+}
+
+impl DrawingSettings {
+    /// Construct settings from legacy `(PaperType, GridType, grid_spacing)` with a synchronized
+    /// `paper_config`.
+    pub fn from_legacy(paper: PaperType, grid: GridType, grid_spacing: f32) -> Self {
+        let grid_spacing = sanitize_spacing(grid_spacing);
+        let mut settings = Self {
+            schema_version: DRAWING_SETTINGS_SCHEMA_VERSION,
+            paper,
+            grid,
+            grid_spacing,
             snap_to_grid: false,
             show_measurements: true,
             unit: MeasureUnit::Millimeters,
+            writing_direction: WritingDirection::Ltr,
+            paper_config: PaperConfig::from_legacy(paper, grid, grid_spacing),
+            preserved_fields: serde_json::Map::new(),
+        };
+        settings.sync_legacy_mirrors();
+        settings
+    }
+
+    /// `true` if this document was written by a newer schema than this build understands.
+    pub fn is_future_schema(&self) -> bool {
+        self.schema_version > DRAWING_SETTINGS_SCHEMA_VERSION
+    }
+
+    /// Re-project the legacy mirror fields from canonical `paper_config`:
+    /// - `paper` = nearest legacy `PaperType` to `surface.base_color` (exact for legacy colors),
+    /// - `grid` = `pattern.kind.to_legacy_grid()` (`Ruled`/`Plain` -> `None`),
+    /// - `grid_spacing` = `pattern.legacy_spacing()` (`spacing_y` for `Ruled`, else `spacing_x`).
+    pub fn sync_legacy_mirrors(&mut self) {
+        self.paper = PaperType::from_surface(&self.paper_config.surface);
+        self.grid = GridType::from_pattern_kind(self.paper_config.pattern.kind);
+        self.grid_spacing = self.paper_config.pattern.legacy_spacing();
+    }
+
+    /// `true` if the legacy mirror fields equal the projection of `paper_config`.
+    #[allow(dead_code)]
+    pub fn legacy_mirrors_consistent(&self) -> bool {
+        let mut projected = self.clone();
+        projected.sync_legacy_mirrors();
+        projected.paper == self.paper
+            && projected.grid == self.grid
+            && projected.grid_spacing.to_bits() == self.grid_spacing.to_bits()
+    }
+
+    /// Construct settings initialized from a built-in `PaperPresetId`.
+    #[allow(dead_code)]
+    pub fn from_preset(preset_id: PaperPresetId) -> Self {
+        let mut settings = Self::default();
+        settings.apply_preset(preset_id);
+        settings
+    }
+
+    /// Apply a built-in `PaperPresetId`.
+    ///
+    /// Contract: replaces `paper_config` with the preset (setting provenance) and re-projects the
+    /// legacy mirrors. This is the only supported way to apply a preset to a document;
+    /// `PaperConfig::apply_preset` alone does not update mirrors.
+    pub fn apply_preset(&mut self, preset_id: PaperPresetId) {
+        self.paper_config.apply_preset(preset_id);
+        self.sync_legacy_mirrors();
+    }
+
+    /// Restore `surface` and `pattern` back to the active preset's immutable definition and
+    /// re-project legacy mirrors. Returns `true` if a preset was present and restored.
+    pub fn reset_to_preset(&mut self) -> bool {
+        if self.paper_config.reset_to_preset() {
+            self.sync_legacy_mirrors();
+            true
+        } else {
+            false
         }
+    }
+
+    /// Update the canonical paper surface base color without losing texture, grain intensity,
+    /// pattern geometry, or preset provenance.
+    ///
+    /// On uncustomized legacy documents (no preset provenance and pattern ink matching the
+    /// previous legacy paper's default ink), adapts pattern ink to match the nearest legacy paper
+    /// so dark surfaces (e.g. Blueprint / Darkroom) remain legible. On preset or custom-ink
+    /// documents, pattern ink is left untouched so surface-only color changes do not rebuild
+    /// pattern geometry.
+    pub fn set_paper_base_color(&mut self, color: [u8; 4]) {
+        if self.paper_config.surface.base_color == color {
+            return;
+        }
+        let prev_paper = self.paper;
+        let (prev_color, prev_opacity) = legacy_pattern_color_and_opacity(prev_paper);
+        let follow_legacy_ink = self.paper_config.preset.is_none()
+            && self.paper_config.pattern.color == prev_color
+            && (self.paper_config.pattern.opacity - prev_opacity).abs() < 1e-4;
+
+        self.paper_config.surface.base_color = color;
+        if follow_legacy_ink {
+            let next_paper = PaperType::from_surface(&self.paper_config.surface);
+            let (ink, opacity) = legacy_pattern_color_and_opacity(next_paper);
+            self.paper_config.pattern.color = ink;
+            self.paper_config.pattern.opacity = opacity;
+        }
+        self.sync_legacy_mirrors();
+    }
+
+    /// Switch the paper surface texture without modifying `base_color`, `pattern`, or preset
+    /// provenance.
+    ///
+    /// - `PaperTexture::Smooth` disables grain (`grain_intensity = None`).
+    /// - Switching from `Smooth` (or `0%` grain) to a textured variant initializes that variant's
+    ///   calibrated default grain intensity.
+    /// - Switching between textured variants preserves the user's current grain intensity.
+    pub fn set_paper_texture(&mut self, texture: PaperTexture) {
+        let surface = &mut self.paper_config.surface;
+        if surface.texture == texture {
+            if texture == PaperTexture::Smooth {
+                surface.grain_intensity = None;
+            }
+            return;
+        }
+        surface.texture = texture;
+        match texture {
+            PaperTexture::Smooth => {
+                surface.grain_intensity = None;
+            }
+            _ => {
+                if surface.effective_grain_intensity() <= 0.0 {
+                    surface.grain_intensity = texture.default_grain_intensity();
+                }
+            }
+        }
+    }
+
+    /// Adjust surface grain intensity in `[0.0, 1.0]` independently of base color and pattern.
+    ///
+    /// Has no effect (leaves `None`) when `surface.texture == PaperTexture::Smooth`.
+    pub fn set_grain_intensity(&mut self, intensity: f32) {
+        let surface = &mut self.paper_config.surface;
+        if surface.texture == PaperTexture::Smooth {
+            surface.grain_intensity = None;
+            return;
+        }
+        let clamped = if intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        surface.grain_intensity = Some(clamped);
+    }
+
+    /// Resolve the active 6-way pattern choice represented by `paper_config.pattern`.
+    pub fn active_pattern_choice(&self) -> PaperPatternChoice {
+        let pattern = &self.paper_config.pattern;
+        match pattern.kind {
+            PaperPatternKind::Plain => PaperPatternChoice::Plain,
+            PaperPatternKind::Dot => PaperPatternChoice::DotGrid,
+            PaperPatternKind::Graph => PaperPatternChoice::SquareGrid,
+            PaperPatternKind::Isometric => PaperPatternChoice::Isometric,
+            PaperPatternKind::Ruled => {
+                if pattern.spacing_y <= 30.0 {
+                    PaperPatternChoice::CollegeRuled
+                } else {
+                    PaperPatternChoice::Ruled
+                }
+            }
+        }
+    }
+
+    /// Select one of the 6 paper pattern choices, preserving surface appearance, colors, line
+    /// width, and preset provenance, and re-projecting legacy mirrors.
+    pub fn set_paper_pattern_choice(&mut self, choice: PaperPatternChoice) {
+        let pattern = &mut self.paper_config.pattern;
+        match choice {
+            PaperPatternChoice::Plain => {
+                pattern.kind = PaperPatternKind::Plain;
+            }
+            PaperPatternChoice::Ruled => {
+                pattern.kind = PaperPatternKind::Ruled;
+                if pattern.spacing_y <= 30.0 {
+                    pattern.spacing_x = 34.0;
+                    pattern.spacing_y = 34.0;
+                }
+            }
+            PaperPatternChoice::CollegeRuled => {
+                pattern.kind = PaperPatternKind::Ruled;
+                pattern.spacing_x = 28.0;
+                pattern.spacing_y = 28.0;
+                if pattern.margin.is_none() {
+                    pattern.margin = Some(NotebookMargin::default());
+                }
+            }
+            PaperPatternChoice::SquareGrid => {
+                pattern.kind = PaperPatternKind::Graph;
+            }
+            PaperPatternChoice::DotGrid => {
+                pattern.kind = PaperPatternKind::Dot;
+            }
+            PaperPatternChoice::Isometric => {
+                pattern.kind = PaperPatternKind::Isometric;
+            }
+        }
+        self.sync_legacy_mirrors();
+    }
+
+    /// Explicit document/workspace writing direction (`Ltr` or `Rtl`).
+    pub fn writing_direction(&self) -> WritingDirection {
+        self.writing_direction
+    }
+
+    /// Update the explicit document/workspace writing direction without mutating paper presets
+    /// or manual margin overrides.
+    pub fn set_writing_direction(&mut self, direction: WritingDirection) {
+        self.writing_direction = direction;
+    }
+
+    /// Resolve the active notebook margin mode for ruled patterns.
+    pub fn active_notebook_margin_mode(&self) -> NotebookMarginMode {
+        match self.paper_config.pattern.margin {
+            None => NotebookMarginMode::Off,
+            Some(m) if m.double_line => NotebookMarginMode::Double,
+            Some(_) => NotebookMarginMode::Single,
+        }
+    }
+
+    /// Update the notebook margin mode (Off / Single / Double), preserving custom margin offset,
+    /// color, opacity, line width, and placement position when switching between Single and Double.
+    pub fn set_notebook_margin_mode(&mut self, mode: NotebookMarginMode) {
+        let pattern = &mut self.paper_config.pattern;
+        match mode {
+            NotebookMarginMode::Off => {
+                pattern.margin = None;
+            }
+            NotebookMarginMode::Single => match &mut pattern.margin {
+                Some(m) => m.double_line = false,
+                None => pattern.margin = Some(NotebookMargin::default()),
+            },
+            NotebookMarginMode::Double => match &mut pattern.margin {
+                Some(m) => m.double_line = true,
+                None => {
+                    pattern.margin = Some(NotebookMargin {
+                        double_line: true,
+                        ..NotebookMargin::default()
+                    });
+                }
+            },
+        }
+    }
+
+    /// Active margin position setting (`Auto`, `Left`, or `Right`) for the configured notebook
+    /// margin, defaulting to `Auto` when no margin is active.
+    pub fn active_notebook_margin_position(&self) -> NotebookMarginPosition {
+        self.paper_config
+            .pattern
+            .margin
+            .map(|m| m.position)
+            .unwrap_or(NotebookMarginPosition::Auto)
+    }
+
+    /// Resolved concrete margin side (`Left` or `Right`) for the active notebook margin, if any.
+    #[allow(dead_code)]
+    pub fn resolved_notebook_margin_side(&self) -> Option<ResolvedMarginSide> {
+        self.paper_config
+            .pattern
+            .margin
+            .map(|m| m.position.resolve(self.writing_direction))
+    }
+
+    /// Update the horizontal placement (`Auto` / `Left` / `Right`) of the active notebook margin
+    /// while preserving its offset, color, opacity, line width, and single/double style.
+    pub fn set_notebook_margin_position(&mut self, position: NotebookMarginPosition) {
+        if let Some(ref mut margin) = self.paper_config.pattern.margin {
+            margin.position = position;
+        }
+    }
+
+    /// Legacy "Paper Type" action: change the paper surface color (and default legacy grid ink).
+    ///
+    /// - Re-selecting the paper already shown (`self.paper == paper`) is a no-op, so a custom or
+    ///   preset surface that mirrors to this legacy paper is not clobbered.
+    /// - Updates `surface.base_color` to the exact legacy background color.
+    /// - Updates `pattern.color`/`opacity` **only** when the document has no preset provenance and
+    ///   its pattern ink still matches the previous legacy paper's default grid ink (so switching
+    ///   an uncustomized legacy sheet e.g. DraftingPaper -> Blueprint keeps legible Blueprint ink,
+    ///   while any customized or preset pattern color/opacity is preserved).
+    /// - Always preserves surface `texture`, `grain_intensity`, `pattern.kind`, `spacing_x/y`,
+    ///   `line_width`, `margin`, and preset provenance. When the updated config diverges from its
+    ///   preset, `is_modified_from_preset()` becomes `true` and `reset_to_preset()` can restore it.
+    pub fn set_legacy_paper(&mut self, paper: PaperType) {
+        if self.paper == paper {
+            return;
+        }
+        let prev_paper = self.paper;
+        let (prev_color, prev_opacity) = legacy_pattern_color_and_opacity(prev_paper);
+        let follow_legacy_ink = self.paper_config.preset.is_none()
+            && self.paper_config.pattern.color == prev_color
+            && (self.paper_config.pattern.opacity - prev_opacity).abs() < 1e-4;
+
+        let [r, g, b, a] = paper.bg_color().to_srgba_unmultiplied();
+        self.paper_config.surface.base_color = [r, g, b, a];
+        if follow_legacy_ink {
+            let (color, opacity) = legacy_pattern_color_and_opacity(paper);
+            self.paper_config.pattern.color = color;
+            self.paper_config.pattern.opacity = opacity;
+        }
+        self.sync_legacy_mirrors();
+    }
+
+    /// Legacy "Grid Overlay" action: change the pattern kind only.
+    ///
+    /// Re-selecting the grid already shown is a no-op (e.g. a `Ruled` pattern mirrors to
+    /// `GridType::None` and is preserved when `None` is selected again). Preserves colors,
+    /// spacing, line width, margin, surface, and preset provenance.
+    pub fn set_legacy_grid(&mut self, grid: GridType) {
+        if self.grid == grid {
+            return;
+        }
+        self.paper_config.pattern.kind = PaperPatternKind::from_legacy_grid(grid);
+        self.sync_legacy_mirrors();
+    }
+
+    /// Centralized grid-spacing setter used by the Workspace slider (`UiAction::SetGridSpacing`).
+    ///
+    /// Follows the existing sanitization convention (`sanitize_spacing`): non-finite, zero, or
+    /// negative values fall back to the default `32.0`; finite positive values are clamped to
+    /// `[4.0, 512.0]`. Writes both `pattern.spacing_x` and `spacing_y`, then re-projects the
+    /// legacy `grid_spacing` mirror. Preserves preset provenance.
+    pub fn set_grid_spacing(&mut self, spacing: f32) {
+        let spacing = sanitize_spacing(spacing);
+        self.paper_config.pattern.spacing_x = spacing;
+        self.paper_config.pattern.spacing_y = spacing;
+        self.sync_legacy_mirrors();
+    }
+
+    /// Normalize loaded settings. Idempotent.
+    ///
+    /// - Known schemas (`<= 2`): raise `schema_version` to 2, sanitize `paper_config`, and
+    ///   re-project legacy mirrors from it (canonical precedence).
+    /// - Future schemas (`> 2`): never downgrade `schema_version` and never re-derive mirrors;
+    ///   only sanitize numeric values so the Phase 1 renderer stays safe.
+    pub fn normalize_loaded(&mut self) {
+        if self.is_future_schema() {
+            self.grid_spacing = sanitize_spacing(self.grid_spacing);
+            self.paper_config.sanitize_in_place();
+            return;
+        }
+        self.schema_version = DRAWING_SETTINGS_SCHEMA_VERSION;
+        self.paper_config.sanitize_in_place();
+        self.sync_legacy_mirrors();
+    }
+
+    fn from_map(mut map: serde_json::Map<String, serde_json::Value>) -> Result<Self, String> {
+        let schema_version: Option<u32> = take_field(&mut map, "schema_version", true)?;
+        let has_paper_config = map.contains_key("paper_config");
+        let version = schema_version.unwrap_or(if has_paper_config { 2 } else { 1 });
+        let future = version > DRAWING_SETTINGS_SCHEMA_VERSION;
+        // Known schemas keep strict typing for shared fields (as before Phase 1.1); future
+        // schemas are parsed leniently so an unknown value never fails the whole library load.
+        let strict = !future;
+
+        let defaults = Self::default();
+        let snap_to_grid =
+            take_field(&mut map, "snap_to_grid", strict)?.unwrap_or(defaults.snap_to_grid);
+        let show_measurements = take_field(&mut map, "show_measurements", strict)?
+            .unwrap_or(defaults.show_measurements);
+        let unit = take_field(&mut map, "unit", strict)?.unwrap_or(defaults.unit);
+        let writing_direction = take_field(&mut map, "writing_direction", strict)?
+            .unwrap_or(defaults.writing_direction);
+
+        // Legacy fields are authoritative only for v1; in v2 they are fallback-only mirrors.
+        let legacy_strict = version <= 1;
+        let raw_paper: Option<PaperType> = take_field(&mut map, "paper", legacy_strict)?;
+        let raw_grid: Option<GridType> = take_field(&mut map, "grid", legacy_strict)?;
+        let raw_spacing: Option<f32> = take_field(&mut map, "grid_spacing", legacy_strict)?;
+        let has_legacy = raw_paper.is_some() || raw_grid.is_some() || raw_spacing.is_some();
+        let legacy_paper = raw_paper.unwrap_or(defaults.paper);
+        let legacy_grid = raw_grid.unwrap_or(defaults.grid);
+        let legacy_spacing = sanitize_spacing(raw_spacing.unwrap_or(defaults.grid_spacing));
+
+        let raw_paper_config = map.remove("paper_config");
+
+        let mut settings = Self {
+            schema_version: DRAWING_SETTINGS_SCHEMA_VERSION,
+            paper: legacy_paper,
+            grid: legacy_grid,
+            grid_spacing: legacy_spacing,
+            snap_to_grid,
+            show_measurements,
+            unit,
+            writing_direction,
+            paper_config: PaperConfig::from_legacy(legacy_paper, legacy_grid, legacy_spacing),
+            preserved_fields: serde_json::Map::new(),
+        };
+
+        if future {
+            // Newer format: do not invent a migration. Keep the version, take the legacy
+            // mirrors (the newer writer's backward-compatible surface) as-is, and preserve the
+            // raw newer `paper_config` verbatim for write-back.
+            settings.schema_version = version;
+            if !has_legacy {
+                if let Some(cfg) = raw_paper_config
+                    .clone()
+                    .and_then(|v| serde_json::from_value::<PaperConfig>(v).ok())
+                {
+                    settings.paper_config = cfg;
+                    settings.paper_config.sanitize_in_place();
+                    settings.sync_legacy_mirrors();
+                }
+            }
+            if let Some(raw) = raw_paper_config {
+                map.insert("paper_config".to_string(), raw);
+            }
+        } else if version >= 2 {
+            // Current format: `paper_config` is canonical; legacy fields are re-derived.
+            // An unparseable `paper_config` falls back to the legacy mirrors rather than
+            // failing the whole document (which would drop the entire library on load).
+            if let Some(cfg) =
+                raw_paper_config.and_then(|v| serde_json::from_value::<PaperConfig>(v).ok())
+            {
+                settings.paper_config = cfg;
+            }
+            settings.paper_config.sanitize_in_place();
+            settings.sync_legacy_mirrors();
+        } else {
+            // Explicit v1 -> v2 migration: legacy fields are authoritative and `paper_config`
+            // is derived from them, preserving exact background color, grid type, and spacing.
+            // Any stray `paper_config` in a v1 payload is ignored.
+        }
+
+        settings.preserved_fields = map;
+        Ok(settings)
+    }
+}
+
+/// Remove `key` from `map` and decode it. Strict mode reports type errors; lenient mode treats
+/// undecodable values as absent.
+fn take_field<T: serde::de::DeserializeOwned>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    strict: bool,
+) -> Result<Option<T>, String> {
+    match map.remove(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => match serde_json::from_value::<T>(value) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if strict => Err(format!("invalid settings field `{key}`: {e}")),
+            Err(_) => Ok(None),
+        },
+    }
+}
+
+#[derive(Serialize)]
+struct DrawingSettingsWire<'a> {
+    schema_version: u32,
+    paper: PaperType,
+    grid: GridType,
+    grid_spacing: f32,
+    snap_to_grid: bool,
+    show_measurements: bool,
+    unit: MeasureUnit,
+    writing_direction: WritingDirection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paper_config: Option<&'a PaperConfig>,
+    #[serde(flatten)]
+    preserved: &'a serde_json::Map<String, serde_json::Value>,
+}
+
+impl Serialize for DrawingSettings {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        // Future-schema documents never emit this build's interpretation of `paper_config`;
+        // their original raw `paper_config` (if any) is written back from `preserved_fields`.
+        // Known-schema documents never carry `paper_config` in `preserved_fields` (`from_map`
+        // removes it), so the typed value is the only one emitted.
+        let paper_config = if self.is_future_schema() {
+            None
+        } else {
+            Some(&self.paper_config)
+        };
+        DrawingSettingsWire {
+            schema_version: self.schema_version,
+            paper: self.paper,
+            grid: self.grid,
+            grid_spacing: self.grid_spacing,
+            snap_to_grid: self.snap_to_grid,
+            show_measurements: self.show_measurements,
+            unit: self.unit,
+            writing_direction: self.writing_direction,
+            paper_config,
+            preserved: &self.preserved_fields,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for DrawingSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        Self::from_map(map).map_err(serde::de::Error::custom)
     }
 }
 
@@ -1987,6 +2540,7 @@ impl Document {
 
     /// Normalize all strokes, shapes, image objects, text objects, assets, and ID counters after deserialization.
     pub fn normalize_loaded(&mut self) {
+        self.settings.normalize_loaded();
         self.assets.normalize_loaded();
         for layer in &mut self.layers {
             layer.opacity = if layer.opacity.is_finite() {
