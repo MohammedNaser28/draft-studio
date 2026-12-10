@@ -523,7 +523,11 @@ fn target_replaceable(target: &Path) -> bool {
             return true;
         }
         // File target (e.g. AppImage/exe): write-open probe detects running lock.
-        match std::fs::OpenOptions::new().read(true).write(true).open(target) {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(target)
+        {
             Ok(f) => {
                 drop(f);
                 true

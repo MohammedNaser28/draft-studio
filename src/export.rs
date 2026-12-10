@@ -103,7 +103,7 @@ pub fn load_library() -> Option<Vec<Document>> {
         doc.normalize_loaded();
         for layer in &mut doc.layers {
             for stroke in &mut layer.strokes {
-                refresh_stroke_cache(stroke);
+                refresh_stroke_cache(std::sync::Arc::make_mut(stroke));
             }
         }
     }
@@ -1487,14 +1487,14 @@ mod tests {
 
         // Upgrade stroke render cache to 8.0x zoom LOD -> SVG export must stay bit-for-bit identical!
         assert!(crate::brush::ensure_stroke_zoom_lod(
-            &mut doc.layers[0].strokes[0],
+            doc.layers[0].strokes.get_mut(0).unwrap(),
             8.0
         ));
         let svg_after_lod = render_svg_string(&doc);
         assert_eq!(svg_canonical, svg_after_lod);
 
         // Clearing render_cache completely -> SVG export must STILL stay bit-for-bit identical!
-        doc.layers[0].strokes[0].render_cache.clear();
+        doc.layers[0].strokes.get_mut(0).unwrap().render_cache.clear();
         let svg_uncached = render_svg_string(&doc);
         assert_eq!(svg_canonical, svg_uncached);
     }

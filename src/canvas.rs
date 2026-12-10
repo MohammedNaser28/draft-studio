@@ -1269,9 +1269,9 @@ pub fn draw_cached_stroke_mesh(
 /// Batched CPU-fallback stroke renderer for a contiguous slice of GPU-mesh strokes
 /// (used on non-glow backends like Windows `wgpu` and headless tests): collapses all
 /// frustum-visible strokes in a run into ONE `egui::Mesh` instead of N allocations/draw calls.
-pub fn draw_stroke_run_batched(
+pub fn draw_stroke_run_batched<S: AsRef<Stroke>>(
     painter: &Painter,
-    strokes: &[Stroke],
+    strokes: &[S],
     layer_opacity: f32,
     camera: &Camera,
     viewport: Rect,
@@ -1290,6 +1290,7 @@ pub fn draw_stroke_run_batched(
 
     let mut mesh = egui::Mesh::default();
     for stroke in strokes {
+        let stroke = stroke.as_ref();
         if let Some(wb) = stroke_bounds(stroke) {
             if !world_view.intersects(wb) {
                 continue;

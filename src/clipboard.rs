@@ -1055,6 +1055,7 @@ impl CopiedStyle {
                 if !selected.contains(&SceneObjectRef::Stroke(s.id)) {
                     continue;
                 }
+                let s = std::sync::Arc::make_mut(s);
                 match self {
                     CopiedStyle::Stroke {
                         tool,

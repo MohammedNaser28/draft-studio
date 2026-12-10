@@ -24,6 +24,7 @@ mod paper_surface;
 mod pressure;
 mod shapes;
 mod starter;
+mod telemetry;
 mod text;
 mod theme;
 mod ui;
@@ -32,6 +33,7 @@ mod update_install;
 
 use app::{DraftStudioApp, ShowcasePreset};
 use std::path::PathBuf;
+use telemetry::{TelemetryConfig, MAX_INTERVAL_MS, MIN_INTERVAL_MS};
 
 struct CliOptions {
     screenshot: Option<PathBuf>,
@@ -41,6 +43,7 @@ struct CliOptions {
     window_size: [f32; 2],
     /// Screenshot-only ordered panel scenario (A|B|C|D|E).
     scenario: Option<String>,
+    telemetry: TelemetryConfig,
 }
 
 fn parse_size(s: &str) -> Option<[f32; 2]> {
@@ -61,6 +64,7 @@ fn parse_cli() -> CliOptions {
     let mut export_svg = None;
     let mut window_size = [1360.0_f32, 860.0_f32];
     let mut scenario = None;
+    let mut telemetry = TelemetryConfig::from_env();
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -145,6 +149,20 @@ fn parse_cli() -> CliOptions {
             if let Some(val) = parse_size(rest) {
                 window_size = val;
             }
+        } else if arg == "--telemetry" {
+            telemetry.enabled = true;
+            telemetry.show_panel = true;
+        } else if arg == "--telemetry-log" {
+            telemetry.enabled = true;
+            telemetry.log_intervals = true;
+        } else if arg == "--telemetry-interval-ms" {
+            if let Some(ms) = args.next().and_then(|v| v.parse::<u64>().ok()) {
+                telemetry.interval_ms = ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
+            }
+        } else if let Some(rest) = arg.strip_prefix("--telemetry-interval-ms=") {
+            if let Ok(ms) = rest.parse::<u64>() {
+                telemetry.interval_ms = ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
+            }
         }
     }
     CliOptions {
@@ -154,6 +172,7 @@ fn parse_cli() -> CliOptions {
         export_svg,
         window_size,
         scenario,
+        telemetry,
     }
 }
 
@@ -210,6 +229,7 @@ fn main() -> eframe::Result<()> {
     let showcase_shapes = cli.showcase_shapes;
     let preset = cli.preset;
     let scenario = cli.scenario;
+    let telemetry_cfg = cli.telemetry;
     let is_screenshot = screenshot_path.is_some();
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -306,6 +326,9 @@ fn main() -> eframe::Result<()> {
             );
             if let Some(name) = scenario {
                 app.apply_screenshot_scenario(&name);
+            }
+            if telemetry_cfg.enabled {
+                app.configure_telemetry(telemetry_cfg);
             }
             Ok(Box::new(app))
         }),

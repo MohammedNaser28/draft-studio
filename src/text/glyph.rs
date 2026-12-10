@@ -18,6 +18,7 @@ pub struct GlyphPlacement {
 }
 
 struct ShelfPacker {
+    min_x: u32,
     width: u32,
     height: u32,
     next_x: u32,
@@ -27,33 +28,37 @@ struct ShelfPacker {
 
 impl ShelfPacker {
     fn new(width: u32, height: u32) -> Self {
+        Self::with_region(1, 1, width, height)
+    }
+
+    fn with_region(min_x: u32, min_y: u32, width: u32, height: u32) -> Self {
         Self {
+            min_x,
             width,
             height,
-            next_x: 1,
-            next_y: 1,
+            next_x: min_x,
+            next_y: min_y,
             row_h: 0,
         }
     }
 
     fn allocate(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        let w = w.saturating_add(1); // padding
-        let h = h.saturating_add(1);
-        if w > self.width || h > self.height {
+        let pw = w.saturating_add(1); // 1px padding
+        let ph = h.saturating_add(1);
+        if self.min_x.saturating_add(pw) > self.width || ph > self.height {
             return None;
         }
-        if self.next_x + w > self.width {
-            self.next_x = 1;
-            self.next_y = self.next_y.saturating_add(self.row_h);
-            self.row_h = 0;
-        }
-        if self.next_y + h > self.height {
+        let (x, y, wrapped) = if self.next_x.saturating_add(pw) > self.width {
+            (self.min_x, self.next_y.saturating_add(self.row_h), true)
+        } else {
+            (self.next_x, self.next_y, false)
+        };
+        if y.saturating_add(ph) > self.height {
             return None;
         }
-        let x = self.next_x;
-        let y = self.next_y;
-        self.next_x += w;
-        self.row_h = self.row_h.max(h);
+        self.next_x = x + pw;
+        self.next_y = y;
+        self.row_h = if wrapped { ph } else { self.row_h.max(ph) };
         Some((x, y))
     }
 }
@@ -117,6 +122,10 @@ pub struct GlyphAtlas {
     generation: u64,
     upload_count: u64,
     uploaded_bytes: u64,
+    rasterized_glyphs: u64,
+    glyph_cache_hits: u64,
+    atlas_grows: u64,
+    clear_count: u64,
 }
 
 impl GlyphAtlas {
@@ -135,6 +144,10 @@ impl GlyphAtlas {
             generation: 0,
             upload_count: 0,
             uploaded_bytes: 0,
+            rasterized_glyphs: 0,
+            glyph_cache_hits: 0,
+            atlas_grows: 0,
+            clear_count: 0,
         }
     }
 
@@ -159,6 +172,21 @@ impl GlyphAtlas {
     pub fn uploaded_bytes(&self) -> u64 {
         self.uploaded_bytes
     }
+    pub fn rasterized_glyphs(&self) -> u64 {
+        self.rasterized_glyphs
+    }
+    pub fn glyph_cache_hits(&self) -> u64 {
+        self.glyph_cache_hits
+    }
+    pub fn atlas_grows(&self) -> u64 {
+        self.atlas_grows
+    }
+    pub fn clear_count(&self) -> u64 {
+        self.clear_count
+    }
+    pub fn cpu_buffer_bytes(&self) -> usize {
+        self.pixels.len()
+    }
     pub fn reset_upload_stats(&mut self) {
         self.upload_count = 0;
         self.uploaded_bytes = 0;
@@ -171,6 +199,7 @@ impl GlyphAtlas {
         self.dirty_rect = DirtyRect::default();
         self.full_upload_needed = true;
         self.generation = self.generation.saturating_add(1);
+        self.clear_count = self.clear_count.saturating_add(1);
     }
 
     pub fn get(&self, key: CacheKey) -> Option<GlyphPlacement> {
@@ -184,9 +213,11 @@ impl GlyphAtlas {
         key: CacheKey,
     ) -> Option<GlyphPlacement> {
         if let Some(p) = self.placements.get(&key).copied() {
+            self.glyph_cache_hits = self.glyph_cache_hits.saturating_add(1);
             return Some(p);
         }
         let image = swash_cache.get_image(font_system, key).clone()?;
+        self.rasterized_glyphs = self.rasterized_glyphs.saturating_add(1);
         let w = image.placement.width;
         let h = image.placement.height;
         if w == 0 || h == 0 {
@@ -204,11 +235,27 @@ impl GlyphAtlas {
         let (x, y) = match self.packer.allocate(w, h) {
             Some(pos) => pos,
             None => {
-                // Atlas full - grow once up to 4096x4096, else fail.
-                if !self.try_grow() {
-                    return None;
+                // Atlas full: try growing (up to 4096x4096) until the glyph fits.
+                let mut pos = None;
+                while self.try_grow() {
+                    if let Some(p) = self.packer.allocate(w, h) {
+                        pos = Some(p);
+                        break;
+                    }
                 }
-                self.packer.allocate(w, h)?
+                match pos {
+                    Some(p) => p,
+                    None => {
+                        // Already at maximum atlas size (4096x4096): guard against
+                        // impossible glyph sizes, then reclaim the atlas so new zoom
+                        // levels never disappear permanently.
+                        if w.saturating_add(2) > self.width || h.saturating_add(2) > self.height {
+                            return None;
+                        }
+                        self.clear();
+                        self.packer.allocate(w, h)?
+                    }
+                }
             }
         };
         self.blit_image(x, y, &image);
@@ -233,42 +280,52 @@ impl GlyphAtlas {
     }
 
     fn try_grow(&mut self) -> bool {
-        let (nw, nh) = if self.width == self.height {
-            (self.width * 2, self.height)
+        let old_w = self.width;
+        let old_h = self.height;
+        let (nw, nh) = if old_w == old_h {
+            (old_w * 2, old_h)
         } else {
-            (self.width, self.height * 2)
+            (old_w, old_h * 2)
         };
         if nw > 4096 || nh > 4096 {
             return false;
         }
         let mut new_pixels = vec![0u8; (nw as usize) * (nh as usize) * 4];
-        for row in 0..self.height as usize {
-            let src_off = row * (self.width as usize) * 4;
+        for row in 0..old_h as usize {
+            let src_off = row * (old_w as usize) * 4;
             let dst_off = row * (nw as usize) * 4;
-            let len = (self.width as usize) * 4;
+            let len = (old_w as usize) * 4;
             new_pixels[dst_off..dst_off + len]
                 .copy_from_slice(&self.pixels[src_off..src_off + len]);
         }
+
+        // Rescale all existing placement UVs from old texture dimensions to new dimensions
+        // so previously cached glyphs continue sampling their exact copied pixels.
+        let scale_x = old_w as f32 / nw as f32;
+        let scale_y = old_h as f32 / nh as f32;
+        for p in self.placements.values_mut() {
+            p.uv_min[0] *= scale_x;
+            p.uv_max[0] *= scale_x;
+            p.uv_min[1] *= scale_y;
+            p.uv_max[1] *= scale_y;
+        }
+
         self.width = nw;
         self.height = nh;
         self.pixels = new_pixels;
-        // Rebuild packer conservatively; existing placements stay valid, but packer must start after used area.
-        // Simple approach: clear and require re-rasterization is bad. Instead keep placements and set packer to bottom.
-        let mut max_y = 1u32;
-        for p in self.placements.values() {
-            let bottom = ((p.uv_max[1] * nh as f32).ceil() as u32).saturating_add(1);
-            max_y = max_y.max(bottom);
-        }
-        self.packer = ShelfPacker {
-            width: nw,
-            height: nh,
-            next_x: 1,
-            next_y: max_y.min(nh.saturating_sub(1)),
-            row_h: 0,
+
+        // Pack into the newly added half (right half on width grow, bottom half on height grow)
+        // with a 1px gutter so existing glyphs are never overwritten and no space is wasted.
+        self.packer = if nw > old_w {
+            ShelfPacker::with_region(old_w.saturating_add(1), 1, nw, nh)
+        } else {
+            ShelfPacker::with_region(1, old_h.saturating_add(1), nw, nh)
         };
+
         self.dirty_rect = DirtyRect::default();
         self.full_upload_needed = true;
         self.generation = self.generation.saturating_add(1);
+        self.atlas_grows = self.atlas_grows.saturating_add(1);
         true
     }
 

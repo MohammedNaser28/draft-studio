@@ -77,6 +77,9 @@ pub struct TextEngine {
     layout_cache: HashMap<LayoutKey, TextLayoutResult>,
     last_layout_key: Option<LayoutKey>,
     cursor_buffer_key: Option<LayoutKey>,
+    layout_cache_hits: u64,
+    layout_cache_misses: u64,
+    layout_cache_clears: u64,
 }
 
 impl TextEngine {
@@ -95,7 +98,26 @@ impl TextEngine {
             layout_cache: HashMap::new(),
             last_layout_key: None,
             cursor_buffer_key: None,
+            layout_cache_hits: 0,
+            layout_cache_misses: 0,
+            layout_cache_clears: 0,
         }
+    }
+
+    pub fn layout_cache_len(&self) -> usize {
+        self.layout_cache.len()
+    }
+
+    pub fn layout_cache_hits(&self) -> u64 {
+        self.layout_cache_hits
+    }
+
+    pub fn layout_cache_misses(&self) -> u64 {
+        self.layout_cache_misses
+    }
+
+    pub fn layout_cache_clears(&self) -> u64 {
+        self.layout_cache_clears
     }
 
     pub fn font_system(&mut self) -> &mut FontSystem {
@@ -151,9 +173,11 @@ impl TextEngine {
         let key = LayoutKey::from_style(text, &style, max_width);
 
         if let Some(cached) = self.layout_cache.get(&key) {
+            self.layout_cache_hits = self.layout_cache_hits.saturating_add(1);
             self.last_layout_key = Some(key);
             return cached.clone();
         }
+        self.layout_cache_misses = self.layout_cache_misses.saturating_add(1);
 
         if self.layout_engine.is_none() {
             let metrics = Metrics::new(
@@ -171,6 +195,7 @@ impl TextEngine {
         self.last_layout_key = Some(key.clone());
         if self.layout_cache.len() > 512 {
             self.layout_cache.clear();
+            self.layout_cache_clears = self.layout_cache_clears.saturating_add(1);
         }
         self.layout_cache.insert(key, result.clone());
         result
@@ -223,13 +248,40 @@ impl TextEngine {
     }
 
     pub fn ensure_layout_glyphs(&mut self, layout: &TextLayoutResult) {
-        for line in &layout.lines {
-            for g in &line.glyphs {
-                let _ = self.glyph_atlas.ensure_glyph(
-                    self.font_manager.font_system_mut(),
-                    &mut self.swash_cache,
-                    g.cache_key,
-                );
+        self.ensure_layouts_glyphs(std::iter::once(layout));
+    }
+
+    /// Ensure glyphs for every layout in a frame batch are resident in the atlas before
+    /// texture sync and mesh emission. If a full 4096x4096 atlas reclaim occurs partway
+    /// through the batch, re-ensure every layout once so earlier text objects in the same
+    /// frame are never dropped or left with stale UVs.
+    pub fn ensure_layouts_glyphs<'a>(
+        &mut self,
+        layouts: impl IntoIterator<Item = &'a TextLayoutResult> + Clone,
+    ) {
+        let clears_before = self.glyph_atlas.clear_count();
+        for layout in layouts.clone() {
+            for line in &layout.lines {
+                for g in &line.glyphs {
+                    let _ = self.glyph_atlas.ensure_glyph(
+                        self.font_manager.font_system_mut(),
+                        &mut self.swash_cache,
+                        g.cache_key,
+                    );
+                }
+            }
+        }
+        if self.glyph_atlas.clear_count() != clears_before {
+            for layout in layouts {
+                for line in &layout.lines {
+                    for g in &line.glyphs {
+                        let _ = self.glyph_atlas.ensure_glyph(
+                            self.font_manager.font_system_mut(),
+                            &mut self.swash_cache,
+                            g.cache_key,
+                        );
+                    }
+                }
             }
         }
     }
@@ -931,5 +983,412 @@ mod tests {
         assert!(engine.last_layout_key.is_none());
         let layout = engine.layout_text("Cache me", &style, Some(300.0));
         assert!(!layout.is_empty());
+    }
+
+    fn sampled_alpha_nonzero_count(atlas: &GlyphAtlas, p: &GlyphPlacement) -> usize {
+        if p.width == 0 || p.height == 0 {
+            return 0;
+        }
+        let w = atlas.width() as usize;
+        let h = atlas.height() as usize;
+        let x0 = (p.uv_min[0] * w as f32).round() as usize;
+        let y0 = (p.uv_min[1] * h as f32).round() as usize;
+        let x1 = (p.uv_max[0] * w as f32).round().min(w as f32) as usize;
+        let y1 = (p.uv_max[1] * h as f32).round().min(h as f32) as usize;
+        assert_eq!(x1.saturating_sub(x0), p.width as usize);
+        assert_eq!(y1.saturating_sub(y0), p.height as usize);
+        let pixels = atlas.pixels();
+        let mut nonzero = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = (y * w + x) * 4 + 3;
+                if idx < pixels.len() && pixels[idx] > 0 {
+                    nonzero += 1;
+                }
+            }
+        }
+        nonzero
+    }
+
+    #[test]
+    fn glyph_atlas_grow_preserves_existing_uvs_and_uses_new_half() {
+        let mut engine = TextEngine::new();
+        engine.glyph_atlas = GlyphAtlas::new(256, 256);
+        let base_style = phase_b_style(&mut engine, 24.0);
+
+        // Cache initial Latin + Arabic glyphs in the initial 256x256 atlas and record their alpha counts.
+        let initial_latin = engine.layout_text("Draft Studio 0123456789", &base_style, None);
+        let initial_arabic = engine.layout_text("مرحبا بكم في الاستوديو", &base_style, None);
+        engine.ensure_layout_glyphs(&initial_latin);
+        engine.ensure_layout_glyphs(&initial_arabic);
+        assert_eq!(engine.glyph_atlas.width(), 256);
+        assert_eq!(engine.glyph_atlas.height(), 256);
+
+        let initial_checks: Vec<(cosmic_text::CacheKey, usize)> = initial_latin
+            .lines
+            .iter()
+            .chain(initial_arabic.lines.iter())
+            .flat_map(|l| l.glyphs.iter())
+            .filter_map(|g| {
+                let p = engine.glyph_atlas.get(g.cache_key)?;
+                if p.width == 0 || p.height == 0 {
+                    return None;
+                }
+                Some((
+                    g.cache_key,
+                    sampled_alpha_nonzero_count(&engine.glyph_atlas, &p),
+                ))
+            })
+            .collect();
+        assert!(!initial_checks.is_empty());
+
+        // Add glyphs at increasing sizes until the atlas grows across both width and height doublings.
+        let mut prev_grows = 0u64;
+        for step in 1..=20 {
+            let mut st = base_style.clone();
+            st.font_size_px = 24.0 + step as f32 * 4.0;
+            let l = engine.layout_text(
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+                &st,
+                None,
+            );
+            engine.ensure_layout_glyphs(&l);
+            let grows = engine.glyph_atlas.atlas_grows();
+            // A single step must not cascade all the way to 4096x4096.
+            assert!(
+                grows - prev_grows <= 2,
+                "unexpected grow cascade from {prev_grows} to {grows} at step {step}"
+            );
+            prev_grows = grows;
+            if engine.glyph_atlas.width() >= 1024 && engine.glyph_atlas.height() >= 512 {
+                break;
+            }
+        }
+        assert!(
+            engine.glyph_atlas.atlas_grows() >= 2,
+            "test should exercise both width and height grows"
+        );
+        assert!(
+            engine.glyph_atlas.width() < 4096,
+            "packer should utilize newly added halves instead of cascading to 4096x4096"
+        );
+
+        // Every initial Latin and Arabic glyph must still sample the exact same non-zero alpha pixels!
+        for (key, expected_nonzero) in initial_checks {
+            let p = engine
+                .glyph_atlas
+                .get(key)
+                .expect("previously cached glyph must survive grow");
+            let actual_nonzero = sampled_alpha_nonzero_count(&engine.glyph_atlas, &p);
+            assert_eq!(
+                actual_nonzero,
+                expected_nonzero,
+                "glyph UV corrupted after atlas grow to {}x{}",
+                engine.glyph_atlas.width(),
+                engine.glyph_atlas.height()
+            );
+        }
+    }
+
+    #[test]
+    fn glyph_atlas_recovers_after_4096_overflow_without_dropping_glyphs() {
+        let mut engine = TextEngine::new();
+        engine.glyph_atlas = GlyphAtlas::new(4096, 4096);
+        let base_style = phase_b_style(&mut engine, 256.0);
+
+        // Fill the 4096x4096 atlas with large glyphs until a clear/reclaim occurs.
+        let fill_text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@#%&";
+        let mut sz = 180.0_f32;
+        while engine.glyph_atlas.clear_count() == 0 && sz <= 360.0 {
+            let mut st = base_style.clone();
+            st.font_size_px = sz;
+            let layout = engine.layout_text(fill_text, &st, None);
+            engine.ensure_layout_glyphs(&layout);
+            sz += 16.0;
+        }
+        assert!(
+            engine.glyph_atlas.clear_count() >= 1,
+            "4096x4096 atlas should reclaim when full instead of failing permanently"
+        );
+
+        // Immediately after overflow recovery, both Latin and Arabic zoomed-out text must render 100%.
+        for (label, text, zoom_sz) in [
+            ("Latin zoomed out", "Hello Draft Studio 12345", 6.0_f32),
+            ("Latin tiny", "Hello Draft Studio 12345", 3.0_f32),
+            ("Arabic zoomed out", "مرحبا بكم في الاستوديو", 6.0_f32),
+        ] {
+            let mut st = base_style.clone();
+            st.font_size_px = zoom_sz;
+            let layout = engine.layout_text(text, &st, None);
+            engine.ensure_layout_glyphs(&layout);
+            let mut visible = 0usize;
+            for line in &layout.lines {
+                for g in &line.glyphs {
+                    let p = engine.glyph_atlas.get(g.cache_key).unwrap_or_else(|| {
+                        panic!("{label}: glyph missing after 4096x4096 recovery")
+                    });
+                    if p.width > 0 && p.height > 0 {
+                        assert!(
+                            sampled_alpha_nonzero_count(&engine.glyph_atlas, &p) > 0,
+                            "{label}: glyph sampled transparent pixels after recovery"
+                        );
+                        visible += 1;
+                    }
+                }
+            }
+            assert!(visible > 0, "{label}: expected visible glyphs");
+        }
+    }
+
+    #[test]
+    fn zoom_out_and_repeated_zoom_sweeps_preserve_latin_and_arabic_visibility() {
+        let mut engine = TextEngine::new();
+        let base_style = phase_b_style(&mut engine, 24.0);
+        let texts = [
+            "Architectural Pavilion — Floor Plan Notes & Dimensions",
+            "Section A-A: Structural Timber Beams and Cantilevered Roof",
+            "مرحبا بكم في مسودة الاستوديو الهندسي للتصميم",
+            "الملاحظات المعمارية والتفاصيل الإنشائية للمشروع",
+        ];
+
+        // Zoom in (forcing atlas growth), zoom all the way out to min zoom 0.12, then back in and out.
+        let zoom_sweep = [
+            1.0_f32, 1.25, 1.5, 1.85, 2.25, 2.75, 3.25, 3.75, 2.75, 1.85, 1.25, 1.0, 0.75, 0.5,
+            0.35, 0.25, 0.18, 0.12, 0.5, 1.0, 2.0, 0.25, 0.12,
+        ];
+
+        let ctx = egui::Context::default();
+        for &zoom in &zoom_sweep {
+            let mut st = base_style.clone();
+            st.font_size_px = (24.0 * zoom).max(1.0);
+            for txt in &texts {
+                let layout = engine.layout_text(txt, &st, None);
+                engine.ensure_layout_glyphs(&layout);
+                let tex_id = engine.glyph_atlas.sync_egui_texture(&ctx).id();
+
+                let mut visible_glyphs = 0usize;
+                for line in &layout.lines {
+                    for g in &line.glyphs {
+                        let p = engine.glyph_atlas.get(g.cache_key).unwrap_or_else(|| {
+                            panic!("missing glyph at zoom={zoom} for text={txt:?}")
+                        });
+                        if p.width > 0 && p.height > 0 {
+                            assert!(
+                                sampled_alpha_nonzero_count(&engine.glyph_atlas, &p) > 0,
+                                "transparent glyph UV at zoom={zoom} for text={txt:?}"
+                            );
+                            visible_glyphs += 1;
+                        }
+                    }
+                }
+                assert!(
+                    visible_glyphs > 0,
+                    "no visible glyphs at zoom={zoom} for text={txt:?}"
+                );
+
+                // Verify paint_text_layout emits exact non-empty quad geometry for every visible glyph.
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let painter = ui.painter();
+                        paint_text_layout(
+                            painter,
+                            &layout,
+                            &engine.glyph_atlas,
+                            tex_id,
+                            egui::Pos2::new(40.0, 40.0),
+                            egui::Color32::BLACK,
+                        );
+                    });
+                });
+                let emitted_verts: usize = output
+                    .shapes
+                    .iter()
+                    .filter_map(|cs| match &cs.shape {
+                        egui::Shape::Mesh(m) if m.texture_id == tex_id => Some(m.vertices.len()),
+                        _ => None,
+                    })
+                    .sum();
+                assert_eq!(
+                    emitted_verts,
+                    visible_glyphs * 4,
+                    "expected {} vertices for {} visible glyphs at zoom={zoom}",
+                    visible_glyphs * 4,
+                    visible_glyphs
+                );
+            }
+        }
+        assert!(
+            engine.glyph_atlas.atlas_grows() >= 1,
+            "zoom sweep should trigger at least one atlas grow"
+        );
+    }
+
+    #[test]
+    fn multi_object_batch_zoom_sweep_has_zero_mid_frame_uv_desync_or_clear_drop() {
+        let mut engine = TextEngine::new();
+        let ctx = egui::Context::default();
+        let objects = [
+            ("IBM Plex Sans", 48.0_f32, "DRAFT STUDIO ARCHITECTURE"),
+            ("IBM Plex Sans", 32.0_f32, "Floor Plan Level 01 — Structural Grid"),
+            (
+                "IBM Plex Sans",
+                24.0_f32,
+                "All dimensions in millimeters unless noted otherwise.",
+            ),
+            (
+                "IBM Plex Sans Arabic",
+                36.0_f32,
+                "مخطط الطابق الأول — التصميم المعماري",
+            ),
+            (
+                "IBM Plex Sans Arabic",
+                24.0_f32,
+                "جميع الأبعاد بالمليمتر ما لم يذكر خلاف ذلك",
+            ),
+            (
+                "IBM Plex Sans",
+                18.0_f32,
+                "Notes: Verify clearances on site before fabrication.",
+            ),
+        ];
+
+        // Continuous zoom in (forcing 1024 -> 4096 grows and 4096x4096 clear) then out to 0.12
+        // and back up/down again.
+        let mut zooms = Vec::new();
+        let mut z = 1.0_f32;
+        while z <= 5.5 {
+            zooms.push(z);
+            z *= 1.07;
+        }
+        while z >= 0.12 {
+            zooms.push(z);
+            z /= 1.07;
+        }
+        zooms.push(0.12);
+        for &z_extra in &[0.25_f32, 0.5, 1.0, 2.0, 0.35, 0.12] {
+            zooms.push(z_extra);
+        }
+
+        for &zoom in &zooms {
+            let uploads_before = engine.glyph_atlas.upload_count();
+            let layouts: Vec<TextLayoutResult> = objects
+                .iter()
+                .map(|(fam, base_sz, text)| {
+                    let style = TypographyStyle {
+                        font_family: (*fam).to_string(),
+                        font_size_px: (base_sz * zoom).max(1.0),
+                        line_height: 1.3,
+                        ..Default::default()
+                    };
+                    engine.layout_text(text, &style, None)
+                })
+                .collect();
+
+            engine.ensure_layouts_glyphs(&layouts);
+            let tex_id = engine.glyph_atlas.sync_egui_texture(&ctx).id();
+            let uploads_after = engine.glyph_atlas.upload_count();
+            assert!(
+                uploads_after - uploads_before <= 1,
+                "expected at most 1 atlas upload per frame at zoom={zoom}, got {}",
+                uploads_after - uploads_before
+            );
+
+            let gen_at_paint = engine.glyph_atlas.generation();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let painter = ui.painter();
+                    for (idx, layout) in layouts.iter().enumerate() {
+                        paint_text_layout(
+                            painter,
+                            layout,
+                            &engine.glyph_atlas,
+                            tex_id,
+                            egui::Pos2::new(20.0, 20.0 + idx as f32 * 60.0),
+                            egui::Color32::BLACK,
+                        );
+                    }
+                });
+            });
+            assert_eq!(
+                engine.glyph_atlas.generation(),
+                gen_at_paint,
+                "atlas generation must not change during mesh emission"
+            );
+
+            // Every layout's non-zero glyphs must exist in the final atlas and sample non-zero alpha.
+            let mut expected_quads = 0usize;
+            for (idx, layout) in layouts.iter().enumerate() {
+                let mut obj_visible = 0usize;
+                for line in &layout.lines {
+                    for g in &line.glyphs {
+                        let p = engine.glyph_atlas.get(g.cache_key).unwrap_or_else(|| {
+                            panic!("object {idx} missing glyph at zoom={zoom}")
+                        });
+                        if p.width > 0 && p.height > 0 {
+                            assert!(
+                                sampled_alpha_nonzero_count(&engine.glyph_atlas, &p) > 0,
+                                "object {idx} sampled zero-alpha pixels at zoom={zoom}"
+                            );
+                            obj_visible += 1;
+                        }
+                    }
+                }
+                assert!(
+                    obj_visible > 0,
+                    "object {idx} had zero visible glyphs at zoom={zoom}"
+                );
+                expected_quads += obj_visible;
+            }
+
+            // Every emitted mesh quad must match the final atlas texture pixels.
+            let mut emitted_quads = 0usize;
+            let w = engine.glyph_atlas.width() as usize;
+            let h = engine.glyph_atlas.height() as usize;
+            let pixels = engine.glyph_atlas.pixels();
+            for cs in &output.shapes {
+                if let egui::Shape::Mesh(m) = &cs.shape {
+                    if m.texture_id == tex_id {
+                        assert_eq!(m.vertices.len() % 4, 0);
+                        for quad in m.vertices.chunks_exact(4) {
+                            let u0 = quad[0].uv.x;
+                            let v0 = quad[0].uv.y;
+                            let u1 = quad[2].uv.x;
+                            let v1 = quad[2].uv.y;
+                            let x0 = (u0 * w as f32).round() as usize;
+                            let y0 = (v0 * h as f32).round() as usize;
+                            let x1 = (u1 * w as f32).round().min(w as f32) as usize;
+                            let y1 = (v1 * h as f32).round().min(h as f32) as usize;
+                            let mut nz = 0usize;
+                            for y in y0..y1 {
+                                for x in x0..x1 {
+                                    let idx = (y * w + x) * 4 + 3;
+                                    if idx < pixels.len() && pixels[idx] > 0 {
+                                        nz += 1;
+                                    }
+                                }
+                            }
+                            assert!(
+                                nz > 0,
+                                "emitted quad UV [{u0:.4},{v0:.4}]..[{u1:.4},{v1:.4}] sampled empty pixels at zoom={zoom}"
+                            );
+                            emitted_quads += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                emitted_quads, expected_quads,
+                "emitted quad count mismatch at zoom={zoom}"
+            );
+        }
+
+        assert!(
+            engine.glyph_atlas.atlas_grows() >= 4,
+            "sweep should exercise full atlas growth up to 4096x4096"
+        );
+        assert!(
+            engine.glyph_atlas.clear_count() >= 1,
+            "sweep should exercise 4096x4096 atlas reclaim recovery"
+        );
     }
 }

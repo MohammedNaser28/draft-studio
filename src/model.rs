@@ -881,6 +881,10 @@ pub struct Stroke {
     pub render_cache: StrokeRenderCache,
 }
 
+impl AsRef<Stroke> for Stroke {
+    fn as_ref(&self) -> &Stroke { self }
+}
+
 impl Stroke {
     pub fn color32(&self, layer_opacity: f32) -> Color32 {
         let a = ((self.opacity * layer_opacity).clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1329,6 +1333,141 @@ pub enum ZOrderOp {
     SendToBack,
 }
 
+/// Shared stroke pointer for COW structural sharing (undo snapshots / layer clones).
+pub type SharedStroke = Arc<Stroke>;
+
+/// Stroke storage with O(1) snapshot cloning and COW mutation.
+///
+/// - Outer `Arc<Vec<...>>` makes cloning the whole list O(1) (snapshot creation).
+/// - First mutation after a clone clones only the Vec of Arc pointers, not stroke geometry.
+/// - Individual strokes are `Arc<Stroke>` so unchanged strokes share point buffers.
+#[derive(Debug, Clone, Default)]
+pub struct StrokeStore(Arc<Vec<SharedStroke>>);
+
+impl StrokeStore {
+    pub fn new() -> Self { Self(Arc::new(Vec::new())) }
+    #[inline] pub fn len(&self) -> usize { self.0.len() }
+    #[inline] pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    #[inline] pub fn iter(&self) -> std::slice::Iter<'_, SharedStroke> { self.0.iter() }
+    #[inline] pub fn get(&self, index: usize) -> Option<&SharedStroke> { self.0.get(index) }
+    #[inline] pub fn as_slice(&self) -> &[SharedStroke] { self.0.as_slice() }
+    #[inline] pub fn first(&self) -> Option<&SharedStroke> { self.0.first() }
+    #[inline] pub fn last(&self) -> Option<&SharedStroke> { self.0.last() }
+    #[inline] fn vec_mut(&mut self) -> &mut Vec<SharedStroke> { Arc::make_mut(&mut self.0) }
+
+    /// COW access to one stroke (clones only that stroke if shared).
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut Stroke> {
+        let v = self.vec_mut();
+        v.get_mut(index).map(Arc::make_mut)
+    }
+    /// COW access to one shared stroke slot.
+    pub fn get_shared_mut(&mut self, index: usize) -> Option<&mut SharedStroke> {
+        self.vec_mut().get_mut(index)
+    }
+    pub fn push(&mut self, stroke: Stroke) { self.vec_mut().push(Arc::new(stroke)); }
+    pub fn push_shared(&mut self, stroke: SharedStroke) { self.vec_mut().push(stroke); }
+    pub fn clear(&mut self) { if !self.0.is_empty() { self.vec_mut().clear(); } }
+    pub fn retain<F>(&mut self, mut f: F) where F: FnMut(&Stroke) -> bool {
+        self.vec_mut().retain(|s| f(s.as_ref()));
+    }
+    pub fn retain_shared<F>(&mut self, mut f: F) where F: FnMut(&SharedStroke) -> bool {
+        self.vec_mut().retain(|s| f(s));
+    }
+    pub fn extend<I>(&mut self, iter: I) where I: IntoIterator<Item = Stroke> {
+        self.vec_mut().extend(iter.into_iter().map(Arc::new));
+    }
+    pub fn extend_shared<I>(&mut self, iter: I) where I: IntoIterator<Item = SharedStroke> {
+        self.vec_mut().extend(iter);
+    }
+    pub fn remove(&mut self, index: usize) -> SharedStroke { self.vec_mut().remove(index) }
+    pub fn pop(&mut self) -> Option<SharedStroke> { self.vec_mut().pop() }
+    pub fn insert(&mut self, index: usize, stroke: Stroke) { self.vec_mut().insert(index, Arc::new(stroke)); }
+    /// Mutable access to the shared slots (COW outer vec only). Use when you need to replace Arcs.
+    pub fn shared_iter_mut(&mut self) -> std::slice::IterMut<'_, SharedStroke> {
+        self.vec_mut().iter_mut()
+    }
+    pub fn as_mut_slice(&mut self) -> &mut [SharedStroke] { self.vec_mut().as_mut_slice() }
+    pub fn take_vec(&mut self) -> Vec<SharedStroke> { std::mem::take(self.vec_mut()) }
+    pub fn replace_vec(&mut self, v: Vec<SharedStroke>) { *self = Self(Arc::new(v)); }
+    pub fn position_by_id(&self, id: u64) -> Option<usize> { self.0.iter().position(|s| s.id == id) }
+    pub fn ptr_eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+    pub fn shared_stroke_ptr_eq(a: &SharedStroke, b: &SharedStroke) -> bool { Arc::ptr_eq(a, b) }
+}
+
+impl std::ops::Index<usize> for StrokeStore {
+    type Output = SharedStroke;
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output { &self.0[index] }
+}
+impl std::ops::Index<std::ops::Range<usize>> for StrokeStore {
+    type Output = [SharedStroke];
+    #[inline]
+    fn index(&self, index: std::ops::Range<usize>) -> &Self::Output { &self.0[index] }
+}
+impl std::ops::Index<std::ops::RangeFrom<usize>> for StrokeStore {
+    type Output = [SharedStroke];
+    #[inline]
+    fn index(&self, index: std::ops::RangeFrom<usize>) -> &Self::Output { &self.0[index] }
+}
+impl std::ops::Index<std::ops::RangeTo<usize>> for StrokeStore {
+    type Output = [SharedStroke];
+    #[inline]
+    fn index(&self, index: std::ops::RangeTo<usize>) -> &Self::Output { &self.0[index] }
+}
+impl std::ops::Index<std::ops::RangeFull> for StrokeStore {
+    type Output = [SharedStroke];
+    #[inline]
+    fn index(&self, index: std::ops::RangeFull) -> &Self::Output { &self.0[index] }
+}
+
+impl<'a> IntoIterator for &'a StrokeStore {
+    type Item = &'a SharedStroke;
+    type IntoIter = std::slice::Iter<'a, SharedStroke>;
+    fn into_iter(self) -> Self::IntoIter { self.0.iter() }
+}
+
+impl<'a> IntoIterator for &'a mut StrokeStore {
+    type Item = &'a mut SharedStroke;
+    type IntoIter = std::slice::IterMut<'a, SharedStroke>;
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::make_mut(&mut self.0).iter_mut()
+    }
+}
+
+impl StrokeStore {
+    /// Iterate mutably over shared stroke slots (COWs outer vec only).
+    /// Call `Arc::make_mut(item)` to COW an individual stroke before mutating it.
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, SharedStroke> {
+        Arc::make_mut(&mut self.0).iter_mut()
+    }
+}
+
+impl From<Vec<Stroke>> for StrokeStore {
+    fn from(v: Vec<Stroke>) -> Self { Self(Arc::new(v.into_iter().map(Arc::new).collect())) }
+}
+impl From<Vec<SharedStroke>> for StrokeStore {
+    fn from(v: Vec<SharedStroke>) -> Self { Self(Arc::new(v)) }
+}
+
+impl Serialize for StrokeStore {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where S: serde::Serializer {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for s in self.0.iter() {
+            seq.serialize_element(s.as_ref())?;
+        }
+        seq.end()
+    }
+}
+impl<'de> Deserialize<'de> for StrokeStore {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: serde::Deserializer<'de> {
+        let v: Vec<Stroke> = Vec::<Stroke>::deserialize(deserializer)?;
+        Ok(Self(Arc::new(v.into_iter().map(Arc::new).collect())))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Layer {
     pub id: u64,
@@ -1336,7 +1475,7 @@ pub struct Layer {
     pub visible: bool,
     pub locked: bool,
     pub opacity: f32,
-    pub strokes: Vec<Stroke>,
+    pub strokes: StrokeStore,
     #[serde(default)]
     pub shapes: Vec<VectorShape>,
     /// Raster image instances.
@@ -1366,7 +1505,7 @@ impl Layer {
             visible: true,
             locked: false,
             opacity: 1.0,
-            strokes: Vec::new(),
+            strokes: StrokeStore::new(),
             shapes: Vec::new(),
             images: Vec::new(),
             texts: Vec::new(),
@@ -2549,7 +2688,7 @@ impl Document {
                 1.0
             };
             for stroke in &mut layer.strokes {
-                stroke.normalize_loaded();
+                std::sync::Arc::make_mut(stroke).normalize_loaded();
             }
             for shape in &mut layer.shapes {
                 shape.normalize_loaded();
@@ -2697,7 +2836,7 @@ mod tests {
         assert_eq!(doc.title, "Legacy Sketch");
         assert_eq!(doc.layers.len(), 1);
 
-        let stroke = &mut doc.layers[0].strokes[0];
+        let stroke = doc.layers[0].strokes.get_mut(0).unwrap();
         stroke.normalize_loaded();
 
         assert_eq!(stroke.stabilization, 0.0);

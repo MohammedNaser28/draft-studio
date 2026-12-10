@@ -88,9 +88,11 @@ impl TextureCacheIndex {
 #[derive(Debug, Clone, Default)]
 pub struct ImageRenderStats {
     pub texture_uploads: u64,
+    pub uploaded_texture_bytes: u64,
     pub texture_cache_hits: u64,
     pub texture_evictions: u64,
     pub live_textures: usize,
+    pub live_texture_bytes: u64,
     pub last_frame_images: usize,
     pub last_frame_culled: usize,
     pub last_frame_draw_calls: usize,
@@ -321,6 +323,8 @@ impl GpuImageRenderer {
             gl.delete_program(self.program);
         }
         self.cache = TextureCacheIndex::default();
+        self.stats.live_textures = 0;
+        self.stats.live_texture_bytes = 0;
     }
 
     pub fn is_destroyed(&self) -> bool {
@@ -530,15 +534,29 @@ impl GpuImageRenderer {
             );
             gl.generate_mipmap(glow::TEXTURE_2D);
             gl.bind_texture(glow::TEXTURE_2D, None);
-            self.textures.insert(
+            let tex_bytes = (decoded.width as u64)
+                .saturating_mul(decoded.height as u64)
+                .saturating_mul(4);
+            if let Some(prev) = self.textures.insert(
                 key,
                 CachedTexture {
                     texture,
                     width: decoded.width,
                     height: decoded.height,
                 },
-            );
+            ) {
+                let prev_bytes = (prev.width as u64)
+                    .saturating_mul(prev.height as u64)
+                    .saturating_mul(4);
+                self.stats.live_texture_bytes =
+                    self.stats.live_texture_bytes.saturating_sub(prev_bytes);
+            }
+            self.stats.uploaded_texture_bytes =
+                self.stats.uploaded_texture_bytes.saturating_add(tex_bytes);
+            self.stats.live_texture_bytes = self.stats.live_texture_bytes.saturating_add(tex_bytes);
             self.cache.touch(key, self.frame);
+            self.stats.texture_uploads = self.cache.uploads;
+            self.stats.texture_cache_hits = self.cache.hits;
             Some(texture)
         }
     }
@@ -655,6 +673,10 @@ impl GpuImageRenderer {
             .evict_stale(self.frame, TEXTURE_EVICTION_GRACE_FRAMES);
         for key in stale {
             if let Some(cached) = self.textures.remove(&key) {
+                let bytes = (cached.width as u64)
+                    .saturating_mul(cached.height as u64)
+                    .saturating_mul(4);
+                self.stats.live_texture_bytes = self.stats.live_texture_bytes.saturating_sub(bytes);
                 unsafe { gl.delete_texture(cached.texture) };
             }
         }
@@ -672,6 +694,10 @@ impl GpuImageRenderer {
             .collect();
         for key in keys {
             if let Some(cached) = self.textures.remove(&key) {
+                let bytes = (cached.width as u64)
+                    .saturating_mul(cached.height as u64)
+                    .saturating_mul(4);
+                self.stats.live_texture_bytes = self.stats.live_texture_bytes.saturating_sub(bytes);
                 unsafe { gl.delete_texture(cached.texture) };
             }
             self.cache.remove(key);

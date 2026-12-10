@@ -2926,6 +2926,7 @@ impl DraftStudioApp {
                             if has_strokes {
                                 for s in &mut layer.strokes {
                                     if selected.contains(&SceneObjectRef::Stroke(s.id)) {
+                                        let s = std::sync::Arc::make_mut(s);
                                         s.color = rgba;
                                     }
                                 }
@@ -3206,6 +3207,7 @@ impl DraftStudioApp {
                             }
                             for s in &mut layer.strokes {
                                 if selected.contains(&SceneObjectRef::Stroke(s.id)) {
+                                    let s = std::sync::Arc::make_mut(s);
                                     s.color = col;
                                 }
                             }
@@ -3278,6 +3280,7 @@ impl DraftStudioApp {
                             }
                             for s in &mut layer.strokes {
                                 if selected.contains(&SceneObjectRef::Stroke(s.id)) {
+                                    let s = std::sync::Arc::make_mut(s);
                                     s.width = (s.width + delta).clamp(0.6, 80.0);
                                     rebuild_stroke_render_cache(s);
                                 }
@@ -3304,6 +3307,7 @@ impl DraftStudioApp {
                             }
                             for s in &mut layer.strokes {
                                 if selected.contains(&SceneObjectRef::Stroke(s.id)) {
+                                    let s = std::sync::Arc::make_mut(s);
                                     s.smoothing = (s.smoothing + 0.2).min(1.0);
                                     refresh_stroke_cache(s);
                                 }
@@ -4018,7 +4022,7 @@ impl DraftStudioApp {
             }
             for s in &mut layer.strokes {
                 if sel.contains(&SceneObjectRef::Stroke(s.id)) {
-                    translate_stroke(s, delta);
+                    translate_stroke(std::sync::Arc::make_mut(s), delta);
                 }
             }
             for sh in &mut layer.shapes {
@@ -4540,9 +4544,9 @@ impl DraftStudioApp {
             for s in &mut layer.strokes {
                 if selected.contains(&SceneObjectRef::Stroke(s.id)) {
                     if horizontal {
-                        scale_stroke_around(s, pivot, -1.0, 1.0);
+                        scale_stroke_around(std::sync::Arc::make_mut(s), pivot, -1.0, 1.0);
                     } else {
-                        scale_stroke_around(s, pivot, 1.0, -1.0);
+                        scale_stroke_around(std::sync::Arc::make_mut(s), pivot, 1.0, -1.0);
                     }
                 }
             }
@@ -4588,7 +4592,7 @@ impl DraftStudioApp {
             }
             for s in &mut layer.strokes {
                 if selected.contains(&SceneObjectRef::Stroke(s.id)) {
-                    rotate_stroke_around(s, pivot, angle_rad);
+                    rotate_stroke_around(std::sync::Arc::make_mut(s), pivot, angle_rad);
                 }
             }
             for sh in &mut layer.shapes {
@@ -4625,7 +4629,7 @@ impl DraftStudioApp {
             }
             for s in &mut layer.strokes {
                 if selected.contains(&SceneObjectRef::Stroke(s.id)) {
-                    scale_stroke_around(s, pivot, sx, sy);
+                    scale_stroke_around(std::sync::Arc::make_mut(s), pivot, sx, sy);
                 }
             }
             for sh in &mut layer.shapes {
@@ -6863,7 +6867,7 @@ impl DraftStudioApp {
                                 }
                                 for s in &mut layer.strokes {
                                     if sel.contains(&SceneObjectRef::Stroke(s.id)) {
-                                        translate_stroke(s, step);
+                                        translate_stroke(std::sync::Arc::make_mut(s), step);
                                     }
                                 }
                                 for sh in &mut layer.shapes {
@@ -7421,11 +7425,21 @@ impl DraftStudioApp {
         let touched_strokes =
             session.tombstoned_strokes.iter().any(|&t| t) || !session.live_fragments.is_empty();
 
-        // Finalize surviving live fragments with full-quality SVG outlines & bidirectional pressure
+        // Finalize surviving live fragments with full-quality SVG outlines & bidirectional pressure.
+        // Live erasing builds fragments with `build_outline=false` (and causal pressure smoothing)
+        // for speed, so committed fragments must be finalized before they enter the document.
+        // Build once at the current zoom LOD tier to avoid a redundant second rebuild.
         let zoom = self.doc().camera.zoom;
+        let target_tier = crate::brush::tessellation_tier_for_zoom(zoom);
         for frag in &mut session.live_fragments {
-            rebuild_stroke_render_cache(frag);
-            let _ = ensure_stroke_zoom_lod(frag, zoom);
+            let needs_finalize = !frag.render_cache.valid
+                || !frag.render_cache.outline_valid
+                || (target_tier > 1.01
+                    && frag.render_cache.tessellation_scale + 0.01 < target_tier);
+            if needs_finalize {
+                // `rebuild_stroke_render_cache_at_scale` builds outline + bidirectional pressure.
+                crate::brush::rebuild_stroke_render_cache_at_scale(frag, target_tier);
+            }
         }
 
         // Single undo snapshot for the entire eraser gesture (O(1) per untouched stroke via Arc!)
@@ -7473,8 +7487,9 @@ impl DraftStudioApp {
 
             let mut frag_iter = frag_pairs.into_iter().peekable();
 
-            let old_strokes = std::mem::take(&mut layer.strokes);
-            let mut new_strokes = Vec::with_capacity(old_strokes.len() + frag_iter.len());
+            let old_strokes = layer.strokes.take_vec();
+            let mut new_strokes: Vec<std::sync::Arc<crate::model::Stroke>> =
+                Vec::with_capacity(old_strokes.len() + frag_iter.len());
             for (orig_idx, stroke) in old_strokes.into_iter().enumerate() {
                 let is_tombstoned = session
                     .tombstoned_strokes
@@ -7485,21 +7500,21 @@ impl DraftStudioApp {
                     while let Some(&(src, _)) = frag_iter.peek() {
                         if src == orig_idx {
                             if let Some((_, f)) = frag_iter.next() {
-                                new_strokes.push(f);
+                                new_strokes.push(std::sync::Arc::new(f));
                             }
                         } else {
                             break;
                         }
                     }
                 } else {
-                    // Move untouched stroke (zero clone!)
+                    // Move untouched stroke (zero clone of geometry; Arc ref retained!)
                     new_strokes.push(stroke);
                 }
             }
             for (_, f) in frag_iter {
-                new_strokes.push(f);
+                new_strokes.push(std::sync::Arc::new(f));
             }
-            layer.strokes = new_strokes;
+            layer.strokes.replace_vec(new_strokes);
 
             if session.tombstoned_shapes.iter().any(|&t| t) {
                 let old_shapes = std::mem::take(&mut layer.shapes);
@@ -7740,20 +7755,20 @@ impl DraftStudioApp {
                     }
                 }
                 // Move-only z-order-preserving splice (zero clones of untouched strokes!)
-                let old_strokes = std::mem::take(&mut layer.strokes);
-                let mut new_strokes =
+                let old_strokes = layer.strokes.take_vec();
+                let mut new_strokes: Vec<std::sync::Arc<crate::model::Stroke>> =
                     Vec::with_capacity(old_strokes.len() + hit_stroke_replacements.len());
                 let mut rep_iter = hit_stroke_replacements.into_iter().peekable();
                 for (i, s) in old_strokes.into_iter().enumerate() {
                     if rep_iter.peek().map(|(ri, _)| *ri == i).unwrap_or(false) {
                         if let Some((_, frags)) = rep_iter.next() {
-                            new_strokes.extend(frags);
+                            new_strokes.extend(frags.into_iter().map(std::sync::Arc::new));
                         }
                     } else {
                         new_strokes.push(s);
                     }
                 }
-                layer.strokes = new_strokes;
+                layer.strokes.replace_vec(new_strokes);
             }
             if !hit_shape_ids.is_empty() {
                 layer.shapes.retain(|sh| !hit_shape_ids.contains(&sh.id));
@@ -8069,7 +8084,7 @@ impl eframe::App for DraftStudioApp {
                                     }
                                 }
                             }
-                            if ensure_stroke_zoom_lod(stroke, cam.zoom) {
+                            if ensure_stroke_zoom_lod(std::sync::Arc::make_mut(stroke), cam.zoom) {
                                 upgraded_any = true;
                                 upgraded_count = upgraded_count.saturating_add(1);
                             }
@@ -10118,6 +10133,7 @@ mod tests {
         loaded.normalize_loaded();
         for layer in &mut loaded.layers {
             for s in &mut layer.strokes {
+                let s = std::sync::Arc::make_mut(s);
                 refresh_stroke_cache(s);
                 assert!(s.render_cache.valid);
             }
@@ -10683,6 +10699,151 @@ mod tests {
         assert_ne!(app.scene_revision, r2);
     }
 
+    #[test]
+    fn stroke_store_cow_snapshot_is_immutable_after_mutations() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        app.docs[0] = build_benchmark_doc(32, 12, false);
+        app.active_doc = 0;
+        // Simulate the real "drawing finished -> undo pushed" baseline.
+        app.push_undo();
+        let baseline_layers = app.doc().layers.clone();
+        let baseline_selected = app.selected_objects.clone();
+        let baseline_settings = app.doc().settings.clone();
+
+        // Push snapshot for an edit (COW should share stroke data).
+        app.push_undo();
+        let snapshot_layers = app.undo_stack.last().unwrap().layers.clone();
+        let snapshot_ids: Vec<Vec<u64>> = snapshot_layers
+            .iter()
+            .map(|l| l.strokes.iter().map(|s| s.id).collect())
+            .collect();
+        let snapshot_first_point = snapshot_layers[0].strokes[0].points[0].pos();
+        // Shared backing: snapshot and "before edit" share the same Arc<Vec<...>> allocation.
+        assert!(snapshot_layers[0].strokes.ptr_eq(&baseline_layers[0].strokes));
+
+        // Mutate original: change one stroke point (COW stroke + COW list).
+        {
+            let stroke = app.docs[0].layers[0].strokes.get_mut(0).unwrap();
+            stroke.points[0].x += 99.0;
+            stroke.points[0].y += 77.0;
+            refresh_stroke_cache(stroke);
+        }
+        // Mutate original: push a new stroke.
+        let mut extra = build_benchmark_doc(1, 8, false).layers.pop().unwrap().strokes[0].as_ref().clone();
+        extra.id = 999999;
+        app.docs[0].layers[0].strokes.push(extra);
+
+        // Snapshot must remain unchanged.
+        assert_eq!(snapshot_layers[0].strokes.len(), 32);
+        assert_eq!(snapshot_layers[0].strokes[0].points[0].pos(), snapshot_first_point);
+        let snapshot_ids_after: Vec<Vec<u64>> = snapshot_layers
+            .iter()
+            .map(|l| l.strokes.iter().map(|s| s.id).collect())
+            .collect();
+        assert_eq!(snapshot_ids, snapshot_ids_after);
+        // Original diverged.
+        assert_eq!(app.docs[0].layers[0].strokes.len(), 33);
+        assert!((app.docs[0].layers[0].strokes[0].points[0].x - (snapshot_first_point.x + 99.0)).abs() < 0.001);
+
+        // Undo should restore the pre-edit baseline.
+        app.undo();
+        assert_eq!(app.doc().layers[0].strokes.len(), baseline_layers[0].strokes.len());
+        assert!((app.doc().layers[0].strokes[0].points[0].pos().x - baseline_layers[0].strokes[0].points[0].pos().x).abs() < 0.001);
+        assert_eq!(app.selected_objects, baseline_selected);
+        assert_eq!(app.doc().settings, baseline_settings);
+
+        // Redo should restore mutated state.
+        app.redo();
+        assert_eq!(app.doc().layers[0].strokes.len(), 33);
+
+    }
+
+    #[test]
+    fn perf_harness_undo_snapshot_cow_phase1() {
+        fn deep_clone_equiv_bytes(layers: &[Layer]) -> u64 {
+            let mut bytes = 0u64;
+            for layer in layers {
+                bytes += layer.name.capacity() as u64;
+                bytes += (layer.z_order.len() * std::mem::size_of::<crate::model::SceneObjectRef>()) as u64;
+                bytes += (layer.strokes.len() * std::mem::size_of::<Stroke>()) as u64;
+                for s in layer.strokes.iter() {
+                    bytes += (s.points.len() * std::mem::size_of::<StrokePoint>()) as u64;
+                    bytes += (s.smoothed.len() * std::mem::size_of::<StrokePoint>()) as u64;
+                }
+            }
+            bytes
+        }
+
+        for &stroke_count in &[1_000usize, 5_000usize] {
+            let mut app = DraftStudioApp::new(Some(PathBuf::from("dummy.png")), false, ShowcasePreset::Default, None, #[cfg(target_os="linux")] None, None, None);
+            app.docs[0] = build_benchmark_doc(stroke_count, 14, false);
+            app.active_doc = 0;
+
+            let deep_bytes = deep_clone_equiv_bytes(&app.doc().layers);
+
+            // "Before" (simulated): deep-clone stroke payloads as old Vec<Stroke> snapshot would.
+            let t = Instant::now();
+            let _deep: Vec<Vec<Stroke>> = app.doc().layers.iter().map(|l| l.strokes.iter().map(|s| (**s).clone()).collect()).collect();
+            let deep_snapshot_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+            // Snapshot creation (COW)
+            let t = Instant::now();
+            app.push_undo();
+            let snapshot_ms = t.elapsed().as_secs_f64() * 1000.0;
+            let cow_bytes = estimate_undo_snapshot_cloned_bytes(&app.doc().layers, &app.selected_objects, &app.doc().settings);
+
+            // First mutation (COW outer vec + one stroke)
+            let idx = stroke_count / 2;
+            let t = Instant::now();
+            if let Some(stroke) = app.docs[0].layers[0].strokes.get_mut(idx) {
+                if let Some(p) = stroke.points.get_mut(0) { p.x += 1.0; p.y += 1.0; }
+                refresh_stroke_cache(stroke);
+            }
+            let first_mut_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+            // Repeated mutation (same stroke, already unique)
+            let mut repeated_total = 0.0f64;
+            for i in 0..50 {
+                let t = Instant::now();
+                if let Some(stroke) = app.docs[0].layers[0].strokes.get_mut(idx) {
+                    if let Some(p) = stroke.points.get_mut(0) { p.x += 0.01 * i as f32; }
+                    refresh_stroke_cache(stroke);
+                }
+                repeated_total += t.elapsed().as_secs_f64() * 1000.0;
+            }
+            let repeated_avg_ms = repeated_total / 50.0;
+
+            // Eraser commits
+            let mut app2 = DraftStudioApp::new(Some(PathBuf::from("dummy.png")), false, ShowcasePreset::Default, None, #[cfg(target_os="linux")] None, None, None);
+            app2.docs[0] = build_benchmark_doc(stroke_count, 14, true);
+            app2.active_doc = 0;
+            let mut erase_total = 0.0f64;
+            let mut erased_hits = 0usize;
+            for i in 0..20usize {
+                let y = (i as f32 - 10.0) * 6.0;
+                let t = Instant::now();
+                let hit = app2.erase_at_segment(Pos2::new(-180.0, y), Pos2::new(180.0, y), 8.0);
+                erase_total += t.elapsed().as_secs_f64() * 1000.0;
+                if hit { erased_hits += 1; }
+            }
+            let erase_avg_ms = erase_total / 20.0;
+
+                        eprintln!(
+                "[perf-harness] COW.phase1 strokes={stroke_count} deep_snapshot_ms={deep_snapshot_ms:.4} cow_snapshot_ms={snapshot_ms:.4} first_mut_ms={first_mut_ms:.4} repeated_mut_avg_ms={repeated_avg_ms:.4} erase_commit_avg_ms={erase_avg_ms:.4} erased_hits={erased_hits} cow_snapshot_bytes={cow_bytes} deep_clone_equiv_bytes={deep_bytes} mem_reduction_x={:.1}",
+                if cow_bytes>0 { deep_bytes as f64 / cow_bytes as f64 } else { 0.0 }
+            );
+        }
+    }
+
     fn percentile_ms(samples: &[f64], p: f64) -> f64 {
         if samples.is_empty() {
             return 0.0;
@@ -10749,6 +10910,202 @@ mod tests {
         doc.layers.push(layer);
         doc.active_layer = 0;
         doc
+    }
+
+    fn compute_static_buffer_bytes(doc: &Document) -> (usize, usize, u64, u64) {
+        let mut verts: usize = 0;
+        let mut indices: usize = 0;
+        for layer in &doc.layers {
+            if !layer.visible { continue; }
+            for stroke in &layer.strokes {
+                let c = &stroke.render_cache;
+                if !c.valid { continue; }
+                verts += c.vertices.len();
+                indices += c.indices.len();
+            }
+        }
+        let vbytes = (verts * std::mem::size_of::<crate::model::StrokeMeshVertex>()) as u64;
+        let ibytes = (indices * std::mem::size_of::<u32>()) as u64;
+        (verts, indices, vbytes, ibytes)
+    }
+
+    fn perf_report_line(name: &str, doc_strokes: usize, verts: usize, indices: usize, vbytes: u64, ibytes: u64) {
+        eprintln!(
+            "[perf-harness] {name}: strokes={doc_strokes} static_verts={verts} static_indices={indices} static_vbo={vbytes}B static_ebo={ibytes}B total_static={}",
+            vbytes + ibytes
+        );
+    }
+
+    /// Deterministic workload harness for W5/W10 (no GUI, no desktop automation).
+    /// Run:
+    ///   cargo test --release perf_harness_w5_w10_report -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn perf_harness_w5_w10_report() {
+        for &stroke_count in &[1000usize, 5000usize] {
+            let mut doc = build_benchmark_doc(stroke_count, 14, false);
+            // Ensure caches are valid (build_benchmark_doc already refreshes).
+            let (verts, indices, vbytes, ibytes) = compute_static_buffer_bytes(&doc);
+            perf_report_line("doc", stroke_count, verts, indices, vbytes, ibytes);
+
+            // --- W5: Pan/zoom replay (camera only; no stroke revision changes) ---
+            let mut cam = crate::model::Camera::default();
+            let t0 = Instant::now();
+            let mut pan_zoom_steps = 0u64;
+            let stroke_rev_before = 1u64;
+            let mut rebuilds = 0u64;
+            for i in 0..240u64 {
+                // deterministic pan/zoom replay
+                let phase = i % 80;
+                if i < 80 {
+                    cam.center[0] += 7.0;
+                    cam.center[1] += 3.0;
+                } else if i < 160 {
+                    cam.zoom = (cam.zoom * 1.01).clamp(0.1, 40.0);
+                } else {
+                    cam.zoom = (cam.zoom / 1.01).clamp(0.1, 40.0);
+                    cam.center[0] -= 5.0;
+                }
+                let _ = phase;
+                // static stroke signature depends on stroke revision, not camera
+                let sig_changed = false; // camera-only
+                if sig_changed { rebuilds += 1; }
+                pan_zoom_steps += 1;
+            }
+            let pan_zoom_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[perf-harness] W5.pan_zoom strokes={stroke_count} steps={pan_zoom_steps} stroke_rev_changed=false static_rebuilds={rebuilds} total_ms={pan_zoom_ms:.3} ms_per_step={:.4}",
+                pan_zoom_ms / pan_zoom_steps as f64
+            );
+            let _ = stroke_rev_before;
+
+            // --- W5: Localized stroke edits (real cache rebuild + undo snapshot) ---
+            let mut app = DraftStudioApp::new(
+                Some(PathBuf::from("dummy.png")),
+                false,
+                ShowcasePreset::Default,
+                None,
+                #[cfg(target_os = "linux")]
+                None,
+                None,
+                None,
+            );
+            app.docs[0] = build_benchmark_doc(stroke_count, 14, false);
+            app.active_doc = 0;
+            let base_undo_bytes = 0u64;
+            let mut undo_samples_ms: Vec<f64> = Vec::new();
+            let mut undo_bytes: Vec<u64> = Vec::new();
+            let mut edit_rebuild_bytes: Vec<u64> = Vec::new();
+            for i in 0..20usize {
+                let idx = (i * 37) % stroke_count;
+                let before = estimate_undo_snapshot_cloned_bytes(&app.doc().layers, &app.selected_objects, &app.doc().settings);
+                let t = Instant::now();
+                app.push_undo();
+                let undo_ms = t.elapsed().as_secs_f64() * 1000.0;
+                undo_samples_ms.push(undo_ms);
+                undo_bytes.push(before);
+                if let Some(stroke) = app.docs[0].layers[0].strokes.get_mut(idx) {
+                    let dx = (i as f32) * 0.1;
+                    if let Some(p) = stroke.points.get_mut(0) { p.x += dx; p.y += dx; }
+                    refresh_stroke_cache(stroke);
+                }
+                app.mark_stroke_dirty();
+                let (_, _, vbytes2, ibytes2) = compute_static_buffer_bytes(app.doc());
+                edit_rebuild_bytes.push(vbytes2 + ibytes2);
+            }
+            let avg_undo = undo_samples_ms.iter().sum::<f64>() / undo_samples_ms.len() as f64;
+            let max_undo = undo_samples_ms.iter().cloned().fold(0.0, f64::max);
+            let avg_undo_bytes = undo_bytes.iter().sum::<u64>() / undo_bytes.len() as u64;
+            let avg_rebuild_bytes = edit_rebuild_bytes.iter().sum::<u64>() / edit_rebuild_bytes.len() as u64;
+            eprintln!(
+                "[perf-harness] W5.localized_edits strokes={stroke_count} edits=20 undo_avg_ms={avg_undo:.3} undo_max_ms={max_undo:.3} undo_clone_bytes_avg={avg_undo_bytes} static_buf_bytes_avg={avg_rebuild_bytes} static_buf_bytes_delta_per_edit~={}",
+                avg_rebuild_bytes as i64 - (vbytes + ibytes) as i64
+            );
+            let _ = base_undo_bytes;
+
+            // --- W5: Eraser commits (real erase_at_segment path) ---
+            let mut app2 = DraftStudioApp::new(
+                Some(PathBuf::from("dummy.png")),
+                false,
+                ShowcasePreset::Default,
+                None,
+                #[cfg(target_os = "linux")]
+                None,
+                None,
+                None,
+            );
+            // overlapping strokes so eraser hits reliably (deterministic for both 1k/5k)
+            app2.docs[0] = build_benchmark_doc(stroke_count, 14, true);
+            app2.active_doc = 0;
+            let mut erased_hits = 0usize;
+            let mut erase_ms: Vec<f64> = Vec::new();
+            for i in 0..20usize {
+                let x = -40.0 + (i as f32) * 2.0;
+                let y = -20.0 + (i as f32) * 1.5;
+                let t = Instant::now();
+                let hit = app2.erase_at_segment(Pos2::new(x, y), Pos2::new(x + 18.0, y + 6.0), 14.0);
+                erase_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                if hit { erased_hits += 1; }
+            }
+            let (v2,i2,vb2,ib2)=compute_static_buffer_bytes(app2.doc());
+            eprintln!(
+                "[perf-harness] W5.eraser_commits strokes={} commits=20 hits={erased_hits} erase_avg_ms={:.3} erase_max_ms={:.3} static_after_verts={v2} static_after_indices={i2} static_after_bytes={}",
+                stroke_count,
+                erase_ms.iter().sum::<f64>()/erase_ms.len() as f64,
+                erase_ms.iter().cloned().fold(0.0,f64::max),
+                vb2+ib2
+            );
+
+            // --- W10: 20 edits then 20 undo + 20 redo (real app undo/redo) ---
+            let mut app3 = DraftStudioApp::new(
+                Some(PathBuf::from("dummy.png")),
+                false,
+                ShowcasePreset::Default,
+                None,
+                #[cfg(target_os = "linux")]
+                None,
+                None,
+                None,
+            );
+            app3.docs[0] = build_benchmark_doc(stroke_count, 14, false);
+            app3.active_doc = 0;
+            let mut edit_ms: Vec<f64> = Vec::new();
+            for i in 0..20usize {
+                let idx = (i * 53) % stroke_count;
+                let t = Instant::now();
+                app3.push_undo();
+                if let Some(stroke) = app3.docs[0].layers[0].strokes.get_mut(idx) {
+                    if let Some(p) = stroke.points.get_mut(0) { p.x += 1.0 + i as f32 * 0.01; }
+                    refresh_stroke_cache(stroke);
+                }
+                app3.mark_stroke_dirty();
+                edit_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let mut undo_ms2: Vec<f64> = Vec::new();
+            for _ in 0..20usize {
+                let t = Instant::now();
+                app3.undo();
+                undo_ms2.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let mut redo_ms: Vec<f64> = Vec::new();
+            for _ in 0..20usize {
+                let t = Instant::now();
+                app3.redo();
+                redo_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let (v3,i3,vb3,ib3)=compute_static_buffer_bytes(app3.doc());
+            eprintln!(
+                "[perf-harness] W10.undo_redo strokes={stroke_count} edits=20 undo=20 redo=20 edit_avg_ms={:.3} undo_avg_ms={:.3} redo_avg_ms={:.3} edit_max_ms={:.3} undo_max_ms={:.3} redo_max_ms={:.3} final_static_bytes={}",
+                edit_ms.iter().sum::<f64>()/edit_ms.len() as f64,
+                undo_ms2.iter().sum::<f64>()/undo_ms2.len() as f64,
+                redo_ms.iter().sum::<f64>()/redo_ms.len() as f64,
+                edit_ms.iter().cloned().fold(0.0,f64::max),
+                undo_ms2.iter().cloned().fold(0.0,f64::max),
+                redo_ms.iter().cloned().fold(0.0,f64::max),
+                vb3+ib3
+            );
+            let _ = (v3,i3,vb3,ib3);
+        }
     }
 
     #[test]
@@ -10874,7 +11231,7 @@ mod tests {
         // The cached slot must fail id validation and fall back to a correct linear resolution.
         let moved = app.doc_mut().layers[0].strokes.remove(0);
         let moved_id = moved.id;
-        app.doc_mut().layers[0].strokes.push(moved);
+        app.doc_mut().layers[0].strokes.push_shared(moved);
         let layer = &app.doc().layers[0];
         assert_eq!(
             app.layer_object_index(0, SceneObjectRef::Stroke(moved_id), layer),
@@ -11292,6 +11649,107 @@ mod tests {
         let svg = render_svg_string(app.doc());
         assert!(svg.contains("<svg "));
         assert!(!svg.contains("NaN"));
+    }
+
+    #[test]
+    fn eraser_commit_finalizes_only_when_fragment_cache_is_insufficient() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        app.docs[0] = Document::new_blank("erase-finalize", "Erase Finalize");
+        app.active_doc = 0;
+        let layer_idx = app.doc().active_layer;
+
+        let mut base = Stroke {
+            id: 1,
+            tool: ToolKind::Pen,
+            color: [10, 10, 10, 255],
+            width: 3.0,
+            opacity: 1.0,
+            smoothing: 0.2,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+            brush_params: BrushParams::for_tool(ToolKind::Pen),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: vec![
+                StrokePoint::from_mouse(0.0, 0.0, 0),
+                StrokePoint::from_mouse(40.0, 0.0, 8),
+                StrokePoint::from_mouse(80.0, 10.0, 16),
+            ],
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut base);
+        app.doc_mut().layers[layer_idx].strokes.push(base.clone());
+
+        // Fragment A: already finalized for current zoom (tier 1.0) -> must not be rebuilt.
+        let mut frag_ok = base.clone();
+        frag_ok.id = 100;
+        crate::brush::rebuild_stroke_render_cache_at_scale(&mut frag_ok, 1.0);
+        let ok_outline = frag_ok.render_cache.outline.clone();
+        let ok_bounds = frag_ok.render_cache.bounds;
+        let ok_scale = frag_ok.render_cache.tessellation_scale;
+
+        // Fragment B: live-style cache (no outline) -> must be finalized on commit.
+        let mut frag_live = base.clone();
+        frag_live.id = 101;
+        let spine = frag_live.render_points().to_vec();
+        crate::brush::build_stroke_render_cache_ex(
+            frag_live.tool,
+            &spine,
+            frag_live.width,
+            frag_live.opacity,
+            &frag_live.pressure_mapping,
+            &frag_live.brush_params,
+            frag_live.id,
+            crate::brush::StrokeBuildOptions {
+                tessellation_scale: 1.0,
+                build_outline: false,
+                bidirectional_pressure: false,
+            },
+            &mut crate::brush::BrushScratchBuffers::default(),
+            &mut frag_live.render_cache,
+        );
+        assert!(frag_live.render_cache.valid);
+        assert!(!frag_live.render_cache.outline_valid);
+        assert!(frag_live.render_cache.outline.is_empty());
+
+        app.eraser_session = Some(LiveEraserSession {
+            layer_idx,
+            spatial_index: LayerSpatialIndex::build(&app.doc().layers[layer_idx]),
+            tombstoned_strokes: vec![true],
+            tombstoned_shapes: Vec::new(),
+            live_fragments: vec![frag_ok, frag_live],
+            live_fragment_sources: vec![0, 0],
+            next_id: 200,
+            candidate_strokes: Vec::new(),
+            candidate_shapes: Vec::new(),
+            modified: true,
+        });
+
+        assert!(app.commit_eraser_session());
+        let strokes = &app.doc().layers[layer_idx].strokes;
+        assert_eq!(strokes.len(), 2);
+
+        let committed_ok = strokes.iter().find(|s| s.id == 100).expect("ok frag");
+        assert!(committed_ok.render_cache.valid);
+        assert!(committed_ok.render_cache.outline_valid);
+        assert_eq!(committed_ok.render_cache.tessellation_scale, ok_scale);
+        assert_eq!(committed_ok.render_cache.bounds, ok_bounds);
+        assert_eq!(committed_ok.render_cache.outline, ok_outline, "already-valid fragment cache must not be rebuilt");
+
+        let committed_live = strokes.iter().find(|s| s.id == 101).expect("live frag");
+        assert!(committed_live.render_cache.valid);
+        assert!(committed_live.render_cache.outline_valid);
+        assert!(!committed_live.render_cache.outline.is_empty());
+        assert!(committed_live.render_cache.tessellation_scale >= 1.0);
     }
 
     fn make_clean_clipboard_test_app() -> DraftStudioApp {

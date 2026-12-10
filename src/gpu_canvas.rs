@@ -63,6 +63,13 @@ pub struct GpuRenderStats {
     pub renderer_name: String,
     pub msaa_samples: i32,
     pub static_uploads: u64,
+    pub static_buffer_uploads: u64,
+    pub static_uploaded_vertex_bytes: u64,
+    pub static_uploaded_index_bytes: u64,
+    pub dynamic_uploads: u64,
+    pub dynamic_buffer_uploads: u64,
+    pub dynamic_uploaded_vertex_bytes: u64,
+    pub dynamic_uploaded_index_bytes: u64,
     pub static_vertex_count: usize,
     pub static_index_count: usize,
     pub last_frame_draw_calls: usize,
@@ -575,6 +582,8 @@ impl GpuCanvasRenderer {
             self.layers.push(batch);
         }
 
+        let vbo_bytes = slice_as_bytes(&self.staging_verts).len() as u64;
+        let ebo_bytes = slice_as_bytes(&self.staging_indices).len() as u64;
         unsafe {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo_static));
             gl.buffer_data_u8_slice(
@@ -594,6 +603,15 @@ impl GpuCanvasRenderer {
 
         self.uploaded_signature = sig;
         self.stats.static_uploads += 1;
+        self.stats.static_buffer_uploads += 2;
+        self.stats.static_uploaded_vertex_bytes = self
+            .stats
+            .static_uploaded_vertex_bytes
+            .saturating_add(vbo_bytes);
+        self.stats.static_uploaded_index_bytes = self
+            .stats
+            .static_uploaded_index_bytes
+            .saturating_add(ebo_bytes);
         self.stats.static_vertex_count = self.staging_verts.len();
         self.stats.static_index_count = self.staging_indices.len();
         true
@@ -765,10 +783,12 @@ impl GpuCanvasRenderer {
         let vp_center = viewport.center();
         let cb = egui_glow::CallbackFn::new(move |info, painter| {
             let gl = painter.gl();
-            if let Ok(guard) = renderer_arc.lock() {
+            if let Ok(mut guard) = renderer_arc.lock() {
                 if guard.destroyed || guard.dynamic_indices.is_empty() {
                     return;
                 }
+                let vbo_bytes = slice_as_bytes(&guard.dynamic_verts).len() as u64;
+                let ebo_bytes = slice_as_bytes(&guard.dynamic_indices).len() as u64;
                 unsafe {
                     gl.bind_buffer(glow::ARRAY_BUFFER, Some(guard.vbo_dynamic));
                     gl.buffer_data_u8_slice(
@@ -783,6 +803,16 @@ impl GpuCanvasRenderer {
                         glow::STREAM_DRAW,
                     );
                 }
+                guard.stats.dynamic_uploads += 1;
+                guard.stats.dynamic_buffer_uploads += 2;
+                guard.stats.dynamic_uploaded_vertex_bytes = guard
+                    .stats
+                    .dynamic_uploaded_vertex_bytes
+                    .saturating_add(vbo_bytes);
+                guard.stats.dynamic_uploaded_index_bytes = guard
+                    .stats
+                    .dynamic_uploaded_index_bytes
+                    .saturating_add(ebo_bytes);
                 let ranges = [DrawRange {
                     first_index: 0,
                     index_count: total_indices.min(guard.dynamic_indices.len()) as u32,
@@ -853,10 +883,12 @@ impl GpuCanvasRenderer {
         let vp_center = viewport.center();
         let cb = egui_glow::CallbackFn::new(move |info, painter| {
             let gl = painter.gl();
-            if let Ok(guard) = renderer_arc.lock() {
+            if let Ok(mut guard) = renderer_arc.lock() {
                 if guard.destroyed || guard.dynamic_indices.is_empty() {
                     return;
                 }
+                let vbo_bytes = slice_as_bytes(&guard.dynamic_verts).len() as u64;
+                let ebo_bytes = slice_as_bytes(&guard.dynamic_indices).len() as u64;
                 unsafe {
                     gl.bind_buffer(glow::ARRAY_BUFFER, Some(guard.vbo_dynamic));
                     gl.buffer_data_u8_slice(
@@ -871,6 +903,16 @@ impl GpuCanvasRenderer {
                         glow::STREAM_DRAW,
                     );
                 }
+                guard.stats.dynamic_uploads += 1;
+                guard.stats.dynamic_buffer_uploads += 2;
+                guard.stats.dynamic_uploaded_vertex_bytes = guard
+                    .stats
+                    .dynamic_uploaded_vertex_bytes
+                    .saturating_add(vbo_bytes);
+                guard.stats.dynamic_uploaded_index_bytes = guard
+                    .stats
+                    .dynamic_uploaded_index_bytes
+                    .saturating_add(ebo_bytes);
                 let ranges = [DrawRange {
                     first_index: 0,
                     index_count: guard.dynamic_indices.len() as u32,
