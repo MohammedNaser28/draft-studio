@@ -661,12 +661,6 @@ fn install_linux_appimage(artifact: &Path) -> Result<InstallOutcome, UpdateError
             parent.display()
         )));
     }
-    if !is_writable_file(&target) {
-        return Ok(InstallOutcome::Unsupported(format!(
-            "AppImage {} is not writable; install manually",
-            target.display()
-        )));
-    }
 
     // Stage verified artifact in the SAME directory (rename across fs would fail).
     let staged = parent.join(format!(
@@ -721,11 +715,6 @@ fn dir_is_writable(dir: &Path) -> bool {
         }
         Err(_) => false,
     }
-}
-
-fn is_writable_file(p: &Path) -> bool {
-    // open append to test write without truncating
-    std::fs::OpenOptions::new().append(true).open(p).is_ok()
 }
 
 #[cfg(unix)]
@@ -1191,6 +1180,8 @@ mod tests {
         }
     }
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     // ---- stable SemVer parsing + comparison ----
     #[test]
     fn stable_version_parsing() {
@@ -1607,6 +1598,7 @@ mod tests {
     // ---- unsupported install location ----
     #[test]
     fn unsupported_install_location_detected() {
+        let _guard = ENV_LOCK.lock().unwrap();
         // not running as AppImage -> unsupported, not a fake success
         std::env::remove_var("APPIMAGE");
         let tmp = temp_artifact_path("x.AppImage");
@@ -1618,6 +1610,44 @@ mod tests {
         }
         let _ = std::fs::remove_file(&tmp);
         assert!(!matches!(outcome, InstallOutcome::RestartRequired));
+    }
+
+    #[test]
+    fn linux_appimage_install_replaces_via_rename_swap() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "draft-studio-appimage-install-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("Draft-Studio-0.2.0-linux-x86_64.AppImage");
+        let artifact = dir.join("Draft-Studio-0.2.1-linux-x86_64.AppImage");
+        std::fs::write(&target, b"old-binary").unwrap();
+        std::fs::write(&artifact, b"new-binary").unwrap();
+
+        let prev = std::env::var_os("APPIMAGE");
+        std::env::set_var("APPIMAGE", &target);
+        let outcome = install_linux_appimage(&artifact).unwrap();
+        match prev {
+            Some(v) => std::env::set_var("APPIMAGE", v),
+            None => std::env::remove_var("APPIMAGE"),
+        }
+
+        assert!(matches!(outcome, InstallOutcome::RestartRequired));
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-binary");
+        let backup = target.with_extension("AppImage.bak");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old-binary");
+        assert!(!dir
+            .join(format!(
+                ".{}.staged-{}",
+                target.file_name().unwrap().to_string_lossy(),
+                std::process::id()
+            ))
+            .exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
