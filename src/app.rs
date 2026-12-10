@@ -750,7 +750,7 @@ impl DraftStudioApp {
             let mut text = crate::model::TextObject::new(text_id, Pos2::new(120.0, 180.0));
             text.text = "Panel layout check".to_string();
             text.typography.font_size_px = 28.0;
-            docs[0].layers[active_l].texts.push(text);
+            docs[0].layers[active_l].push_text(text);
             selected_objects.insert(SceneObjectRef::Text(text_id));
         } else if matches!(
             preset,
@@ -762,7 +762,7 @@ impl DraftStudioApp {
             let latex = r"\int_0^1 x^2\,dx = \frac{1}{3}".to_string();
             let mut math = crate::model::MathObject::new(math_id, Pos2::new(220.0, 220.0));
             math.latex = latex.clone();
-            docs[0].layers[active_l].maths.push(math);
+            docs[0].layers[active_l].push_math(math);
             selected_objects.insert(SceneObjectRef::Math(math_id));
             math_edit_state = Some(MathEditState {
                 layer_idx: active_l,
@@ -1124,7 +1124,7 @@ impl DraftStudioApp {
             let mut text = crate::model::TextObject::new(text_id, egui::Pos2::new(120.0, 180.0));
             text.text = "Panel layout check".to_string();
             text.typography.font_size_px = 28.0;
-            self.docs[self.active_doc].layers[active_l].texts.push(text);
+            self.docs[self.active_doc].layers[active_l].push_text(text);
             self.selected_objects.insert(SceneObjectRef::Text(text_id));
             self.active_tool = TOOL_IDX_SELECT;
         }
@@ -4727,18 +4727,55 @@ impl DraftStudioApp {
             }
         });
 
-        // Scroll-wheel smooth zoom around pointer
+        // Canvas scroll & zoom navigation (only when hovering the canvas itself, never over
+        // floating panels, popovers, or UI ScrollAreas):
+        // - Ctrl + Mouse Wheel (and trackpad pinch): cursor-anchored zoom
+        // - Shift + Mouse Wheel: horizontal pan
+        // - Mouse Wheel: vertical pan
+        // - Trackpad two-finger scroll: smooth 2D horizontal + vertical pan
         if response.hovered() {
-            let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
-            if scroll_y.abs() > 0.1 {
-                if let Some(pointer) = ctx.input(|i| i.pointer.hover_pos()) {
-                    let before = screen_to_world(pointer, &self.doc().camera, viewport);
-                    let factor = (1.0 + scroll_y * 0.0022).clamp(0.75, 1.35);
-                    let new_zoom = (self.doc().camera.zoom * factor).clamp(0.12, 8.0);
-                    self.doc_mut().camera.zoom = new_zoom;
-                    let after = screen_to_world(pointer, &self.doc().camera, viewport);
-                    let delta = before - after;
-                    let c = self.doc().camera.center_vec() + delta;
+            let (smooth_scroll, zoom_delta, modifiers, hover_pos) = ctx.input(|i| {
+                (
+                    i.smooth_scroll_delta,
+                    i.zoom_delta(),
+                    i.modifiers,
+                    i.pointer.hover_pos(),
+                )
+            });
+            let ctrl_zoom = modifiers.ctrl || modifiers.command;
+            let zoom_factor = if (zoom_delta - 1.0).abs() > 1e-4 {
+                Some(zoom_delta.clamp(0.5, 2.0))
+            } else if ctrl_zoom && smooth_scroll.y.abs() > 1e-4 {
+                Some((1.0 + smooth_scroll.y * 0.0022).clamp(0.75, 1.35))
+            } else {
+                None
+            };
+
+            if let Some(factor) = zoom_factor {
+                let anchor = hover_pos.unwrap_or_else(|| viewport.center());
+                let before = screen_to_world(anchor, &self.doc().camera, viewport);
+                let new_zoom = (self.doc().camera.zoom * factor).clamp(0.12, 8.0);
+                self.doc_mut().camera.zoom = new_zoom;
+                let after = screen_to_world(anchor, &self.doc().camera, viewport);
+                let delta = before - after;
+                let c = self.doc().camera.center_vec() + delta;
+                self.doc_mut().camera.set_center(c);
+            } else if !ctrl_zoom {
+                // Shift + vertical wheel pans purely horizontally. If the OS/egui already
+                // remapped Shift+Wheel into smooth_scroll.x, avoid double-swapping and
+                // suppress any decaying vertical smoothing tail from a prior scroll.
+                let pan_delta = if modifiers.shift {
+                    if smooth_scroll.x.abs() > 1e-4 {
+                        Vec2::new(smooth_scroll.x, 0.0)
+                    } else {
+                        Vec2::new(smooth_scroll.y, 0.0)
+                    }
+                } else {
+                    smooth_scroll
+                };
+                if pan_delta.length_sq() > 1e-6 {
+                    let zoom = self.doc().camera.zoom.max(1e-4);
+                    let c = self.doc().camera.center_vec() - pan_delta / zoom;
                     self.doc_mut().camera.set_center(c);
                 }
             }
@@ -4753,19 +4790,27 @@ impl DraftStudioApp {
             self.cursor_world = screen_to_world(sp, &self.doc().camera, viewport);
         }
 
-        // Panning via Right-drag, Middle-drag, or Space + Left-drag
-        let start_pan = response.drag_started_by(PointerButton::Secondary)
+        // Panning via Middle-drag (immediate on press), Right-drag, or Space + Left-drag.
+        // Handled before all tool branches so panning works independently of active tool
+        // and never creates strokes, selects objects, or triggers tool actions.
+        let middle_pressed_on_canvas =
+            response.hovered() && ctx.input(|i| i.pointer.button_pressed(PointerButton::Middle));
+        let start_pan = middle_pressed_on_canvas
             || response.drag_started_by(PointerButton::Middle)
+            || response.drag_started_by(PointerButton::Secondary)
             || (space_down && response.drag_started_by(PointerButton::Primary));
         if start_pan {
             self.panning = true;
         }
         if self.panning {
-            let delta = response.drag_delta();
-            if delta.length_sq() > 0.0 {
-                let zoom = self.doc().camera.zoom;
-                let c = self.doc().camera.center_vec() - delta / zoom;
-                self.doc_mut().camera.set_center(c);
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            if !middle_pressed_on_canvas {
+                let delta = ctx.input(|i| i.pointer.delta());
+                if delta.length_sq() > 0.0 {
+                    let zoom = self.doc().camera.zoom.max(1e-4);
+                    let c = self.doc().camera.center_vec() - delta / zoom;
+                    self.doc_mut().camera.set_center(c);
+                }
             }
             if !ctx.input(|i| i.pointer.any_down()) {
                 self.panning = false;
@@ -5772,7 +5817,12 @@ impl DraftStudioApp {
                 let wp = screen_to_world(sp, &self.doc().camera, viewport);
                 let hit = self.hit_test_topmost_object(wp, 4.0 / self.doc().camera.zoom);
                 if let Some(SceneObjectRef::Text(id)) = hit {
-                    let layer_idx = self.doc().active_layer;
+                    let layer_idx = self
+                        .doc()
+                        .layers
+                        .iter()
+                        .position(|l| l.is_editable() && l.texts.iter().any(|t| t.id == id))
+                        .unwrap_or(self.doc().active_layer);
                     self.enter_text_edit_for_object(layer_idx, id, TextEditMode::EditExisting);
                 } else {
                     self.push_undo();
@@ -13472,6 +13522,551 @@ mod tests {
         assert_eq!(
             loaded.settings.resolved_notebook_margin_side(),
             Some(ResolvedMarginSide::Left)
+        );
+    }
+
+    #[test]
+    fn text_image_stroke_shape_z_order_insertion_hit_test_undo_and_svg() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        app.docs = vec![Document::new_blank("z-order-ux", "Z-Order UX")];
+        app.active_doc = 0;
+        let li = app.doc().active_layer;
+
+        let make_stroke = |id: u64, a: Pos2, b: Pos2| Stroke {
+            id,
+            tool: ToolKind::Pen,
+            color: [20, 20, 24, 255],
+            width: 4.0,
+            opacity: 1.0,
+            smoothing: 0.0,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+            brush_params: BrushParams::for_tool(ToolKind::Pen),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: vec![
+                StrokePoint::from_mouse(a.x, a.y, 0),
+                StrokePoint::from_mouse(b.x, b.y, 16),
+            ],
+            smoothed: vec![
+                StrokePoint::from_mouse(a.x, a.y, 0),
+                StrokePoint::from_mouse(b.x, b.y, 16),
+            ],
+            render_cache: Default::default(),
+        };
+
+        // Pure stroke layer keeps z_order empty (zero overhead fast path).
+        {
+            let mut pure = Layer::new(99, "Pure Strokes");
+            pure.push_stroke(make_stroke(1, Pos2::new(0.0, 0.0), Pos2::new(50.0, 0.0)));
+            assert!(!pure.has_custom_z_order());
+        }
+
+        // 1. Add an image centered at (0, 0).
+        let png = make_test_png(64, 64, &vec![200u8; 64 * 64 * 4]);
+        let (w, h, decoded) = crate::image::decode_image_bytes(ImageFormat::Png, &png)
+            .expect("decode test png");
+        let imported = ImportedImage {
+            name: "photo.png".into(),
+            format: ImageFormat::Png,
+            width: w,
+            height: h,
+            bytes: png,
+            decoded,
+        };
+        let img1_id = app
+            .insert_imported_image(imported.clone(), Some(Pos2::ZERO), true)
+            .expect("insert image 1");
+
+        // 2. Create text annotating the image at (0, 0).
+        app.push_undo();
+        let text1_id = app.doc_mut().alloc_id();
+        let mut text1 = crate::model::TextObject::new(text1_id, Pos2::new(-20.0, -10.0));
+        text1.set_plain_text("Annotation");
+        app.doc_mut().layers[li].push_text(text1);
+        app.refresh_text_bounds_for(li, text1_id);
+        app.mark_structure_dirty();
+
+        // Text must be ordered above Image in resolved z-order, hit-testing, and SVG export.
+        let z = app.doc().layers[li].resolved_z_order();
+        assert_eq!(
+            z,
+            vec![
+                SceneObjectRef::Image(img1_id),
+                SceneObjectRef::Text(text1_id)
+            ]
+        );
+        let hit_pt = app.doc().layers[li].texts[0].world_bounds().center();
+        assert_eq!(
+            app.hit_test_topmost_object(hit_pt, 2.0),
+            Some(SceneObjectRef::Text(text1_id))
+        );
+        assert_eq!(
+            app.hit_test_all_objects(hit_pt, 2.0),
+            vec![
+                SceneObjectRef::Text(text1_id),
+                SceneObjectRef::Image(img1_id)
+            ]
+        );
+        let svg = render_svg_string(app.doc());
+        let img_pos = svg.find("<image").expect("svg contains image");
+        let txt_pos = svg.find("<text").expect("svg contains text");
+        assert!(
+            img_pos < txt_pos,
+            "SVG must emit image before text so text renders on top"
+        );
+
+        // 3. Undo / Redo preserves z-order cleanly.
+        app.undo();
+        assert_eq!(
+            app.doc().layers[li].resolved_z_order(),
+            vec![SceneObjectRef::Image(img1_id)]
+        );
+        app.redo();
+        assert_eq!(
+            app.doc().layers[li].resolved_z_order(),
+            vec![
+                SceneObjectRef::Image(img1_id),
+                SceneObjectRef::Text(text1_id)
+            ]
+        );
+
+        // 4. Drawing a stroke and a shape after an image must place them above the image/text
+        //    without reordering existing objects.
+        let stroke_id = app.doc_mut().alloc_id();
+        let stroke = make_stroke(
+            stroke_id,
+            Pos2::new(hit_pt.x - 10.0, hit_pt.y),
+            Pos2::new(hit_pt.x + 10.0, hit_pt.y),
+        );
+        app.doc_mut().layers[li].push_stroke(stroke);
+
+        let shape_id = app.doc_mut().alloc_id();
+        let shape = VectorShape::new(
+            shape_id,
+            ShapeGeometry::Rectangle {
+                width: 40.0,
+                height: 30.0,
+            },
+            Transform::from_position(hit_pt),
+            ShapeStyle::default(),
+        );
+        app.doc_mut().layers[li].push_shape(shape);
+
+        // 5. Adding a second image over existing objects, then adding text above it:
+        let img2_id = app
+            .insert_imported_image(imported, Some(hit_pt), true)
+            .expect("insert image 2");
+        let text2_id = app.doc_mut().alloc_id();
+        let mut text2 = crate::model::TextObject::new(text2_id, hit_pt - Vec2::new(10.0, 10.0));
+        text2.set_plain_text("Top Label");
+        app.doc_mut().layers[li].push_text(text2);
+        app.refresh_text_bounds_for(li, text2_id);
+        app.mark_structure_dirty();
+
+        assert_eq!(
+            app.doc().layers[li].resolved_z_order(),
+            vec![
+                SceneObjectRef::Image(img1_id),
+                SceneObjectRef::Text(text1_id),
+                SceneObjectRef::Stroke(stroke_id),
+                SceneObjectRef::Shape(shape_id),
+                SceneObjectRef::Image(img2_id),
+                SceneObjectRef::Text(text2_id),
+            ]
+        );
+        let hit2 = app.doc().layers[li]
+            .texts
+            .iter()
+            .find(|t| t.id == text2_id)
+            .unwrap()
+            .world_bounds()
+            .center();
+        assert_eq!(
+            app.hit_test_topmost_object(hit2, 2.0),
+            Some(SceneObjectRef::Text(text2_id))
+        );
+        let svg2 = render_svg_string(app.doc());
+        let last_img = svg2.rfind("<image").expect("svg contains second image");
+        let last_txt = svg2.rfind("<text").expect("svg contains second text");
+        assert!(
+            last_img < last_txt,
+            "SVG must emit second image before newly created text annotation"
+        );
+    }
+
+    #[test]
+    fn canvas_navigation_middle_drag_wheel_shift_ctrl_trackpad_and_panel_isolation() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        app.docs = vec![Document::new_blank("nav-ux", "Nav UX")];
+        app.active_doc = 0;
+        app.active_tool = 0; // Pen (drawing tool)
+        app.doc_mut().camera.center = [0.0, 0.0];
+        app.doc_mut().camera.zoom = 1.0;
+
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let panel_rect = Rect::from_min_max(Pos2::new(880.0, 120.0), Pos2::new(1160.0, 520.0));
+
+        let run_frame = |app: &mut DraftStudioApp,
+                         ctx: &Context,
+                         events: Vec<egui::Event>,
+                         modifiers: egui::Modifiers,
+                         show_panel: bool| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(vp),
+                modifiers,
+                events,
+                ..Default::default()
+            };
+            raw.time = Some(ctx.input(|i| i.time) + 0.016);
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let rect = ui.max_rect();
+                        app.last_canvas_viewport = rect;
+                        let response = ui.allocate_rect(rect, Sense::click_and_drag());
+                        app.handle_canvas_interaction(ctx, &response, rect);
+                    });
+                if show_panel {
+                    egui::Area::new(egui::Id::new("test_floating_panel"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(panel_rect.min)
+                        .show(ctx, |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.set_min_size(panel_rect.size());
+                                egui::ScrollArea::vertical()
+                                    .max_height(panel_rect.height())
+                                    .show(ui, |ui| {
+                                        for i in 0..40 {
+                                            ui.label(format!("Panel row {i}"));
+                                        }
+                                    });
+                            });
+                        });
+                }
+            });
+        };
+
+        // Prime hover over canvas.
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(Pos2::new(400.0, 300.0))],
+            egui::Modifiers::NONE,
+            true,
+        );
+
+        // 1. Middle Mouse Button + Drag pans in both axes without creating strokes.
+        let strokes_before = app.doc().total_strokes();
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(400.0, 300.0),
+                button: PointerButton::Middle,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+            true,
+        );
+        assert!(app.panning, "middle button press on canvas starts panning");
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(Pos2::new(460.0, 260.0))],
+            egui::Modifiers::NONE,
+            true,
+        );
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(460.0, 260.0),
+                button: PointerButton::Middle,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+            true,
+        );
+        assert!(!app.panning, "releasing middle button stops panning");
+        assert!(
+            (app.doc().camera.center[0] - (-60.0)).abs() < 1e-3
+                && (app.doc().camera.center[1] - 40.0).abs() < 1e-3,
+            "middle-drag should pan camera by (-dx/zoom, -dy/zoom), got {:?}",
+            app.doc().camera.center
+        );
+        assert_eq!(
+            app.doc().total_strokes(),
+            strokes_before,
+            "middle-button pan must not create strokes"
+        );
+        assert!(app.active_stroke.is_none());
+
+        // 2. Plain Mouse Wheel pans vertically without zooming.
+        let c_before = app.doc().camera.center;
+        let z_before = app.doc().camera.zoom;
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, 48.0),
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+            true,
+        );
+        assert!(
+            (app.doc().camera.center[0] - c_before[0]).abs() < 1e-3,
+            "vertical wheel must not pan horizontally"
+        );
+        assert!(
+            app.doc().camera.center[1] < c_before[1] - 1.0,
+            "positive vertical wheel must pan camera upward"
+        );
+        assert!(
+            (app.doc().camera.zoom - z_before).abs() < 1e-6,
+            "plain wheel must not zoom"
+        );
+
+        // 3. Shift + Mouse Wheel pans horizontally without zooming.
+        let c_before = app.doc().camera.center;
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, 48.0),
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+            egui::Modifiers::SHIFT,
+            true,
+        );
+        assert!(
+            app.doc().camera.center[0] < c_before[0] - 1.0,
+            "Shift+Wheel must pan horizontally, got {:?}",
+            app.doc().camera.center
+        );
+        assert!(
+            (app.doc().camera.center[1] - c_before[1]).abs() < 1e-3,
+            "Shift+Wheel must not pan vertically"
+        );
+        assert!((app.doc().camera.zoom - z_before).abs() < 1e-6);
+
+        // 4. Trackpad two-finger smooth fractional 2D scrolling (after prior scroll settles).
+        for _ in 0..20 {
+            run_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE, true);
+        }
+        let c_before = app.doc().camera.center;
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.35, -0.25),
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+            true,
+        );
+        assert!(
+            app.doc().camera.center[0] < c_before[0] && app.doc().camera.center[1] > c_before[1],
+            "fractional 2D trackpad scroll must pan smoothly in both axes, before={:?} after={:?}",
+            c_before,
+            app.doc().camera.center
+        );
+
+        // 5. Ctrl + Mouse Wheel zooms anchored around the cursor.
+        let anchor_screen = Pos2::new(620.0, 220.0);
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(anchor_screen)],
+            egui::Modifiers::CTRL,
+            true,
+        );
+        let world_before = screen_to_world(anchor_screen, &app.doc().camera, vp);
+        let z_before = app.doc().camera.zoom;
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, 60.0),
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            egui::Modifiers::CTRL,
+            true,
+        );
+        assert!(
+            app.doc().camera.zoom > z_before * 1.05,
+            "Ctrl+Wheel must zoom in, before={z_before} after={}",
+            app.doc().camera.zoom
+        );
+        let world_after = screen_to_world(anchor_screen, &app.doc().camera, vp);
+        assert!(
+            world_before.distance(world_after) < 1e-2,
+            "Ctrl+Wheel zoom must stay anchored at cursor: before={:?} after={:?}",
+            world_before,
+            world_after
+        );
+
+        // 6. Scrolling over a floating panel must NOT move or zoom the canvas.
+        let over_panel = panel_rect.center();
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(over_panel)],
+            egui::Modifiers::NONE,
+            true,
+        );
+        let c_panel = app.doc().camera.center;
+        let z_panel = app.doc().camera.zoom;
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(15.0, 60.0),
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+            true,
+        );
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, 60.0),
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            egui::Modifiers::CTRL,
+            true,
+        );
+        assert_eq!(
+            app.doc().camera.center, c_panel,
+            "scrolling over floating panel must not pan canvas"
+        );
+        assert_eq!(
+            app.doc().camera.zoom, z_panel,
+            "Ctrl+scrolling over floating panel must not zoom canvas"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_harness_10k_strokes_report() {
+        let stroke_count = 10000usize;
+        let mut doc = build_benchmark_doc(stroke_count, 14, false);
+        let (verts, indices, vbytes, ibytes) = compute_static_buffer_bytes(&doc);
+        perf_report_line("doc", stroke_count, verts, indices, vbytes, ibytes);
+
+        // Pan/zoom replay (camera only)
+        let mut cam = crate::model::Camera::default();
+        let t0 = Instant::now();
+        let steps = 240u64;
+        for i in 0..steps {
+            if i < 80 {
+                cam.center[0] += 7.0;
+                cam.center[1] += 3.0;
+            } else if i < 160 {
+                cam.zoom = (cam.zoom * 1.01).clamp(0.1, 40.0);
+            } else {
+                cam.zoom = (cam.zoom / 1.01).clamp(0.1, 40.0);
+                cam.center[0] -= 5.0;
+            }
+        }
+        let pan_zoom_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[perf-harness] W5.pan_zoom strokes={stroke_count} steps={steps} stroke_rev_changed=false static_rebuilds=0 total_ms={pan_zoom_ms:.3} ms_per_step={:.4}",
+            pan_zoom_ms / steps as f64
+        );
+
+        // Localized edits
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        app.docs[0] = build_benchmark_doc(stroke_count, 14, false);
+        app.active_doc = 0;
+        let mut undo_samples_ms: Vec<f64> = Vec::new();
+        let mut undo_bytes: Vec<u64> = Vec::new();
+        for i in 0..10usize {
+            let idx = (i * 997) % stroke_count;
+            let before = estimate_undo_snapshot_cloned_bytes(&app.doc().layers, &app.selected_objects, &app.doc().settings);
+            let t = Instant::now();
+            app.push_undo();
+            undo_samples_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            undo_bytes.push(before);
+            if let Some(stroke) = app.docs[0].layers[0].strokes.get_mut(idx) {
+                if let Some(p) = stroke.points.get_mut(0) { p.x += 0.5; }
+                refresh_stroke_cache(stroke);
+            }
+            app.mark_stroke_dirty();
+        }
+        let avg_undo = undo_samples_ms.iter().sum::<f64>() / undo_samples_ms.len() as f64;
+        let avg_undo_bytes = undo_bytes.iter().sum::<u64>() / undo_bytes.len() as u64;
+        eprintln!(
+            "[perf-harness] W5.localized_edits strokes={stroke_count} edits=10 undo_avg_ms={avg_undo:.3} undo_clone_bytes_avg={avg_undo_bytes}"
+        );
+
+        // Eraser commits (overlap)
+        let mut app2 = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        app2.docs[0] = build_benchmark_doc(stroke_count, 14, true);
+        app2.active_doc = 0;
+        let mut erase_ms: Vec<f64> = Vec::new();
+        let mut hits = 0usize;
+        for i in 0..10usize {
+            let x = -40.0 + (i as f32) * 4.0;
+            let y = -20.0 + (i as f32) * 3.0;
+            let t = Instant::now();
+            let hit = app2.erase_at_segment(Pos2::new(x, y), Pos2::new(x + 18.0, y + 6.0), 14.0);
+            erase_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            if hit { hits += 1; }
+        }
+        let (v2,i2,vb2,ib2) = compute_static_buffer_bytes(app2.doc());
+        eprintln!(
+            "[perf-harness] W5.eraser_commits strokes={stroke_count} commits=10 hits={hits} erase_avg_ms={:.3} erase_max_ms={:.3} static_after_bytes={}",
+            erase_ms.iter().sum::<f64>()/erase_ms.len() as f64,
+            erase_ms.iter().cloned().fold(0.0,f64::max),
+            vb2+ib2
         );
     }
 }

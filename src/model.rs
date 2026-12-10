@@ -1643,36 +1643,59 @@ impl Layer {
         out
     }
 
-    /// Push a stroke to the top of the layer, updating `z_order` in O(1) if active.
+    /// Push a stroke to the top of the layer, updating `z_order` in O(1) if active
+    /// or populating `z_order` first when higher-canonical-rank objects already exist.
     pub fn push_stroke(&mut self, stroke: Stroke) {
         let id = stroke.id;
+        if self.z_order.is_empty()
+            && (!self.shapes.is_empty()
+                || !self.images.is_empty()
+                || !self.texts.is_empty()
+                || !self.maths.is_empty())
+        {
+            self.ensure_z_order_populated();
+        }
         self.strokes.push(stroke);
         if !self.z_order.is_empty() {
             self.z_order.push(SceneObjectRef::Stroke(id));
         }
     }
 
-    /// Push a vector shape to the top of the layer, updating `z_order` in O(1) if active.
+    /// Push a vector shape to the top of the layer, updating `z_order` in O(1) if active
+    /// or populating `z_order` first when higher-canonical-rank objects already exist.
     pub fn push_shape(&mut self, shape: VectorShape) {
         let id = shape.id;
+        if self.z_order.is_empty()
+            && (!self.images.is_empty() || !self.texts.is_empty() || !self.maths.is_empty())
+        {
+            self.ensure_z_order_populated();
+        }
         self.shapes.push(shape);
         if !self.z_order.is_empty() {
             self.z_order.push(SceneObjectRef::Shape(id));
         }
     }
 
-    /// Push an image object to the top of the layer, updating `z_order` in O(1) if active.
+    /// Push an image object to the top of the layer, updating `z_order` in O(1) if active
+    /// or populating `z_order` first when higher-canonical-rank objects already exist.
     pub fn push_image(&mut self, image: ImageObject) {
         let id = image.id;
+        if self.z_order.is_empty() && (!self.texts.is_empty() || !self.maths.is_empty()) {
+            self.ensure_z_order_populated();
+        }
         self.images.push(image);
         if !self.z_order.is_empty() {
             self.z_order.push(SceneObjectRef::Image(id));
         }
     }
 
-    /// Push a text object to the top of the layer, updating `z_order` in O(1) if active.
+    /// Push a text object to the top of the layer, updating `z_order` in O(1) if active
+    /// or populating `z_order` first when higher-canonical-rank objects already exist.
     pub fn push_text(&mut self, text: TextObject) {
         let id = text.id;
+        if self.z_order.is_empty() && !self.maths.is_empty() {
+            self.ensure_z_order_populated();
+        }
         self.texts.push(text);
         if !self.z_order.is_empty() {
             self.z_order.push(SceneObjectRef::Text(id));
@@ -1756,7 +1779,11 @@ impl Layer {
             || self
                 .texts
                 .iter()
-                .any(|t| selected.contains(&SceneObjectRef::Text(t.id)));
+                .any(|t| selected.contains(&SceneObjectRef::Text(t.id)))
+            || self
+                .maths
+                .iter()
+                .any(|m| selected.contains(&SceneObjectRef::Math(m.id)));
         if !any_here {
             return false;
         }
