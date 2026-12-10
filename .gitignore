@@ -49,3 +49,4 @@ MECHANICS.md
 /launch-video/
 /draft-studio-context/
 /draft-studio-context.zip
+vendor/latex-rust/target/
