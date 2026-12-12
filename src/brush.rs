@@ -6,7 +6,11 @@
 //! `FilledStroke`) produces distinct, zoom-consistent vector geometry while avoiding
 //! per-frame tessellation or allocations during pan/zoom/redraw.
 
-use crate::geometry::{interpolate_point, is_intentional_sharp_corner_pts};
+use crate::geometry::{
+    build_stroke_geometry, dist_point_to_segment, interpolate_point,
+    is_intentional_sharp_corner_pts, point_in_polygon, polyline_arc_len, segment_capsule_interval,
+    stroke_bounds,
+};
 use crate::model::{
     BrushParams, PressureMapping, PressureProvenance, Stroke, StrokeMeshVertex, StrokePoint,
     StrokeRenderCache, ToolKind, ToolSlot,
@@ -186,6 +190,262 @@ impl Default for StrokeBuildOptions {
 /// from its processed spine (`stroke.render_points()`).
 pub fn rebuild_stroke_render_cache(stroke: &mut Stroke) {
     rebuild_stroke_render_cache_at_scale(stroke, 1.0);
+}
+
+pub fn refresh_stroke_cache(stroke: &mut Stroke) {
+    let mut stab = Vec::with_capacity(stroke.points.len());
+    let mut scratch = Vec::with_capacity(stroke.points.len());
+    build_stroke_geometry(
+        &stroke.points,
+        stroke.stabilization,
+        stroke.smoothing,
+        &mut stab,
+        &mut scratch,
+        &mut stroke.smoothed,
+    );
+    rebuild_stroke_render_cache(stroke);
+}
+
+pub fn scale_stroke_around(stroke: &mut Stroke, pivot: Pos2, sx: f32, sy: f32) {
+    let sanitize = |s: f32| -> f32 {
+        if !s.is_finite() {
+            1.0
+        } else if s.abs() < 1e-3 {
+            if s.is_sign_negative() {
+                -1e-3
+            } else {
+                1e-3
+            }
+        } else {
+            s.clamp(-1000.0, 1000.0)
+        }
+    };
+    let sx = sanitize(sx);
+    let sy = sanitize(sy);
+    for p in &mut stroke.points {
+        p.x = pivot.x + (p.x - pivot.x) * sx;
+        p.y = pivot.y + (p.y - pivot.y) * sy;
+    }
+    refresh_stroke_cache(stroke);
+}
+
+pub fn rotate_stroke_around(stroke: &mut Stroke, pivot: Pos2, angle_rad: f32) {
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    for p in &mut stroke.points {
+        let dx = p.x - pivot.x;
+        let dy = p.y - pivot.y;
+        p.x = pivot.x + dx * cos_a - dy * sin_a;
+        p.y = pivot.y + dx * sin_a + dy * cos_a;
+    }
+    refresh_stroke_cache(stroke);
+}
+
+/// Reusable scratch buffers for zero-churn live erasing.
+#[derive(Debug, Default)]
+pub struct EraserScratch {
+    pub stab_buf: Vec<StrokePoint>,
+    pub smooth_scratch: Vec<StrokePoint>,
+    pub brush_scratch: BrushScratchBuffers,
+}
+
+/// Fast, zero-miss-allocation geometric stroke eraser reusing `EraserScratch`.
+///
+/// - When `build_outline == false` (live interactive erasing), skips SVG outline construction and
+///   bidirectional pressure smoothing for minimal per-frame CPU latency.
+/// - Returns `None` with ZERO heap allocations when the stroke is untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn erase_stroke_with_capsule_ex(
+    stroke: &Stroke,
+    cap_a: Pos2,
+    cap_b: Pos2,
+    radius: f32,
+    build_outline: bool,
+    scratch: &mut EraserScratch,
+    alloc_id: &mut impl FnMut() -> u64,
+) -> Option<Vec<Stroke>> {
+    let safe_r = radius.max(0.5);
+    let eff_r = safe_r + stroke.width * 0.35;
+
+    // Fast AABB rejection
+    if let Some(bounds) = stroke_bounds(stroke) {
+        let cap_bounds = Rect::from_two_pos(cap_a, cap_b).expand(eff_r + stroke.width * 0.5 + 1.0);
+        if !bounds.intersects(cap_bounds) {
+            return None;
+        }
+    } else {
+        return None;
+    }
+
+    // Closed FilledStroke: erase whole fill when capsule touches edge or interior
+    if stroke.tool == crate::model::ToolKind::FilledStroke {
+        let rpts = stroke.render_points();
+        let mut hit = point_in_polygon(cap_a, rpts) || point_in_polygon(cap_b, rpts);
+        if !hit {
+            for w in rpts.windows(2) {
+                if segment_capsule_interval(w[0].pos(), w[1].pos(), cap_a, cap_b, eff_r).is_some() {
+                    hit = true;
+                    break;
+                }
+            }
+            if !hit && rpts.len() >= 3 {
+                if segment_capsule_interval(
+                    rpts.last().unwrap().pos(),
+                    rpts[0].pos(),
+                    cap_a,
+                    cap_b,
+                    eff_r,
+                )
+                .is_some()
+                {
+                    hit = true;
+                }
+            }
+        }
+        return if hit { Some(Vec::new()) } else { None };
+    }
+
+    // Single-point dot stroke
+    if stroke.points.len() == 1 {
+        let d = dist_point_to_segment(stroke.points[0].pos(), cap_a, cap_b);
+        return if d <= safe_r + stroke.width * 0.5 {
+            Some(Vec::new())
+        } else {
+            None
+        };
+    }
+
+    // Borrow points with zero cloning (stack 2-element array for straight-line mode)
+    let straight_pair: [StrokePoint; 2];
+    let source_pts: &[StrokePoint] = if stroke.smoothing >= 0.96 && stroke.points.len() >= 2 {
+        straight_pair = [stroke.points[0], *stroke.points.last().unwrap()];
+        &straight_pair
+    } else {
+        &stroke.points
+    };
+
+    // Fast zero-allocation pre-check: avoid allocating `pieces` / `current` when AABB overlaps
+    // the capsule but no segment actually intersects!
+    let mut any_seg_hit = false;
+    for w in source_pts.windows(2) {
+        if segment_capsule_interval(w[0].pos(), w[1].pos(), cap_a, cap_b, eff_r).is_some() {
+            any_seg_hit = true;
+            break;
+        }
+    }
+    if !any_seg_hit {
+        return None;
+    }
+
+    let mut pieces: Vec<Vec<StrokePoint>> = Vec::with_capacity(2);
+    let mut current: Vec<StrokePoint> = Vec::with_capacity(source_pts.len());
+
+    for w in source_pts.windows(2) {
+        let p0 = w[0];
+        let p1 = w[1];
+        if let Some((t0, t1)) = segment_capsule_interval(p0.pos(), p1.pos(), cap_a, cap_b, eff_r) {
+            if t0 > 1e-4 {
+                if current.is_empty() {
+                    current.push(p0);
+                }
+                let cut = interpolate_point(&p0, &p1, t0);
+                if current
+                    .last()
+                    .map(|last| last.pos().distance(cut.pos()) > 1e-3)
+                    .unwrap_or(true)
+                {
+                    current.push(cut);
+                }
+            }
+            if current.len() >= 2 && polyline_arc_len(&current) >= 0.5 {
+                pieces.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            if t1 < 1.0 - 1e-4 {
+                let resume = interpolate_point(&p0, &p1, t1);
+                current.push(resume);
+                if resume.pos().distance(p1.pos()) > 1e-3 {
+                    current.push(p1);
+                }
+            }
+        } else {
+            if current.is_empty() {
+                current.push(p0);
+            }
+            current.push(p1);
+        }
+    }
+
+    if current.len() >= 2 && polyline_arc_len(&current) >= 0.5 {
+        pieces.push(current);
+    }
+
+    let mut out = Vec::with_capacity(pieces.len());
+    for pts in pieces {
+        let mut frag = Stroke {
+            id: alloc_id(),
+            tool: stroke.tool,
+            color: stroke.color,
+            width: stroke.width,
+            opacity: stroke.opacity,
+            smoothing: stroke.smoothing,
+            stabilization: stroke.stabilization,
+            pressure_mapping: stroke.pressure_mapping,
+            brush_params: stroke.brush_params,
+            input_provenance: stroke.input_provenance,
+            points: pts,
+            smoothed: Vec::new(),
+            render_cache: crate::model::StrokeRenderCache::default(),
+        };
+        build_stroke_geometry(
+            &frag.points,
+            frag.stabilization,
+            frag.smoothing,
+            &mut scratch.stab_buf,
+            &mut scratch.smooth_scratch,
+            &mut frag.smoothed,
+        );
+        let spine = if frag.smoothed.is_empty() {
+            &frag.points
+        } else {
+            &frag.smoothed
+        };
+        build_stroke_render_cache_ex(
+            frag.tool,
+            spine,
+            frag.width,
+            frag.opacity,
+            &frag.pressure_mapping,
+            &frag.brush_params,
+            frag.id,
+            StrokeBuildOptions {
+                tessellation_scale: 1.0,
+                build_outline,
+                bidirectional_pressure: build_outline,
+            },
+            &mut scratch.brush_scratch,
+            &mut frag.render_cache,
+        );
+        out.push(frag);
+    }
+
+    Some(out)
+}
+
+/// Geometrically erase portions of `stroke` intersecting the swept capsule `(cap_a -> cap_b, radius)`.
+///
+/// Returns `None` if the stroke is untouched, or `Some(fragments)` containing `0`, `1`, or `2+`
+/// surviving strokes with interpolated stylus metadata and refreshed render caches.
+#[allow(dead_code)]
+pub fn erase_stroke_with_capsule(
+    stroke: &Stroke,
+    cap_a: Pos2,
+    cap_b: Pos2,
+    radius: f32,
+    alloc_id: &mut impl FnMut() -> u64,
+) -> Option<Vec<Stroke>> {
+    let mut scratch = EraserScratch::default();
+    erase_stroke_with_capsule_ex(stroke, cap_a, cap_b, radius, true, &mut scratch, alloc_id)
 }
 
 /// Rebuild a stroke's render cache at an explicit tessellation zoom tier (`1.0`, `2.5`, `6.0`).
@@ -3919,7 +4179,8 @@ mod tests {
 
     #[test]
     fn incremental_active_mesh_builder_matches_full_on_finish_and_benchmarks_speedup() {
-        use crate::geometry::{refresh_stroke_cache, ActiveStrokeGeometry};
+        use crate::brush::refresh_stroke_cache;
+        use crate::geometry::ActiveStrokeGeometry;
         use std::time::Instant;
 
         let raw = make_pressure_ramp_points(260, 4.0);
@@ -4023,7 +4284,7 @@ mod tests {
 
     #[test]
     fn zoom_lod_negative_coords_and_unit_aa_normals_stay_valid() {
-        use crate::geometry::{rotate_stroke_around, scale_stroke_around};
+        
 
         let pts: Vec<StrokePoint> = (0..=20)
             .map(|i| {
@@ -4053,7 +4314,7 @@ mod tests {
             smoothed: Vec::new(),
             render_cache: StrokeRenderCache::default(),
         };
-        crate::geometry::refresh_stroke_cache(&mut stroke);
+        crate::brush::refresh_stroke_cache(&mut stroke);
         let base_verts = stroke.render_cache.vertices.len();
 
         // Zoom LOD upgrade at 3.2x and 8.0x increases curve & cap resolution smoothly
@@ -4140,7 +4401,7 @@ mod tests {
                 smoothed: Vec::new(),
                 render_cache: StrokeRenderCache::default(),
             };
-            crate::geometry::refresh_stroke_cache(&mut st);
+            crate::brush::refresh_stroke_cache(&mut st);
             total_verts += st.render_cache.vertices.len();
             total_tris += st.render_cache.indices.len() / 3;
             layer.strokes.push(st);
@@ -4204,7 +4465,8 @@ mod tests {
 
     #[test]
     fn active_mesh_builder_handles_all_brushes_sharp_seams_loops_and_midstroke_zoom() {
-        use crate::geometry::{refresh_stroke_cache, ActiveStrokeGeometry};
+        use crate::brush::refresh_stroke_cache;
+        use crate::geometry::ActiveStrokeGeometry;
 
         // Construct a stroke containing loops, pressure ramps, AND sharp 90° corners near
         // 16-station boundaries to stress seam freezing, causal pressure seeding, and joins.
@@ -4319,7 +4581,8 @@ mod tests {
 
     #[test]
     fn pencil_incremental_active_mesh_builder_uses_incremental_fast_path_and_matches_full() {
-        use crate::geometry::{refresh_stroke_cache, ActiveStrokeGeometry};
+        use crate::brush::refresh_stroke_cache;
+        use crate::geometry::ActiveStrokeGeometry;
 
         let mut pts = Vec::with_capacity(240);
         for i in 0..240usize {
@@ -4610,7 +4873,8 @@ mod tests {
 
     #[test]
     fn airbrush_is_independent_of_input_event_frequency_and_supports_incremental() {
-        use crate::geometry::{refresh_stroke_cache, ActiveStrokeGeometry};
+        use crate::brush::refresh_stroke_cache;
+        use crate::geometry::ActiveStrokeGeometry;
 
         let make_stream = |count: usize| -> Vec<StrokePoint> {
             (0..count)

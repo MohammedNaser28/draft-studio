@@ -1,6 +1,7 @@
 use crate::brush::{
-    ensure_stroke_zoom_lod, rebuild_stroke_render_cache, tessellation_tier_for_zoom,
-    ActiveStrokeMeshBuilder,
+    ensure_stroke_zoom_lod, erase_stroke_with_capsule_ex, rebuild_stroke_render_cache,
+    refresh_stroke_cache, rotate_stroke_around, scale_stroke_around, tessellation_tier_for_zoom,
+    ActiveStrokeMeshBuilder, EraserScratch,
 };
 use crate::canvas::{
     draw_active_polyline_preview, draw_eraser_cursor, draw_image_cpu, draw_image_crop_overlay,
@@ -21,9 +22,8 @@ use crate::export::{
     write_color_image_png,
 };
 use crate::geometry::{
-    erase_stroke_with_capsule_ex, hit_test_stroke, project_onto_guide, refresh_stroke_cache,
-    rotate_stroke_around, scale_stroke_around, screen_to_world, snap_to_grid_point, stroke_bounds,
-    stroke_intersects_rect, translate_stroke, world_to_screen, ActiveStrokeGeometry, EraserScratch,
+    hit_test_stroke, project_onto_guide, screen_to_world, snap_to_grid_point, stroke_bounds,
+    stroke_intersects_rect, translate_stroke, world_to_screen, ActiveStrokeGeometry,
     LayerSpatialIndex,
 };
 use crate::gpu_canvas::{is_gpu_mesh_stroke, GpuCanvasRenderer};

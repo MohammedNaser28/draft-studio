@@ -13,8 +13,8 @@
 //! 4. Pluggable `SystemClipboardProvider` abstraction with graceful in-memory fallback when OS
 //!    clipboard access is unavailable.
 
+use crate::brush::refresh_stroke_cache;
 use crate::export::{svg_stroke_bounds, write_svg_shape, write_svg_stroke};
-use crate::geometry::refresh_stroke_cache;
 use crate::image::{ImageAsset, ImageCrop, ImageFormat, ImageObject};
 use crate::model::{
     BrushParams, Document, PressureMapping, PressureProvenance, SceneObjectRef, Stroke,

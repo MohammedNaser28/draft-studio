@@ -1,7 +1,3 @@
-use crate::brush::{
-    build_stroke_render_cache_ex, rebuild_stroke_render_cache, BrushScratchBuffers,
-    StrokeBuildOptions,
-};
 use crate::model::{
     Camera, GridType, GuideKind, Layer, PressureProvenance, ShapeGuide, Stroke, StrokePoint,
 };
@@ -385,20 +381,6 @@ pub fn smooth_points(points: &[StrokePoint], smoothing: f32) -> Vec<StrokePoint>
     out
 }
 
-pub fn refresh_stroke_cache(stroke: &mut Stroke) {
-    let mut stab = Vec::with_capacity(stroke.points.len());
-    let mut scratch = Vec::with_capacity(stroke.points.len());
-    build_stroke_geometry(
-        &stroke.points,
-        stroke.stabilization,
-        stroke.smoothing,
-        &mut stab,
-        &mut scratch,
-        &mut stroke.smoothed,
-    );
-    rebuild_stroke_render_cache(stroke);
-}
-
 /// Incremental, low-allocation active-stroke geometry processor.
 ///
 /// During live drawing, only the trailing `TAIL_WINDOW` raw samples are re-smoothed on each
@@ -740,40 +722,6 @@ pub fn translate_stroke(stroke: &mut Stroke, delta: Vec2) {
     }
 }
 
-pub fn scale_stroke_around(stroke: &mut Stroke, pivot: Pos2, sx: f32, sy: f32) {
-    let sanitize = |s: f32| -> f32 {
-        if !s.is_finite() {
-            1.0
-        } else if s.abs() < 1e-3 {
-            if s.is_sign_negative() {
-                -1e-3
-            } else {
-                1e-3
-            }
-        } else {
-            s.clamp(-1000.0, 1000.0)
-        }
-    };
-    let sx = sanitize(sx);
-    let sy = sanitize(sy);
-    for p in &mut stroke.points {
-        p.x = pivot.x + (p.x - pivot.x) * sx;
-        p.y = pivot.y + (p.y - pivot.y) * sy;
-    }
-    refresh_stroke_cache(stroke);
-}
-
-pub fn rotate_stroke_around(stroke: &mut Stroke, pivot: Pos2, angle_rad: f32) {
-    let (sin_a, cos_a) = angle_rad.sin_cos();
-    for p in &mut stroke.points {
-        let dx = p.x - pivot.x;
-        let dy = p.y - pivot.y;
-        p.x = pivot.x + dx * cos_a - dy * sin_a;
-        p.y = pivot.y + dx * sin_a + dy * cos_a;
-    }
-    refresh_stroke_cache(stroke);
-}
-
 /// Intersect line segment `p0 -> p1` (`t in [0, 1]`) with closed disk `(center, radius)`.
 fn segment_disk_interval(p0: Pos2, p1: Pos2, center: Pos2, radius: f32) -> Option<(f32, f32)> {
     let d = p1 - p0;
@@ -868,7 +816,7 @@ pub fn segment_capsule_interval(
     best
 }
 
-fn point_in_polygon(pt: Pos2, poly: &[StrokePoint]) -> bool {
+pub(crate) fn point_in_polygon(pt: Pos2, poly: &[StrokePoint]) -> bool {
     if poly.len() < 3 {
         return false;
     }
@@ -887,18 +835,10 @@ fn point_in_polygon(pt: Pos2, poly: &[StrokePoint]) -> bool {
     inside
 }
 
-fn polyline_arc_len(pts: &[StrokePoint]) -> f32 {
+pub(crate) fn polyline_arc_len(pts: &[StrokePoint]) -> f32 {
     pts.windows(2)
         .map(|w| w[0].pos().distance(w[1].pos()))
         .sum()
-}
-
-/// Reusable scratch buffers for zero-churn live erasing.
-#[derive(Debug, Default)]
-pub struct EraserScratch {
-    pub stab_buf: Vec<StrokePoint>,
-    pub smooth_scratch: Vec<StrokePoint>,
-    pub brush_scratch: BrushScratchBuffers,
 }
 
 /// Uniform 2D spatial hash grid accelerating eraser hit-testing from O(N) full-layer scans
@@ -1081,206 +1021,6 @@ impl LayerSpatialIndex {
     }
 }
 
-/// Fast, zero-miss-allocation geometric stroke eraser reusing `EraserScratch`.
-///
-/// - When `build_outline == false` (live interactive erasing), skips SVG outline construction and
-///   bidirectional pressure smoothing for minimal per-frame CPU latency.
-/// - Returns `None` with ZERO heap allocations when the stroke is untouched.
-#[allow(clippy::too_many_arguments)]
-pub fn erase_stroke_with_capsule_ex(
-    stroke: &Stroke,
-    cap_a: Pos2,
-    cap_b: Pos2,
-    radius: f32,
-    build_outline: bool,
-    scratch: &mut EraserScratch,
-    alloc_id: &mut impl FnMut() -> u64,
-) -> Option<Vec<Stroke>> {
-    let safe_r = radius.max(0.5);
-    let eff_r = safe_r + stroke.width * 0.35;
-
-    // Fast AABB rejection
-    if let Some(bounds) = stroke_bounds(stroke) {
-        let cap_bounds = Rect::from_two_pos(cap_a, cap_b).expand(eff_r + stroke.width * 0.5 + 1.0);
-        if !bounds.intersects(cap_bounds) {
-            return None;
-        }
-    } else {
-        return None;
-    }
-
-    // Closed FilledStroke: erase whole fill when capsule touches edge or interior
-    if stroke.tool == crate::model::ToolKind::FilledStroke {
-        let rpts = stroke.render_points();
-        let mut hit = point_in_polygon(cap_a, rpts) || point_in_polygon(cap_b, rpts);
-        if !hit {
-            for w in rpts.windows(2) {
-                if segment_capsule_interval(w[0].pos(), w[1].pos(), cap_a, cap_b, eff_r).is_some() {
-                    hit = true;
-                    break;
-                }
-            }
-            if !hit && rpts.len() >= 3 {
-                if segment_capsule_interval(
-                    rpts.last().unwrap().pos(),
-                    rpts[0].pos(),
-                    cap_a,
-                    cap_b,
-                    eff_r,
-                )
-                .is_some()
-                {
-                    hit = true;
-                }
-            }
-        }
-        return if hit { Some(Vec::new()) } else { None };
-    }
-
-    // Single-point dot stroke
-    if stroke.points.len() == 1 {
-        let d = dist_point_to_segment(stroke.points[0].pos(), cap_a, cap_b);
-        return if d <= safe_r + stroke.width * 0.5 {
-            Some(Vec::new())
-        } else {
-            None
-        };
-    }
-
-    // Borrow points with zero cloning (stack 2-element array for straight-line mode)
-    let straight_pair: [StrokePoint; 2];
-    let source_pts: &[StrokePoint] = if stroke.smoothing >= 0.96 && stroke.points.len() >= 2 {
-        straight_pair = [stroke.points[0], *stroke.points.last().unwrap()];
-        &straight_pair
-    } else {
-        &stroke.points
-    };
-
-    // Fast zero-allocation pre-check: avoid allocating `pieces` / `current` when AABB overlaps
-    // the capsule but no segment actually intersects!
-    let mut any_seg_hit = false;
-    for w in source_pts.windows(2) {
-        if segment_capsule_interval(w[0].pos(), w[1].pos(), cap_a, cap_b, eff_r).is_some() {
-            any_seg_hit = true;
-            break;
-        }
-    }
-    if !any_seg_hit {
-        return None;
-    }
-
-    let mut pieces: Vec<Vec<StrokePoint>> = Vec::with_capacity(2);
-    let mut current: Vec<StrokePoint> = Vec::with_capacity(source_pts.len());
-
-    for w in source_pts.windows(2) {
-        let p0 = w[0];
-        let p1 = w[1];
-        if let Some((t0, t1)) = segment_capsule_interval(p0.pos(), p1.pos(), cap_a, cap_b, eff_r) {
-            if t0 > 1e-4 {
-                if current.is_empty() {
-                    current.push(p0);
-                }
-                let cut = interpolate_point(&p0, &p1, t0);
-                if current
-                    .last()
-                    .map(|last| last.pos().distance(cut.pos()) > 1e-3)
-                    .unwrap_or(true)
-                {
-                    current.push(cut);
-                }
-            }
-            if current.len() >= 2 && polyline_arc_len(&current) >= 0.5 {
-                pieces.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-            if t1 < 1.0 - 1e-4 {
-                let resume = interpolate_point(&p0, &p1, t1);
-                current.push(resume);
-                if resume.pos().distance(p1.pos()) > 1e-3 {
-                    current.push(p1);
-                }
-            }
-        } else {
-            if current.is_empty() {
-                current.push(p0);
-            }
-            current.push(p1);
-        }
-    }
-
-    if current.len() >= 2 && polyline_arc_len(&current) >= 0.5 {
-        pieces.push(current);
-    }
-
-    let mut out = Vec::with_capacity(pieces.len());
-    for pts in pieces {
-        let mut frag = Stroke {
-            id: alloc_id(),
-            tool: stroke.tool,
-            color: stroke.color,
-            width: stroke.width,
-            opacity: stroke.opacity,
-            smoothing: stroke.smoothing,
-            stabilization: stroke.stabilization,
-            pressure_mapping: stroke.pressure_mapping,
-            brush_params: stroke.brush_params,
-            input_provenance: stroke.input_provenance,
-            points: pts,
-            smoothed: Vec::new(),
-            render_cache: crate::model::StrokeRenderCache::default(),
-        };
-        build_stroke_geometry(
-            &frag.points,
-            frag.stabilization,
-            frag.smoothing,
-            &mut scratch.stab_buf,
-            &mut scratch.smooth_scratch,
-            &mut frag.smoothed,
-        );
-        let spine = if frag.smoothed.is_empty() {
-            &frag.points
-        } else {
-            &frag.smoothed
-        };
-        build_stroke_render_cache_ex(
-            frag.tool,
-            spine,
-            frag.width,
-            frag.opacity,
-            &frag.pressure_mapping,
-            &frag.brush_params,
-            frag.id,
-            StrokeBuildOptions {
-                tessellation_scale: 1.0,
-                build_outline,
-                bidirectional_pressure: build_outline,
-            },
-            &mut scratch.brush_scratch,
-            &mut frag.render_cache,
-        );
-        out.push(frag);
-    }
-
-    Some(out)
-}
-
-/// Geometrically erase portions of `stroke` intersecting the swept capsule `(cap_a -> cap_b, radius)`.
-///
-/// Returns `None` if the stroke is untouched, or `Some(fragments)` containing `0`, `1`, or `2+`
-/// surviving strokes with interpolated stylus metadata and refreshed render caches.
-#[allow(dead_code)]
-pub fn erase_stroke_with_capsule(
-    stroke: &Stroke,
-    cap_a: Pos2,
-    cap_b: Pos2,
-    radius: f32,
-    alloc_id: &mut impl FnMut() -> u64,
-) -> Option<Vec<Stroke>> {
-    let mut scratch = EraserScratch::default();
-    erase_stroke_with_capsule_ex(stroke, cap_a, cap_b, radius, true, &mut scratch, alloc_id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1324,16 +1064,16 @@ mod tests {
             render_cache: crate::model::StrokeRenderCache::default(),
         };
 
-        refresh_stroke_cache(&mut stroke);
+        crate::brush::refresh_stroke_cache(&mut stroke);
         assert_eq!(stroke.points, original);
 
         stroke.smoothing = 0.85;
         stroke.stabilization = 0.8;
-        refresh_stroke_cache(&mut stroke);
+        crate::brush::refresh_stroke_cache(&mut stroke);
         assert_eq!(stroke.points, original);
 
         stroke.smoothing = 1.0;
-        refresh_stroke_cache(&mut stroke);
+        crate::brush::refresh_stroke_cache(&mut stroke);
         assert_eq!(stroke.points, original);
     }
 
@@ -1469,7 +1209,7 @@ mod tests {
             smoothed: Vec::new(),
             render_cache: crate::model::StrokeRenderCache::default(),
         };
-        refresh_stroke_cache(&mut stroke);
+        crate::brush::refresh_stroke_cache(&mut stroke);
 
         let mut next_id = 100_u64;
         let mut alloc = || {
@@ -1479,7 +1219,7 @@ mod tests {
         };
 
         // Untouched region returns None
-        assert!(erase_stroke_with_capsule(
+        assert!(crate::brush::erase_stroke_with_capsule(
             &stroke,
             Pos2::new(100.0, 80.0),
             Pos2::new(100.0, 120.0),
@@ -1489,7 +1229,7 @@ mod tests {
         .is_none());
 
         // Sweeping vertically across the middle splits cleanly into 2 fragments
-        let frags = erase_stroke_with_capsule(
+        let frags = crate::brush::erase_stroke_with_capsule(
             &stroke,
             Pos2::new(100.0, -30.0),
             Pos2::new(100.0, 30.0),
@@ -1542,7 +1282,7 @@ mod tests {
             smoothed: Vec::new(),
             render_cache: crate::model::StrokeRenderCache::default(),
         };
-        refresh_stroke_cache(&mut short);
+        crate::brush::refresh_stroke_cache(&mut short);
 
         let mut next_id = 200_u64;
         let mut alloc = || {
@@ -1550,7 +1290,7 @@ mod tests {
             next_id += 1;
             id
         };
-        let wiped = erase_stroke_with_capsule(
+        let wiped = crate::brush::erase_stroke_with_capsule(
             &short,
             Pos2::new(-5.0, 0.0),
             Pos2::new(20.0, 0.0),
@@ -1581,7 +1321,7 @@ mod tests {
             render_cache: crate::model::StrokeRenderCache::default(),
         };
         // Interior hit removes filled stroke
-        let fill_hit = erase_stroke_with_capsule(
+        let fill_hit = crate::brush::erase_stroke_with_capsule(
             &filled,
             Pos2::new(20.0, 20.0),
             Pos2::new(20.0, 20.0),
@@ -1733,7 +1473,7 @@ mod tests {
                 smoothed: Vec::new(),
                 render_cache: crate::model::StrokeRenderCache::default(),
             };
-            refresh_stroke_cache(&mut s);
+            crate::brush::refresh_stroke_cache(&mut s);
             layer.strokes.push(s);
         }
         // Huge stroke spanning >4096 spatial grid cells (triggers overflow bucket)
@@ -1755,7 +1495,7 @@ mod tests {
             smoothed: Vec::new(),
             render_cache: crate::model::StrokeRenderCache::default(),
         };
-        refresh_stroke_cache(&mut huge);
+        crate::brush::refresh_stroke_cache(&mut huge);
         layer.strokes.push(huge);
 
         let mut index = LayerSpatialIndex::build(&layer);

@@ -1,4 +1,4 @@
-use crate::geometry::refresh_stroke_cache;
+use crate::brush::refresh_stroke_cache;
 use crate::image::{ImageAsset, ImageCrop, ImageFormat, ImageObject};
 use crate::model::{
     BrushParams, Camera, Document, DrawingSettings, GridType, Layer, PaperType, PressureMapping,

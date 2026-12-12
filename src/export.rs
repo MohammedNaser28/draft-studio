@@ -1,5 +1,4 @@
-use crate::brush::{build_stroke_render_cache, resample_dense_spine};
-use crate::geometry::refresh_stroke_cache;
+use crate::brush::{build_stroke_render_cache, refresh_stroke_cache, resample_dense_spine};
 use crate::image::{ImageCrop, ImageObject};
 use crate::model::{Document, StrokeRenderCache, ToolKind, ToolSlot};
 use crate::shapes::{
