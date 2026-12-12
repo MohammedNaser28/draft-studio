@@ -3,6 +3,7 @@ use crate::model::{
     BrushParams, Document, Layer, PressureMapping, PressureProvenance, Stroke, StrokePoint,
     StrokeRenderCache, ToolKind,
 };
+use crate::model_egui::*;
 use crate::shapes::{ShapeGeometry, ShapeStyle, Transform, VectorShape};
 use draft_studio::perf_report::DatasetDescriptor;
 use serde_json::json;

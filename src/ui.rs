@@ -7,6 +7,7 @@ use crate::model::{
     PaperType, PressureCurve, PressureCurvePreset, ResolvedMarginSide, ShapeGuide, ToolKind,
     ToolSlot, UiTheme, WritingDirection,
 };
+use crate::model_egui::*;
 use crate::palette::{color_hex, quick_swatches, studio_families};
 use crate::pressure::{evaluate_curve, sample_curve_points};
 use crate::shapes::{regular_polygon_vertices, ShapeGeometry, ShapeKind, ShapeToolConfig};

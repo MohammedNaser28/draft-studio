@@ -12,6 +12,7 @@
 
 use crate::image::DecodedImage;
 use crate::model::Camera;
+use crate::model_egui::*;
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
 use egui::{Pos2, Rect};

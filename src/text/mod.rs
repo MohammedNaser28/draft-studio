@@ -2,8 +2,8 @@ pub mod fonts;
 pub mod glyph;
 pub mod layout;
 pub mod render;
-pub mod typography;
 
+pub use crate::typography::{FontStyleSetting, TextAlign, TextDirection, TypographyStyle};
 pub use fonts::{
     CustomFontRecord, FontCatalog, FontFaceInfo, FontFamilyInfo, FontManager, FontSourceKind,
     FontStyleKind,
@@ -11,7 +11,6 @@ pub use fonts::{
 pub use glyph::{GlyphAtlas, GlyphPlacement};
 pub use layout::{LayoutLineMetrics, LayoutRect, TextLayoutEngine, TextLayoutResult, VisualGlyph};
 pub use render::{layout_screen_bounds, paint_text_layout};
-pub use typography::{FontStyleSetting, TextAlign, TextDirection, TypographyStyle};
 
 use cosmic_text::{Cursor, FontSystem, Metrics, SwashCache};
 use std::collections::HashMap;

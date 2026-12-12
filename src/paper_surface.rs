@@ -1,4 +1,6 @@
 use crate::model::{Camera, PaperSurface, PaperTexture};
+#[cfg(test)]
+use crate::model_egui::*;
 use egui::{
     Color32, ColorImage, Pos2, Rect, TextureFilter, TextureHandle, TextureId, TextureOptions,
 };

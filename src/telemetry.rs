@@ -11,6 +11,8 @@
 //!   time (no GL timestamp queries are issued).
 
 use crate::model::{DrawingSettings, Layer, SceneObjectRef, StrokeMeshVertex, StrokePoint};
+#[cfg(test)]
+use crate::model_egui::*;
 use crate::shapes::{ShapeGeometry, VectorShape};
 use crate::theme::Theme;
 use egui::{Align, Context, Layout, RichText};

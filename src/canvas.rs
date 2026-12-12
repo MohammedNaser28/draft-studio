@@ -5,6 +5,7 @@ use crate::model::{
     PaperPatternKind, PaperTexture, PaperType, ResolvedMarginSide, ShapeGuide, Stroke,
     StrokeRenderCache, ToolKind, WritingDirection,
 };
+use crate::model_egui::*;
 use crate::paper::legacy_pattern_color_and_opacity;
 use crate::paper_surface::{
     build_surface_overlay_mesh, effective_surface_overlay_alpha, PaperSurfaceCache,

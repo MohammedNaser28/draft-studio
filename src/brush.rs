@@ -15,6 +15,7 @@ use crate::model::{
     BrushParams, PressureMapping, PressureProvenance, Stroke, StrokeMeshVertex, StrokePoint,
     StrokeRenderCache, ToolKind, ToolSlot,
 };
+use crate::model_egui::*;
 use crate::pressure::{
     evaluate_sample_response, smooth_pressure_channel, smooth_pressure_channel_causal_seeded,
     tilt_magnitude_and_angle,
@@ -585,7 +586,8 @@ pub fn build_stroke_render_cache_ex(
 
     // Resolve typed brush configuration cleanly before input interpretation & geometry generation
     let Some(cfg) = BrushConfig::from_tool(tool, safe_w, safe_op, mapping, params, seed_id) else {
-        out.bounds = compute_point_bounds(&scratch.clean, (safe_w * 0.6).max(2.0));
+        out.bounds = compute_point_bounds(&scratch.clean, (safe_w * 0.6).max(2.0))
+            .map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]);
         out.max_half_width = safe_w * 0.5;
         out.has_variable_width = false;
         out.outline_valid = opts.build_outline;
@@ -931,7 +933,8 @@ impl ActiveStrokeMeshBuilder {
                 (Some(a), None) => Some(a),
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
-            };
+            }
+            .map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]);
             stroke.render_cache.tessellation_scale = tess_scale;
             stroke.render_cache.outline_valid = false;
             stroke.render_cache.valid = true;
@@ -1464,7 +1467,7 @@ fn emit_single_disc(
     }
 
     out.max_half_width = rx.max(ry) + world_feather.max(0.0);
-    out.bounds = compute_mesh_bounds(&out.vertices);
+    out.bounds = compute_mesh_bounds(&out.vertices).map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]);
 }
 
 /// Prevent inner ribbon boundary vertices from folding backward past the previous station
@@ -2739,7 +2742,8 @@ fn emit_single_brush_tap(
             );
             out.max_half_width = r;
             out.has_variable_width = false;
-            out.bounds = compute_mesh_bounds(&out.vertices);
+            out.bounds =
+                compute_mesh_bounds(&out.vertices).map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]);
         }
     }
 }
@@ -2970,7 +2974,7 @@ fn build_ribbon_brush_canonical(
     }
 
     out.max_half_width = max_hw;
-    out.bounds = compute_mesh_bounds(&out.vertices);
+    out.bounds = compute_mesh_bounds(&out.vertices).map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]);
     out.has_variable_width = match cfg.model {
         BrushModel::WirePen => false,
         BrushModel::FountainPen => {
@@ -3213,7 +3217,7 @@ fn build_airbrush_canonical(
 
     out.max_half_width = max_r;
     out.has_variable_width = false;
-    out.bounds = compute_mesh_bounds(&out.vertices);
+    out.bounds = compute_mesh_bounds(&out.vertices).map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]);
 }
 
 /// Append a ribbon chunk in-place onto `out` (used by `ActiveStrokeMeshBuilder` for O(1) live drawing).
@@ -4093,7 +4097,7 @@ mod tests {
         assert!(pen_cache.valid && !pen_cache.vertices.is_empty());
         let b = pen_cache.bounds.unwrap();
         // No miter spikes shooting beyond stroke bounds + half-width margin
-        assert!(b.min.x > -10.0 && b.max.x < 82.0 && b.min.y > -10.0 && b.max.y < 52.0);
+        assert!(b[0] > -10.0 && b[2] < 82.0 && b[1] > -10.0 && b[3] < 52.0);
         for &idx in &pen_cache.indices {
             assert!((idx as usize) < pen_cache.vertices.len());
         }
@@ -4438,7 +4442,10 @@ mod tests {
         let t_batch = Instant::now();
         for st in &doc.layers[0].strokes {
             if let Some(b) = st.render_cache.bounds {
-                if !world_view.intersects(b) {
+                if !world_view.intersects(Rect::from_min_max(
+                    Pos2::new(b[0], b[1]),
+                    Pos2::new(b[2], b[3]),
+                )) {
                     continue;
                 }
             }

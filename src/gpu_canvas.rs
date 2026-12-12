@@ -570,7 +570,10 @@ impl GpuCanvasRenderer {
                     self.staging_indices.push(base_vertex + idx);
                 }
 
-                let bounds = cache.bounds.unwrap_or(Rect::NOTHING);
+                let bounds = cache
+                    .bounds
+                    .map(|b| Rect::from_min_max(Pos2::new(b[0], b[1]), Pos2::new(b[2], b[3])))
+                    .unwrap_or(Rect::NOTHING);
                 batch.entries.push(GpuStrokeEntry {
                     stroke_idx,
                     bounds,

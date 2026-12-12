@@ -1,6 +1,7 @@
 use crate::brush::{build_stroke_render_cache, refresh_stroke_cache, resample_dense_spine};
 use crate::image::{ImageCrop, ImageObject};
 use crate::model::{Document, StrokeRenderCache, ToolKind, ToolSlot};
+use crate::model_egui::*;
 use crate::shapes::{
     arrow_head_segments, regular_polygon_vertices, ShapeGeometry, Transform, VectorShape,
 };

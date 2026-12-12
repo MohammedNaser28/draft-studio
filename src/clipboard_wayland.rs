@@ -1101,6 +1101,7 @@ impl SystemClipboardProvider for WlCliClipboardProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model_egui::*;
     use crate::clipboard::{
         dispatch_clipboard_bytes, ClipboardFormat, ClipboardObject, ClipboardPayload,
         ClipboardShape, DecodedClipboardContent,

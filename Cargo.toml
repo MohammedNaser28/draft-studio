@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/draft-core"]
+
 [package]
 name = "draft-studio"
 version = "0.2.0"
@@ -17,6 +20,7 @@ swash = "0.2.6"
 rfd = "0.18"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+draft-core = { path = "crates/draft-core" }
 
 # Isolated POC only: LaTeX math layout/spike. No egui feature (conflicts with egui 0.31).
 latex-rust = { version = "3.0.3", default-features = false, features = ["std"] }

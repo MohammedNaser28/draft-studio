@@ -1,4 +1,4 @@
-use crate::text::typography::{FontStyleSetting, TextAlign, TypographyStyle};
+use crate::typography::{FontStyleSetting, TextAlign, TypographyStyle};
 use cosmic_text::{
     Align as CtAlign, Attrs, Buffer, Cursor, Family, FontSystem, Metrics, Shaping,
     Style as CtStyle, Weight, Wrap,

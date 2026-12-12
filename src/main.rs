@@ -6,6 +6,8 @@ mod canvas;
 mod clipboard;
 #[cfg(target_os = "linux")]
 mod clipboard_wayland;
+#[cfg(test)]
+mod core_app_tests;
 mod export;
 mod geometry;
 mod gpu_canvas;
@@ -17,9 +19,8 @@ mod input_linux;
 #[cfg(target_os = "linux")]
 mod input_wayland;
 mod math_poc;
-mod model;
+mod model_egui;
 mod palette;
-mod paper;
 mod paper_surface;
 mod pressure;
 mod perf_fixtures;
@@ -31,6 +32,9 @@ mod theme;
 mod ui;
 mod update;
 mod update_install;
+
+// Core domain types live in `draft-core`; re-exported to preserve `crate::model` etc. paths.
+pub use draft_core::{image_data, model, paper, shape_data, transform, typography};
 
 use app::{DraftStudioApp, ShowcasePreset};
 use std::path::PathBuf;

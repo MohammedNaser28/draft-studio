@@ -1,13 +1,13 @@
-use crate::image::{ImageAssetStore, ImageObject};
-use crate::paper::{closest_legacy_paper, legacy_pattern_color_and_opacity, sanitize_spacing};
+use crate::image_data::{ImageAssetStore, ImageObject};
+use crate::paper::{legacy_pattern_color_and_opacity, sanitize_spacing};
+pub use crate::paper::{GridType, PaperType};
 #[allow(unused_imports)]
 pub use crate::paper::{
     NotebookMargin, NotebookMarginMode, NotebookMarginPosition, PaperConfig, PaperPattern,
     PaperPatternChoice, PaperPatternKind, PaperPreset, PaperPresetId, PaperSurface, PaperTexture,
     ResolvedMarginSide, WritingDirection, DRAWING_SETTINGS_SCHEMA_VERSION,
 };
-use crate::shapes::VectorShape;
-use egui::{Color32, Pos2, Rect, Vec2};
+use crate::shape_data::VectorShape;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -211,7 +211,8 @@ pub struct StrokeRenderCacheData {
     pub indices: Vec<u32>,
     /// Closed outer polygon boundary in world space for variable-width SVG export.
     pub outline: Vec<[f32; 2]>,
-    pub bounds: Option<Rect>,
+    /// Axis-aligned bounds as `[min_x, min_y, max_x, max_y]` in world space.
+    pub bounds: Option<[f32; 4]>,
     pub max_half_width: f32,
     pub has_variable_width: bool,
     /// Zoom tier (`1.0`, `2.5`, `6.0`) at which curves and round caps were tessellated.
@@ -259,21 +260,6 @@ impl StrokeRenderCache {
             inner.valid = false;
         } else {
             self.0 = Arc::new(StrokeRenderCacheData::default());
-        }
-    }
-
-    pub fn translate(&mut self, delta: Vec2) {
-        let inner = Arc::make_mut(&mut self.0);
-        for v in &mut inner.vertices {
-            v.pos[0] += delta.x;
-            v.pos[1] += delta.y;
-        }
-        for p in &mut inner.outline {
-            p[0] += delta.x;
-            p[1] += delta.y;
-        }
-        if let Some(ref mut b) = inner.bounds {
-            *b = b.translate(delta);
         }
     }
 }
@@ -747,16 +733,6 @@ pub struct ToolSlot {
     pub brush_params: BrushParams,
 }
 
-impl ToolSlot {
-    pub fn color32(&self) -> Color32 {
-        Color32::from_rgba_unmultiplied(self.color[0], self.color[1], self.color[2], self.color[3])
-    }
-
-    pub fn set_color32(&mut self, c: Color32) {
-        self.color = [c.r(), c.g(), c.b(), 255];
-    }
-}
-
 /// Immutable raw input sample captured from a mouse or stylus device.
 /// Derived rendering points are generated separately and never overwrite raw samples.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -849,10 +825,6 @@ impl StrokePoint {
         self.tilt_x = sanitize_tilt_deg(self.tilt_x);
         self.tilt_y = sanitize_tilt_deg(self.tilt_y);
     }
-
-    pub fn pos(self) -> Pos2 {
-        Pos2::new(self.x, self.y)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -886,11 +858,6 @@ impl AsRef<Stroke> for Stroke {
 }
 
 impl Stroke {
-    pub fn color32(&self, layer_opacity: f32) -> Color32 {
-        let a = ((self.opacity * layer_opacity).clamp(0.0, 1.0) * 255.0).round() as u8;
-        Color32::from_rgba_unmultiplied(self.color[0], self.color[1], self.color[2], a)
-    }
-
     pub fn render_points(&self) -> &[StrokePoint] {
         if self.smoothed.is_empty() {
             &self.points
@@ -961,7 +928,7 @@ pub struct TextSpanStyle {
     #[serde(default)]
     pub font_family: Option<String>,
     #[serde(default)]
-    pub font_style: Option<crate::text::FontStyleSetting>,
+    pub font_style: Option<crate::typography::FontStyleSetting>,
     #[serde(default)]
     pub weight: Option<u16>,
     #[serde(default)]
@@ -1026,7 +993,7 @@ pub struct TextObject {
     pub spans: Vec<TextSpan>,
     /// World-space anchor/origin transform (position, rotation, scale).
     #[serde(default = "TextObject::default_transform")]
-    pub transform: crate::shapes::Transform,
+    pub transform: crate::transform::Transform,
     /// Box mode: point or bounded.
     #[serde(default)]
     pub box_mode: TextBoxMode,
@@ -1043,7 +1010,7 @@ pub struct TextObject {
     pub measured_bounds: Option<[f32; 4]>,
     /// Base typography applied to text unless overridden by spans.
     #[serde(default)]
-    pub typography: crate::text::TypographyStyle,
+    pub typography: crate::typography::TypographyStyle,
     /// Base text color RGBA.
     #[serde(default = "TextObject::default_color")]
     pub color: [u8; 4],
@@ -1072,7 +1039,7 @@ pub struct MathObject {
     #[serde(default)]
     pub latex: String,
     #[serde(default = "MathObject::default_transform")]
-    pub transform: crate::shapes::Transform,
+    pub transform: crate::transform::Transform,
     #[serde(default)]
     pub display: MathDisplayMode,
     #[serde(default = "MathObject::default_color")]
@@ -1086,24 +1053,11 @@ pub struct MathObject {
 }
 
 impl MathObject {
-    fn default_transform() -> crate::shapes::Transform {
-        crate::shapes::Transform::default()
+    fn default_transform() -> crate::transform::Transform {
+        crate::transform::Transform::default()
     }
     fn default_color() -> [u8; 4] {
         [0, 0, 0, 255]
-    }
-
-    pub fn new(id: u64, position: Pos2) -> Self {
-        Self {
-            id,
-            latex: "x^2 + y^2".to_string(),
-            transform: crate::shapes::Transform::from_position(position),
-            display: MathDisplayMode::Display,
-            color: Self::default_color(),
-            opacity: 1.0,
-            visible: true,
-            locked: false,
-        }
     }
 
     pub fn normalize_loaded(&mut self) {
@@ -1120,16 +1074,11 @@ impl MathObject {
             self.display = MathDisplayMode::Display;
         }
     }
-
-    pub fn translate(&mut self, delta: Vec2) {
-        self.transform.position[0] += delta.x;
-        self.transform.position[1] += delta.y;
-    }
 }
 
 impl TextObject {
-    fn default_transform() -> crate::shapes::Transform {
-        crate::shapes::Transform::default()
+    fn default_transform() -> crate::transform::Transform {
+        crate::transform::Transform::default()
     }
     fn default_box_width() -> f32 {
         320.0
@@ -1139,25 +1088,6 @@ impl TextObject {
     }
     fn default_color() -> [u8; 4] {
         [30, 30, 30, 255]
-    }
-
-    pub fn new(id: u64, position: Pos2) -> Self {
-        let transform = crate::shapes::Transform::from_position(position);
-        Self {
-            id,
-            text: String::new(),
-            spans: Vec::new(),
-            transform,
-            box_mode: TextBoxMode::Point,
-            box_width: Self::default_box_width(),
-            box_height: Self::default_box_height(),
-            measured_bounds: None,
-            typography: crate::text::TypographyStyle::default(),
-            color: Self::default_color(),
-            opacity: 1.0,
-            visible: true,
-            locked: false,
-        }
     }
 
     pub fn normalize_loaded(&mut self) {
@@ -1214,112 +1144,8 @@ impl TextObject {
         self.measured_bounds = None;
     }
 
-    /// Store bounds measured from the real text layout (local space, zoom 1.0).
-    pub fn set_measured_bounds(&mut self, bounds: Rect) {
-        let b = [bounds.min.x, bounds.min.y, bounds.width(), bounds.height()];
-        if b.iter().all(|v| v.is_finite()) && b[2] > 0.0 && b[3] > 0.0 {
-            self.measured_bounds = Some(b);
-        }
-    }
-
     pub fn clear_measured_bounds(&mut self) {
         self.measured_bounds = None;
-    }
-
-    /// Conservative local-space estimate used before a real layout measurement exists.
-    fn estimated_local_bounds(&self) -> Rect {
-        let font_size = self.typography.font_size_px.max(1.0);
-        let line_h = (font_size * self.typography.line_height).max(font_size);
-        let text = self.plain_text();
-        let line_count = text.lines().count().max(1) as f32;
-        let longest_chars = text
-            .lines()
-            .map(|line| line.chars().count())
-            .max()
-            .unwrap_or(0) as f32;
-        // 1.0 em per character plus 2 em of padding is conservative for Latin, Arabic and CJK.
-        let content_w = longest_chars * font_size + font_size * 2.0;
-        let content_h = line_count * line_h + font_size;
-
-        let (w, h) = if matches!(self.box_mode, TextBoxMode::Bounded) {
-            let box_w = self.box_width.max(20.0);
-            let chars_per_line = (box_w / font_size).floor().max(1.0);
-            let wrapped_lines: f32 = text
-                .lines()
-                .map(|line| ((line.chars().count() as f32 / chars_per_line).ceil()).max(1.0))
-                .sum();
-            let wrapped_h = wrapped_lines.max(1.0) * line_h + font_size;
-            (box_w, self.box_height.max(wrapped_h))
-        } else {
-            (content_w.max(20.0), content_h.max(line_h))
-        };
-
-        Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(w, h))
-    }
-
-    /// Local-space bounds used for hit-testing and selection.
-    ///
-    /// Uses bounds measured from the actual text layout when available; otherwise falls
-    /// back to a content-aware estimate (never the old fixed 320x64 box).
-    pub fn local_bounds(&self) -> Rect {
-        if let Some(b) = self.measured_bounds {
-            let r = Rect::from_min_size(Pos2::new(b[0], b[1]), egui::vec2(b[2], b[3]));
-            if r.is_finite() && r.width() > 0.0 && r.height() > 0.0 {
-                return r;
-            }
-        }
-        self.estimated_local_bounds()
-    }
-
-    /// Conservative world-space bounds for viewport culling, computed WITHOUT text shaping.
-    ///
-    /// Point-mode text has no declared box, so content extents are estimated from the plain text
-    /// (longest line length at the current font size, line count at the current line height).
-    /// Bounded text uses its declared width and grows the height to cover wrapped lines.
-    /// The estimate is deliberately generous: culling must never drop visible glyphs.
-    pub fn cull_bounds(&self) -> Rect {
-        let local = self.estimated_local_bounds();
-        let corners = [
-            Pos2::new(local.min.x, local.min.y),
-            Pos2::new(local.max.x, local.min.y),
-            Pos2::new(local.max.x, local.max.y),
-            Pos2::new(local.min.x, local.max.y),
-        ];
-        let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
-        let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for c in corners {
-            let p = self.transform.local_to_world(c);
-            min.x = min.x.min(p.x);
-            min.y = min.y.min(p.y);
-            max.x = max.x.max(p.x);
-            max.y = max.y.max(p.y);
-        }
-        Rect::from_min_max(min, max)
-    }
-
-    pub fn world_bounds(&self) -> Rect {
-        let local = self.local_bounds();
-        let corners = [
-            Pos2::new(local.min.x, local.min.y),
-            Pos2::new(local.max.x, local.min.y),
-            Pos2::new(local.max.x, local.max.y),
-            Pos2::new(local.min.x, local.max.y),
-        ];
-        let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
-        let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for c in corners {
-            let p = self.transform.local_to_world(c);
-            min.x = min.x.min(p.x);
-            min.y = min.y.min(p.y);
-            max.x = max.x.max(p.x);
-            max.y = max.y.max(p.y);
-        }
-        Rect::from_min_max(min, max)
-    }
-
-    pub fn translate(&mut self, delta: Vec2) {
-        self.transform.position[0] += delta.x;
-        self.transform.position[1] += delta.y;
     }
 }
 
@@ -1856,117 +1682,6 @@ impl Layer {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PaperType {
-    DraftingPaper,
-    PureWhite,
-    Kraft,
-    Blueprint,
-    Darkroom,
-}
-
-impl PaperType {
-    pub const ALL: [PaperType; 5] = [
-        PaperType::DraftingPaper,
-        PaperType::PureWhite,
-        PaperType::Kraft,
-        PaperType::Blueprint,
-        PaperType::Darkroom,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            PaperType::DraftingPaper => "Paper",
-            PaperType::PureWhite => "White",
-            PaperType::Kraft => "Kraft",
-            PaperType::Blueprint => "Blueprint",
-            PaperType::Darkroom => "Darkroom",
-        }
-    }
-
-    pub fn bg_color(self) -> Color32 {
-        match self {
-            PaperType::DraftingPaper => Color32::from_rgb(245, 243, 238),
-            PaperType::PureWhite => Color32::from_rgb(252, 252, 252),
-            PaperType::Kraft => Color32::from_rgb(220, 200, 172),
-            PaperType::Blueprint => Color32::from_rgb(26, 56, 94),
-            PaperType::Darkroom => Color32::from_rgb(27, 30, 35),
-        }
-    }
-
-    pub fn grid_color(self) -> Color32 {
-        match self {
-            PaperType::DraftingPaper => Color32::from_rgba_unmultiplied(92, 86, 78, 66),
-            PaperType::PureWhite => Color32::from_rgba_unmultiplied(110, 118, 128, 58),
-            PaperType::Kraft => Color32::from_rgba_unmultiplied(84, 64, 44, 68),
-            PaperType::Blueprint => Color32::from_rgba_unmultiplied(178, 224, 255, 68),
-            PaperType::Darkroom => Color32::from_rgba_unmultiplied(185, 198, 214, 52),
-        }
-    }
-
-    pub fn major_grid_color(self) -> Color32 {
-        match self {
-            PaperType::DraftingPaper => Color32::from_rgba_unmultiplied(92, 86, 78, 110),
-            PaperType::PureWhite => Color32::from_rgba_unmultiplied(110, 118, 128, 96),
-            PaperType::Kraft => Color32::from_rgba_unmultiplied(84, 64, 44, 108),
-            PaperType::Blueprint => Color32::from_rgba_unmultiplied(195, 234, 255, 116),
-            PaperType::Darkroom => Color32::from_rgba_unmultiplied(185, 198, 214, 92),
-        }
-    }
-
-    pub fn is_dark(self) -> bool {
-        matches!(self, PaperType::Blueprint | PaperType::Darkroom)
-    }
-
-    /// Convert this legacy `PaperType` into a `PaperSurface` preserving its exact background color.
-    #[allow(dead_code)]
-    pub fn to_surface(self) -> PaperSurface {
-        PaperSurface::from_legacy(self)
-    }
-
-    /// Map a `PaperSurface` to the closest legacy `PaperType` by sRGB color distance.
-    pub fn from_surface(surface: &PaperSurface) -> Self {
-        closest_legacy_paper(surface)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GridType {
-    Dot,
-    Square,
-    Isometric,
-    None,
-}
-
-impl GridType {
-    pub const ALL: [GridType; 4] = [
-        GridType::Dot,
-        GridType::Square,
-        GridType::Isometric,
-        GridType::None,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            GridType::Dot => "Dot Grid",
-            GridType::Square => "Graph",
-            GridType::Isometric => "Isometric",
-            GridType::None => "Off",
-        }
-    }
-
-    /// Convert this legacy `GridType` into a `PaperPatternKind`.
-    #[allow(dead_code)]
-    pub fn to_pattern_kind(self) -> PaperPatternKind {
-        PaperPatternKind::from_legacy_grid(self)
-    }
-
-    /// Map a `PaperPatternKind` back to the closest legacy `GridType`.
-    pub fn from_pattern_kind(kind: PaperPatternKind) -> Self {
-        kind.to_legacy_grid()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MeasureUnit {
     Millimeters,
     Centimeters,
@@ -2046,24 +1761,6 @@ impl Default for ShapeGuide {
     }
 }
 
-impl ShapeGuide {
-    pub fn pos_a(&self) -> Pos2 {
-        Pos2::new(self.a[0], self.a[1])
-    }
-
-    pub fn pos_b(&self) -> Pos2 {
-        Pos2::new(self.b[0], self.b[1])
-    }
-
-    pub fn set_a(&mut self, p: Pos2) {
-        self.a = [p.x, p.y];
-    }
-
-    pub fn set_b(&mut self, p: Pos2) {
-        self.b = [p.x, p.y];
-    }
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Camera {
     /// World coordinate at center of viewport
@@ -2078,16 +1775,6 @@ impl Default for Camera {
             center: [0.0, 0.0],
             zoom: 1.0,
         }
-    }
-}
-
-impl Camera {
-    pub fn center_vec(&self) -> Vec2 {
-        Vec2::new(self.center[0], self.center[1])
-    }
-
-    pub fn set_center(&mut self, v: Vec2) {
-        self.center = [v.x, v.y];
     }
 }
 
@@ -2429,8 +2116,7 @@ impl DrawingSettings {
             && self.paper_config.pattern.color == prev_color
             && (self.paper_config.pattern.opacity - prev_opacity).abs() < 1e-4;
 
-        let [r, g, b, a] = paper.bg_color().to_srgba_unmultiplied();
-        self.paper_config.surface.base_color = [r, g, b, a];
+        self.paper_config.surface.base_color = paper.bg_rgba();
         if follow_legacy_ink {
             let (color, opacity) = legacy_pattern_color_and_opacity(paper);
             self.paper_config.pattern.color = color;
@@ -2788,32 +2474,6 @@ impl Document {
 mod tests {
     use super::*;
 
-    #[test]
-    fn text_cull_bounds_are_conservative_for_point_bounded_and_transformed_text() {
-        let mut point = TextObject::new(1, Pos2::new(100.0, 200.0));
-        point.set_plain_text("Hello\nA much wider line of text");
-        let point_bounds = point.cull_bounds();
-        assert!(point_bounds.contains(Pos2::new(100.0, 200.0)));
-        assert!(point_bounds.width() > point.typography.font_size_px);
-        assert!(point_bounds.height() > point.typography.font_size_px);
-
-        // Rotation and scale must widen the world AABB without losing the text origin.
-        point.transform.rotation = std::f32::consts::FRAC_PI_4;
-        point.transform.scale = [2.0, 2.0];
-        let transformed = point.cull_bounds();
-        assert!(transformed.width() > point_bounds.width());
-        assert!(transformed.contains(point.transform.local_to_world(Pos2::new(10.0, 10.0))));
-
-        // Bounded text must grow vertically to cover wrapped content beyond its declared box.
-        let mut bounded = TextObject::new(2, Pos2::ZERO);
-        bounded.box_mode = TextBoxMode::Bounded;
-        bounded.box_width = 120.0;
-        bounded.box_height = 32.0;
-        bounded.set_plain_text("wrapping ".repeat(200));
-        let bounded_bounds = bounded.cull_bounds();
-        assert!(bounded_bounds.height() > bounded.box_height);
-        assert!(bounded_bounds.width() >= 120.0);
-    }
 
     #[test]
     fn legacy_v1_document_deserializes_cleanly() {
@@ -3011,151 +2671,7 @@ mod tests {
         assert!(doc.next_id > 5);
     }
 
-    #[test]
-    fn document_with_mixed_strokes_and_shapes_clones_roundtrips_and_allocates_unique_ids() {
-        use crate::shapes::{ShapeGeometry, ShapeStyle, Transform};
-        use std::collections::HashSet;
 
-        let mut doc = Document::new_blank("mixed", "Mixed Doc");
-        let s_id = doc.alloc_id();
-        let sh1_id = doc.alloc_id();
-        let sh2_id = doc.alloc_id();
 
-        doc.layers[1].strokes.push(Stroke {
-            id: s_id,
-            tool: ToolKind::FountainPen,
-            color: [30, 34, 40, 255],
-            width: 3.0,
-            opacity: 1.0,
-            smoothing: 0.3,
-            stabilization: 0.2,
-            pressure_mapping: PressureMapping::for_tool(ToolKind::FountainPen),
-            brush_params: BrushParams::for_tool(ToolKind::FountainPen),
-            input_provenance: PressureProvenance::MouseDefault,
-            points: vec![StrokePoint::from_mouse(0.0, 0.0, 0)],
-            smoothed: Vec::new(),
-            render_cache: StrokeRenderCache::default(),
-        });
-        doc.layers[1].shapes.push(VectorShape::new(
-            sh1_id,
-            ShapeGeometry::Rectangle {
-                width: 80.0,
-                height: 40.0,
-            },
-            Transform::from_position(Pos2::new(10.0, 20.0)),
-            ShapeStyle::default(),
-        ));
-        doc.layers[2].shapes.push(VectorShape::new(
-            sh2_id,
-            ShapeGeometry::Polygon {
-                radius: 30.0,
-                sides: 6,
-            },
-            Transform::from_position(Pos2::new(-50.0, 15.0)),
-            ShapeStyle {
-                fill_enabled: true,
-                ..Default::default()
-            },
-        ));
-        doc.layers[2].locked = true;
-        doc.layers[2].opacity = 0.65;
 
-        // Snapshot clone (used by Undo/Redo) stays independent
-        let mut snapshot = doc.layers.clone();
-        snapshot[1].shapes[0].translate(Vec2::new(100.0, 0.0));
-        assert_eq!(doc.layers[1].shapes[0].transform.position, [10.0, 20.0]);
-        assert_eq!(snapshot[1].shapes[0].transform.position, [110.0, 20.0]);
-
-        // JSON round-trip
-        let json = serde_json::to_string(&doc).expect("serialize mixed doc");
-        let mut decoded: Document = serde_json::from_str(&json).expect("deserialize mixed doc");
-        decoded.normalize_loaded();
-
-        assert_eq!(decoded.total_strokes(), 1);
-        assert_eq!(decoded.total_shapes(), 2);
-        assert_eq!(decoded.total_objects(), 3);
-        assert!(decoded.layers[1].is_editable());
-        assert!(!decoded.layers[2].is_editable());
-        assert!((decoded.layers[2].opacity - 0.65).abs() < 1e-6);
-
-        // Unique IDs across layers, strokes, shapes, and new allocations
-        let mut all_ids = HashSet::new();
-        for layer in &decoded.layers {
-            assert!(all_ids.insert(layer.id));
-            for s in &layer.strokes {
-                assert!(all_ids.insert(s.id));
-            }
-            for sh in &layer.shapes {
-                assert!(all_ids.insert(sh.id));
-            }
-        }
-        let next_alloc = decoded.alloc_id();
-        assert!(all_ids.insert(next_alloc));
-    }
-
-    #[test]
-    fn math_object_roundtrip_and_normalization() {
-        let mut m = MathObject::new(42, egui::Pos2::new(10.0, 20.0));
-        m.latex = "\\frac{a}{b}".to_string();
-        m.display = MathDisplayMode::Inline;
-        m.color = [10, 20, 30, 255];
-        m.opacity = 0.5;
-        m.normalize_loaded();
-        let j = serde_json::to_string(&m).unwrap();
-        let mut back: MathObject = serde_json::from_str(&j).unwrap();
-        back.normalize_loaded();
-        assert_eq!(back.id, 42);
-        assert_eq!(back.latex, "\\frac{a}{b}");
-        assert_eq!(back.display, MathDisplayMode::Inline);
-        assert_eq!(back.color, [10, 20, 30, 255]);
-        assert!((back.opacity - 0.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn document_with_math_backward_compat_and_stable_ids() {
-        let legacy_json = r#"{
-            "id":"d1","title":"t","camera":{"center":[0.0,0.0],"zoom":1.0},
-            "settings":{"paper":"DraftingPaper","grid":"Dot","grid_spacing":32.0,"snap_to_grid":false,"show_measurements":true,"unit":"Millimeters"},
-            "layers":[{"id":1,"name":"L1","visible":true,"locked":false,"opacity":1.0,"strokes":[],"shapes":[],"images":[],"texts":[]}],
-            "active_layer":0,"next_id":10
-        }"#;
-        let mut doc: Document = serde_json::from_str(legacy_json).unwrap();
-        doc.normalize_loaded();
-        assert_eq!(doc.total_maths(), 0);
-        doc.ensure_next_id_valid();
-        let id = doc.alloc_id();
-        doc.layers[0].push_math(MathObject::new(id, egui::Pos2::new(1.0, 2.0)));
-        doc.normalize_loaded();
-        assert_eq!(doc.total_maths(), 1);
-        assert_eq!(doc.layers[0].maths[0].id, id);
-        let j = serde_json::to_string(&doc).unwrap();
-        let mut doc2: Document = serde_json::from_str(&j).unwrap();
-        doc2.normalize_loaded();
-        assert_eq!(doc2.total_maths(), 1);
-        assert_eq!(doc2.layers[0].maths[0].latex, "x^2 + y^2");
-    }
-
-    #[test]
-    fn math_z_order_is_unified() {
-        let mut layer = Layer::new(1, "L");
-        layer.strokes.push(Stroke {
-            id: 1,
-            tool: ToolKind::Pen,
-            color: [0, 0, 0, 255],
-            width: 2.0,
-            opacity: 1.0,
-            smoothing: 0.0,
-            stabilization: 0.0,
-            pressure_mapping: PressureMapping::default(),
-            brush_params: BrushParams::default(),
-            input_provenance: PressureProvenance::MouseDefault,
-            points: Vec::new(),
-            smoothed: Vec::new(),
-            render_cache: StrokeRenderCache::default(),
-        });
-        layer.push_math(MathObject::new(2, egui::Pos2::new(0.0, 0.0)));
-        layer.ensure_z_order_populated();
-        let z = layer.resolved_z_order();
-        assert_eq!(z, vec![SceneObjectRef::Stroke(1), SceneObjectRef::Math(2)]);
-    }
 }

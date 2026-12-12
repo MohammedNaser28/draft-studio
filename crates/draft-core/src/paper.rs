@@ -1,6 +1,96 @@
-use crate::model::{GridType, PaperType};
-use egui::Color32;
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PaperType {
+    DraftingPaper,
+    PureWhite,
+    Kraft,
+    Blueprint,
+    Darkroom,
+}
+
+impl PaperType {
+    pub const ALL: [PaperType; 5] = [
+        PaperType::DraftingPaper,
+        PaperType::PureWhite,
+        PaperType::Kraft,
+        PaperType::Blueprint,
+        PaperType::Darkroom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PaperType::DraftingPaper => "Paper",
+            PaperType::PureWhite => "White",
+            PaperType::Kraft => "Kraft",
+            PaperType::Blueprint => "Blueprint",
+            PaperType::Darkroom => "Darkroom",
+        }
+    }
+
+    /// Background RGBA as plain bytes (egui-free; `bg_color()` in `model_egui` converts).
+    pub fn bg_rgba(self) -> [u8; 4] {
+        match self {
+            PaperType::DraftingPaper => [245, 243, 238, 255],
+            PaperType::PureWhite => [252, 252, 252, 255],
+            PaperType::Kraft => [220, 200, 172, 255],
+            PaperType::Blueprint => [26, 56, 94, 255],
+            PaperType::Darkroom => [27, 30, 35, 255],
+        }
+    }
+
+    pub fn is_dark(self) -> bool {
+        matches!(self, PaperType::Blueprint | PaperType::Darkroom)
+    }
+
+    /// Convert this legacy `PaperType` into a `PaperSurface` preserving its exact background color.
+    #[allow(dead_code)]
+    pub fn to_surface(self) -> PaperSurface {
+        PaperSurface::from_legacy(self)
+    }
+
+    /// Map a `PaperSurface` to the closest legacy `PaperType` by sRGB color distance.
+    pub fn from_surface(surface: &PaperSurface) -> Self {
+        closest_legacy_paper(surface)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GridType {
+    Dot,
+    Square,
+    Isometric,
+    None,
+}
+
+impl GridType {
+    pub const ALL: [GridType; 4] = [
+        GridType::Dot,
+        GridType::Square,
+        GridType::Isometric,
+        GridType::None,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GridType::Dot => "Dot Grid",
+            GridType::Square => "Graph",
+            GridType::Isometric => "Isometric",
+            GridType::None => "Off",
+        }
+    }
+
+    /// Convert this legacy `GridType` into a `PaperPatternKind`.
+    #[allow(dead_code)]
+    pub fn to_pattern_kind(self) -> PaperPatternKind {
+        PaperPatternKind::from_legacy_grid(self)
+    }
+
+    /// Map a `PaperPatternKind` back to the closest legacy `GridType`.
+    pub fn from_pattern_kind(kind: PaperPatternKind) -> Self {
+        kind.to_legacy_grid()
+    }
+}
 
 /// Current serialization schema version for `DrawingSettings`.
 ///
@@ -11,16 +101,16 @@ use serde::{Deserialize, Serialize};
 ///   fields for backward compatibility.
 pub const DRAWING_SETTINGS_SCHEMA_VERSION: u32 = 2;
 
-pub(crate) const DEFAULT_PAPER_SPACING: f32 = 32.0;
-pub(crate) const MIN_PAPER_SPACING: f32 = 4.0;
-pub(crate) const MAX_PAPER_SPACING: f32 = 512.0;
-pub(crate) const DEFAULT_PATTERN_LINE_WIDTH: f32 = 0.7;
-pub(crate) const MIN_PATTERN_LINE_WIDTH: f32 = 0.25;
-pub(crate) const MAX_PATTERN_LINE_WIDTH: f32 = 8.0;
-pub(crate) const DEFAULT_MARGIN_OFFSET_X: f32 = 120.0;
-pub(crate) const MAX_MARGIN_OFFSET_X: f32 = 2000.0;
-pub(crate) const DEFAULT_MARGIN_OPACITY: f32 = 0.78;
-pub(crate) const DEFAULT_MARGIN_LINE_WIDTH: f32 = 1.4;
+pub const DEFAULT_PAPER_SPACING: f32 = 32.0;
+pub const MIN_PAPER_SPACING: f32 = 4.0;
+pub const MAX_PAPER_SPACING: f32 = 512.0;
+pub const DEFAULT_PATTERN_LINE_WIDTH: f32 = 0.7;
+pub const MIN_PATTERN_LINE_WIDTH: f32 = 0.25;
+pub const MAX_PATTERN_LINE_WIDTH: f32 = 8.0;
+pub const DEFAULT_MARGIN_OFFSET_X: f32 = 120.0;
+pub const MAX_MARGIN_OFFSET_X: f32 = 2000.0;
+pub const DEFAULT_MARGIN_OPACITY: f32 = 0.78;
+pub const DEFAULT_MARGIN_LINE_WIDTH: f32 = 1.4;
 
 fn default_surface_color() -> [u8; 4] {
     [245, 243, 238, 255]
@@ -83,14 +173,6 @@ fn sanitize_line_width(width: f32, fallback: f32) -> f32 {
     } else {
         fallback
     }
-}
-
-#[inline]
-fn rgba_with_opacity(color: [u8; 4], opacity: f32) -> Color32 {
-    let alpha = ((color[3] as f32) * opacity.clamp(0.0, 1.0))
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    Color32::from_rgba_unmultiplied(color[0], color[1], color[2], alpha)
 }
 
 /// Procedural surface texture character of the paper sheet.
@@ -161,16 +243,6 @@ impl Default for PaperSurface {
 }
 
 impl PaperSurface {
-    #[allow(dead_code)]
-    pub fn base_color32(&self) -> Color32 {
-        Color32::from_rgba_unmultiplied(
-            self.base_color[0],
-            self.base_color[1],
-            self.base_color[2],
-            self.base_color[3],
-        )
-    }
-
     /// Effective grain intensity in `[0.0, 1.0]`, returning `0.0` for `Smooth` surfaces or `None`.
     #[allow(dead_code)]
     pub fn effective_grain_intensity(&self) -> f32 {
@@ -204,9 +276,8 @@ impl PaperSurface {
     /// Legacy papers had no surface texture rendering, so `texture` is `Smooth` and
     /// `grain_intensity` is `None` to preserve existing visual appearance.
     pub fn from_legacy(paper: PaperType) -> Self {
-        let [r, g, b, a] = paper.bg_color().to_srgba_unmultiplied();
         Self {
-            base_color: [r, g, b, a],
+            base_color: paper.bg_rgba(),
             texture: PaperTexture::Smooth,
             grain_intensity: None,
         }
@@ -436,11 +507,6 @@ impl Default for NotebookMargin {
 }
 
 impl NotebookMargin {
-    #[allow(dead_code)]
-    pub fn effective_color32(&self) -> Color32 {
-        rgba_with_opacity(self.color, self.opacity)
-    }
-
     pub fn sanitize_in_place(&mut self) {
         self.offset_x = if self.offset_x.is_finite() && self.offset_x >= 0.0 {
             self.offset_x.clamp(0.0, MAX_MARGIN_OFFSET_X)
@@ -493,18 +559,6 @@ impl Default for PaperPattern {
 }
 
 impl PaperPattern {
-    #[allow(dead_code)]
-    pub fn effective_color32(&self) -> Color32 {
-        rgba_with_opacity(self.color, self.opacity)
-    }
-
-    /// Derived major-line color with boosted opacity for graph/dot emphasis.
-    #[allow(dead_code)]
-    pub fn major_color32(&self) -> Color32 {
-        let boosted = (self.opacity.clamp(0.0, 1.0) * 1.65).min(1.0);
-        rgba_with_opacity(self.color, boosted)
-    }
-
     /// Spacing projected onto the single legacy `grid_spacing` mirror: the line pitch
     /// (`spacing_y`) for `Ruled` patterns, otherwise `spacing_x`.
     pub fn legacy_spacing(&self) -> f32 {
@@ -544,7 +598,7 @@ impl PaperPattern {
 ///
 /// Uses the canonical unmultiplied channels directly rather than round-tripping through
 /// premultiplied `Color32` storage (which quantizes low-alpha RGB channels).
-pub(crate) fn legacy_pattern_color_and_opacity(paper: PaperType) -> ([u8; 4], f32) {
+pub fn legacy_pattern_color_and_opacity(paper: PaperType) -> ([u8; 4], f32) {
     match paper {
         PaperType::DraftingPaper => ([92, 86, 78, 255], 66.0 / 255.0),
         PaperType::PureWhite => ([110, 118, 128, 255], 58.0 / 255.0),
@@ -895,7 +949,7 @@ pub(crate) fn closest_legacy_paper(surface: &PaperSurface) -> PaperType {
     let mut best = PaperType::DraftingPaper;
     let mut best_dist_sq = u32::MAX;
     for candidate in PaperType::ALL {
-        let [r, g, b, _] = candidate.bg_color().to_srgba_unmultiplied();
+        let [r, g, b, _] = candidate.bg_rgba();
         let dr = (target[0] as i32) - (r as i32);
         let dg = (target[1] as i32) - (g as i32);
         let db = (target[2] as i32) - (b as i32);
@@ -911,81 +965,10 @@ pub(crate) fn closest_legacy_paper(surface: &PaperSurface) -> PaperType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::snap_to_grid_point;
     use crate::model::{Document, DrawingSettings, MeasureUnit};
-    use egui::Pos2;
     use std::collections::HashSet;
 
-    #[test]
-    fn default_configuration_matches_legacy_defaults_and_v2_schema() {
-        let settings = DrawingSettings::default();
-        assert_eq!(settings.schema_version, DRAWING_SETTINGS_SCHEMA_VERSION);
-        assert_eq!(settings.paper, PaperType::DraftingPaper);
-        assert_eq!(settings.grid, GridType::Dot);
-        assert_eq!(settings.grid_spacing, 32.0);
-        assert!(!settings.snap_to_grid);
-        assert!(settings.show_measurements);
-        assert_eq!(settings.unit, MeasureUnit::Millimeters);
 
-        assert_eq!(settings.paper_config.preset, None);
-        assert_eq!(
-            settings.paper_config.surface.base_color32(),
-            PaperType::DraftingPaper.bg_color()
-        );
-        assert_eq!(settings.paper_config.surface.texture, PaperTexture::Smooth);
-        assert_eq!(settings.paper_config.surface.grain_intensity, None);
-        assert_eq!(settings.paper_config.pattern.kind, PaperPatternKind::Dot);
-        assert_eq!(
-            settings.paper_config.pattern.effective_color32(),
-            PaperType::DraftingPaper.grid_color()
-        );
-        assert_eq!(settings.paper_config.pattern.spacing_x, 32.0);
-        assert_eq!(settings.paper_config.pattern.spacing_y, 32.0);
-        assert_eq!(
-            settings.paper_config.pattern.line_width,
-            DEFAULT_PATTERN_LINE_WIDTH
-        );
-        assert_eq!(settings.paper_config.pattern.margin, None);
-
-        assert_eq!(PaperConfig::default(), settings.paper_config);
-        assert_eq!(PaperSurface::default(), settings.paper_config.surface);
-        assert_eq!(PaperPattern::default(), settings.paper_config.pattern);
-    }
-
-    #[test]
-    fn legacy_paper_type_conversion_preserves_exact_colors_and_darkness() {
-        for paper in PaperType::ALL {
-            let surface = paper.to_surface();
-            assert_eq!(
-                surface.base_color32(),
-                paper.bg_color(),
-                "surface base color mismatch for {paper:?}"
-            );
-            assert_eq!(surface.texture, PaperTexture::Smooth);
-            assert_eq!(surface.grain_intensity, None);
-            assert_eq!(surface.effective_grain_intensity(), 0.0);
-            assert_eq!(
-                surface.is_dark(),
-                paper.is_dark(),
-                "darkness mismatch for {paper:?}"
-            );
-            assert_eq!(
-                PaperType::from_surface(&surface),
-                paper,
-                "closest legacy paper round-trip mismatch for {paper:?}"
-            );
-
-            let pattern = PaperPattern::from_legacy(paper, GridType::Square, 40.0);
-            assert_eq!(
-                pattern.effective_color32(),
-                paper.grid_color(),
-                "pattern color/opacity mismatch for {paper:?}"
-            );
-            assert_eq!(pattern.spacing_x, 40.0);
-            assert_eq!(pattern.spacing_y, 40.0);
-            assert_eq!(pattern.margin, None);
-        }
-    }
 
     #[test]
     fn legacy_grid_type_conversion_roundtrips_cleanly() {
@@ -1009,104 +992,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn all_nine_built_in_presets_are_present_and_internally_consistent() {
-        let presets = PaperPreset::all();
-        assert_eq!(presets.len(), 9);
-
-        let expected_names = [
-            "Plain White",
-            "Ivory Plain",
-            "Ivory Ruled",
-            "College Ruled",
-            "Legal Pad",
-            "Engineering Graph",
-            "Cream Dot Grid",
-            "Isometric Paper",
-            "Kraft Plain",
-        ];
-        let names: Vec<&str> = presets.iter().map(|p| p.name).collect();
-        assert_eq!(names, expected_names);
-
-        let unique_ids: HashSet<PaperPresetId> = presets.iter().map(|p| p.id).collect();
-        assert_eq!(unique_ids.len(), 9);
-
-        for preset in presets {
-            assert_eq!(preset.id.name(), preset.name);
-            assert_eq!(preset.surface.base_color[3], 255);
-            assert!(!preset.surface.is_dark());
-            assert_eq!(preset.pattern.color[3], 255);
-            assert!((0.0..=1.0).contains(&preset.pattern.opacity));
-            assert!(preset.pattern.spacing_x >= MIN_PAPER_SPACING);
-            assert!(preset.pattern.spacing_y >= MIN_PAPER_SPACING);
-            assert!(preset.pattern.line_width >= MIN_PATTERN_LINE_WIDTH);
-            assert!(preset.pattern.line_width <= MAX_PATTERN_LINE_WIDTH);
-
-            if preset.surface.texture == PaperTexture::Smooth {
-                assert_eq!(
-                    preset.surface.grain_intensity, None,
-                    "smooth preset {} should not set grain_intensity",
-                    preset.name
-                );
-                assert_eq!(preset.surface.effective_grain_intensity(), 0.0);
-            } else {
-                let grain = preset.surface.grain_intensity.unwrap_or_else(|| {
-                    panic!(
-                        "textured preset {} should specify grain_intensity",
-                        preset.name
-                    )
-                });
-                assert!(grain > 0.0 && grain <= 1.0);
-                assert!((preset.surface.effective_grain_intensity() - grain).abs() < 1e-6);
-            }
-
-            if let Some(margin) = preset.pattern.margin {
-                assert_eq!(preset.pattern.kind, PaperPatternKind::Ruled);
-                assert!(margin.offset_x > 0.0);
-                assert!(margin.opacity > 0.0 && margin.opacity <= 1.0);
-                assert!(margin.line_width >= MIN_PATTERN_LINE_WIDTH);
-            }
-        }
-
-        // Verify specific preset characteristics and cross-preset consistency.
-        let plain_white = PaperPresetId::PlainWhite.preset();
-        assert_eq!(plain_white.pattern.kind, PaperPatternKind::Plain);
-        assert_eq!(plain_white.surface.base_color, [252, 252, 252, 255]);
-
-        let ivory_plain = PaperPresetId::IvoryPlain.preset();
-        let ivory_ruled = PaperPresetId::IvoryRuled.preset();
-        assert_eq!(ivory_plain.surface, ivory_ruled.surface);
-        assert_eq!(ivory_plain.pattern.kind, PaperPatternKind::Plain);
-        assert_eq!(ivory_ruled.pattern.kind, PaperPatternKind::Ruled);
-        assert_eq!(ivory_ruled.pattern.margin, None);
-
-        let college = PaperPresetId::CollegeRuled.preset();
-        assert_eq!(college.pattern.kind, PaperPatternKind::Ruled);
-        assert!(college.pattern.spacing_y < ivory_ruled.pattern.spacing_y);
-        let college_margin = college.pattern.margin.expect("college ruled margin");
-        assert!(!college_margin.double_line);
-
-        let legal = PaperPresetId::LegalPad.preset();
-        assert_eq!(legal.pattern.kind, PaperPatternKind::Ruled);
-        let legal_margin = legal.pattern.margin.expect("legal pad margin");
-        assert!(legal_margin.double_line);
-
-        let eng = PaperPresetId::EngineeringGraph.preset();
-        assert_eq!(eng.pattern.kind, PaperPatternKind::Graph);
-        assert_eq!(eng.pattern.spacing_x, 20.0);
-        assert_eq!(eng.pattern.spacing_y, 20.0);
-
-        let cream_dot = PaperPresetId::CreamDotGrid.preset();
-        assert_eq!(cream_dot.pattern.kind, PaperPatternKind::Dot);
-
-        let iso = PaperPresetId::IsometricPaper.preset();
-        assert_eq!(iso.pattern.kind, PaperPatternKind::Isometric);
-
-        let kraft = PaperPresetId::KraftPlain.preset();
-        assert_eq!(kraft.pattern.kind, PaperPatternKind::Plain);
-        assert_eq!(kraft.surface.texture, PaperTexture::Fibrous);
-        assert_eq!(kraft.surface.base_color32(), PaperType::Kraft.bg_color());
-    }
 
     #[test]
     fn customizing_paper_config_does_not_mutate_built_in_preset() {
@@ -1185,171 +1070,7 @@ mod tests {
         assert_eq!(parsed.unit, MeasureUnit::Millimeters);
     }
 
-    #[test]
-    fn loading_legacy_documents_preserves_colors_grid_spacing_and_snapping() {
-        let cases = [
-            (
-                "Blueprint",
-                "Square",
-                48.0_f32,
-                true,
-                false,
-                "Inches",
-                PaperType::Blueprint,
-                GridType::Square,
-                PaperPatternKind::Graph,
-                MeasureUnit::Inches,
-            ),
-            (
-                "Darkroom",
-                "Isometric",
-                40.0_f32,
-                true,
-                true,
-                "Centimeters",
-                PaperType::Darkroom,
-                GridType::Isometric,
-                PaperPatternKind::Isometric,
-                MeasureUnit::Centimeters,
-            ),
-            (
-                "Kraft",
-                "None",
-                64.0_f32,
-                false,
-                false,
-                "Pixels",
-                PaperType::Kraft,
-                GridType::None,
-                PaperPatternKind::Plain,
-                MeasureUnit::Pixels,
-            ),
-            (
-                "PureWhite",
-                "Dot",
-                24.0_f32,
-                true,
-                true,
-                "Millimeters",
-                PaperType::PureWhite,
-                GridType::Dot,
-                PaperPatternKind::Dot,
-                MeasureUnit::Millimeters,
-            ),
-            (
-                "DraftingPaper",
-                "Dot",
-                32.0_f32,
-                false,
-                true,
-                "Millimeters",
-                PaperType::DraftingPaper,
-                GridType::Dot,
-                PaperPatternKind::Dot,
-                MeasureUnit::Millimeters,
-            ),
-        ];
 
-        let probe = Pos2::new(37.0, 53.0);
-
-        for (
-            paper_str,
-            grid_str,
-            spacing,
-            snap,
-            show_meas,
-            unit_str,
-            expected_paper,
-            expected_grid,
-            expected_kind,
-            expected_unit,
-        ) in cases
-        {
-            let legacy_doc_json = format!(
-                r#"{{
-                    "id": "legacy-{paper_str}-{grid_str}",
-                    "title": "Legacy {paper_str}",
-                    "camera": {{ "center": [0.0, 0.0], "zoom": 1.0 }},
-                    "settings": {{
-                        "paper": "{paper_str}",
-                        "grid": "{grid_str}",
-                        "grid_spacing": {spacing},
-                        "snap_to_grid": {snap},
-                        "show_measurements": {show_meas},
-                        "unit": "{unit_str}"
-                    }},
-                    "layers": [],
-                    "active_layer": 0,
-                    "next_id": 10
-                }}"#
-            );
-
-            let mut doc: Document =
-                serde_json::from_str(&legacy_doc_json).expect("legacy document must deserialize");
-            doc.normalize_loaded();
-
-            let s = &doc.settings;
-            assert_eq!(s.schema_version, DRAWING_SETTINGS_SCHEMA_VERSION);
-            assert_eq!(s.paper, expected_paper);
-            assert_eq!(s.grid, expected_grid);
-            assert_eq!(s.grid_spacing, spacing);
-            assert_eq!(s.snap_to_grid, snap);
-            assert_eq!(s.show_measurements, show_meas);
-            assert_eq!(s.unit, expected_unit);
-
-            // Surface and pattern retain exact original colors and spacing.
-            assert_eq!(s.paper_config.preset, None);
-            assert_eq!(
-                s.paper_config.surface.base_color32(),
-                expected_paper.bg_color()
-            );
-            assert_eq!(s.paper_config.surface.texture, PaperTexture::Smooth);
-            assert_eq!(s.paper_config.surface.grain_intensity, None);
-            assert_eq!(s.paper_config.pattern.kind, expected_kind);
-            assert_eq!(
-                s.paper_config.pattern.effective_color32(),
-                expected_paper.grid_color()
-            );
-            assert_eq!(s.paper_config.pattern.spacing_x, spacing);
-            assert_eq!(s.paper_config.pattern.spacing_y, spacing);
-            assert_eq!(s.paper_config.pattern.margin, None);
-
-            // Snapping behavior remains completely unchanged.
-            assert_eq!(
-                snap_to_grid_point(probe, s.grid, s.grid_spacing),
-                snap_to_grid_point(probe, expected_grid, spacing)
-            );
-        }
-    }
-
-    #[test]
-    fn explicit_v1_schema_and_empty_settings_migrate_safely() {
-        let explicit_v1 = r#"{
-            "schema_version": 1,
-            "paper": "Blueprint",
-            "grid": "Isometric",
-            "grid_spacing": 50.0,
-            "snap_to_grid": true,
-            "show_measurements": false,
-            "unit": "Inches"
-        }"#;
-        let migrated: DrawingSettings =
-            serde_json::from_str(explicit_v1).expect("explicit v1 should migrate");
-        assert_eq!(migrated.schema_version, DRAWING_SETTINGS_SCHEMA_VERSION);
-        assert_eq!(
-            migrated.paper_config.surface.base_color32(),
-            PaperType::Blueprint.bg_color()
-        );
-        assert_eq!(
-            migrated.paper_config.pattern.kind,
-            PaperPatternKind::Isometric
-        );
-        assert_eq!(migrated.paper_config.pattern.spacing_x, 50.0);
-
-        let empty_obj: DrawingSettings =
-            serde_json::from_str("{}").expect("empty object should fall back to defaults");
-        assert_eq!(empty_obj, DrawingSettings::default());
-    }
 
     #[test]
     fn round_trip_serialization_for_all_presets_and_migrated_docs() {
@@ -1432,44 +1153,13 @@ mod tests {
         assert!(margin.double_line);
     }
 
-    #[test]
-    fn legacy_setters_keep_paper_config_synchronized() {
-        let mut settings = DrawingSettings::default();
-        settings.set_legacy_paper(PaperType::Blueprint);
-        assert_eq!(settings.paper, PaperType::Blueprint);
-        assert_eq!(
-            settings.paper_config.surface.base_color32(),
-            PaperType::Blueprint.bg_color()
-        );
-        assert_eq!(
-            settings.paper_config.pattern.effective_color32(),
-            PaperType::Blueprint.grid_color()
-        );
-        // Existing pattern kind and spacing stay intact when only paper changes.
-        assert_eq!(settings.paper_config.pattern.kind, PaperPatternKind::Dot);
-        assert_eq!(settings.paper_config.pattern.spacing_x, 32.0);
-
-        settings.set_legacy_grid(GridType::Isometric);
-        assert_eq!(settings.grid, GridType::Isometric);
-        assert_eq!(
-            settings.paper_config.pattern.kind,
-            PaperPatternKind::Isometric
-        );
-
-        settings.set_grid_spacing(48.0);
-        assert_eq!(settings.grid_spacing, 48.0);
-        assert_eq!(settings.paper_config.pattern.spacing_x, 48.0);
-        assert_eq!(settings.paper_config.pattern.spacing_y, 48.0);
-    }
 }
 
 /// Phase 1.1 regression tests for the review findings in `docs/paper_system_phase1_review.md`.
 #[cfg(test)]
 mod phase1_1_tests {
     use super::*;
-    use crate::geometry::snap_to_grid_point;
     use crate::model::{Document, DrawingSettings, MeasureUnit};
-    use egui::Pos2;
 
     fn assert_spacing_synced(s: &DrawingSettings, expected: f32) {
         assert_eq!(s.grid_spacing, expected);
@@ -1503,21 +1193,6 @@ mod phase1_1_tests {
         assert_spacing_synced(&s, MAX_PAPER_SPACING);
     }
 
-    #[test]
-    fn f1_spacing_survives_save_load_and_preserves_snapping() {
-        let mut doc = Document::new_blank("sp", "Spacing");
-        doc.settings.set_grid_spacing(48.0);
-        doc.settings.snap_to_grid = true;
-        let json = serde_json::to_string(&doc).unwrap();
-        let mut loaded: Document = serde_json::from_str(&json).unwrap();
-        loaded.normalize_loaded();
-        assert_spacing_synced(&loaded.settings, 48.0);
-        let p = Pos2::new(37.0, 53.0);
-        assert_eq!(
-            snap_to_grid_point(p, loaded.settings.grid, loaded.settings.grid_spacing),
-            snap_to_grid_point(p, GridType::Dot, 48.0)
-        );
-    }
 
     #[test]
     fn f1_set_grid_spacing_preserves_provenance_and_other_fields() {
@@ -1571,25 +1246,6 @@ mod phase1_1_tests {
         assert!(s.legacy_mirrors_consistent());
     }
 
-    #[test]
-    fn f2_v1_migration_unchanged_and_ignores_stray_paper_config() {
-        let json = r#"{
-            "schema_version": 1,
-            "paper": "Kraft", "grid": "Square", "grid_spacing": 44.0,
-            "snap_to_grid": true, "show_measurements": true, "unit": "Pixels",
-            "paper_config": { "pattern": { "kind": "Ruled", "spacing_x": 10.0, "spacing_y": 10.0 } }
-        }"#;
-        let s: DrawingSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(s.schema_version, DRAWING_SETTINGS_SCHEMA_VERSION);
-        assert_eq!(s.paper, PaperType::Kraft);
-        assert_eq!(s.grid, GridType::Square);
-        assert_spacing_synced(&s, 44.0);
-        assert_eq!(
-            s.paper_config.surface.base_color32(),
-            PaperType::Kraft.bg_color()
-        );
-        assert!(!s.preserved_fields.contains_key("paper_config"));
-    }
 
     #[test]
     fn f2_v1_invalid_legacy_value_still_errors() {
@@ -1734,108 +1390,7 @@ mod phase1_1_tests {
 
     // ---------------- Finding 3: preset -> legacy contract ----------------
 
-    #[test]
-    fn f3_every_preset_produces_consistent_legacy_rendering_fields() {
-        let expected = [
-            (
-                PaperPresetId::PlainWhite,
-                PaperType::PureWhite,
-                GridType::None,
-                32.0,
-            ),
-            (
-                PaperPresetId::IvoryPlain,
-                PaperType::DraftingPaper,
-                GridType::None,
-                32.0,
-            ),
-            (
-                PaperPresetId::IvoryRuled,
-                PaperType::DraftingPaper,
-                GridType::None,
-                34.0,
-            ),
-            (
-                PaperPresetId::CollegeRuled,
-                PaperType::PureWhite,
-                GridType::None,
-                28.0,
-            ),
-            (
-                PaperPresetId::LegalPad,
-                PaperType::DraftingPaper,
-                GridType::None,
-                34.0,
-            ),
-            (
-                PaperPresetId::EngineeringGraph,
-                PaperType::DraftingPaper,
-                GridType::Square,
-                20.0,
-            ),
-            (
-                PaperPresetId::CreamDotGrid,
-                PaperType::DraftingPaper,
-                GridType::Dot,
-                20.0,
-            ),
-            (
-                PaperPresetId::IsometricPaper,
-                PaperType::PureWhite,
-                GridType::Isometric,
-                32.0,
-            ),
-            (
-                PaperPresetId::KraftPlain,
-                PaperType::Kraft,
-                GridType::None,
-                32.0,
-            ),
-        ];
-        for (id, paper, grid, spacing) in expected {
-            let mut s = DrawingSettings::default();
-            s.snap_to_grid = true;
-            s.apply_preset(id);
-            assert_eq!(s.paper, paper, "{id:?} legacy paper");
-            assert_eq!(s.grid, grid, "{id:?} legacy grid");
-            assert_eq!(s.grid_spacing, spacing, "{id:?} legacy spacing");
-            assert!(s.legacy_mirrors_consistent());
-            assert!(
-                !s.paper.is_dark(),
-                "{id:?} must not render on a dark legacy paper"
-            );
-            assert!(
-                s.snap_to_grid,
-                "apply_preset must not touch non-paper settings"
-            );
 
-            // Same legacy renderer/export inputs after a save/load cycle.
-            let json = serde_json::to_string(&s).unwrap();
-            let mut back: DrawingSettings = serde_json::from_str(&json).unwrap();
-            back.normalize_loaded();
-            assert_eq!(back.paper.bg_color(), s.paper.bg_color());
-            assert_eq!(back.paper.grid_color(), s.paper.grid_color());
-            assert_eq!((back.grid, back.grid_spacing), (s.grid, s.grid_spacing));
-            assert_eq!(back.paper_config.preset, Some(id));
-        }
-    }
-
-    #[test]
-    fn f3_projection_is_identity_for_all_legacy_combinations() {
-        for paper in PaperType::ALL {
-            for grid in GridType::ALL {
-                for spacing in [16.0_f32, 32.0, 47.5, 96.0] {
-                    let s = DrawingSettings::from_legacy(paper, grid, spacing);
-                    assert_eq!((s.paper, s.grid, s.grid_spacing), (paper, grid, spacing));
-                    assert_eq!(s.paper_config.surface.base_color32(), paper.bg_color());
-                    assert_eq!(
-                        s.paper_config.pattern.effective_color32(),
-                        paper.grid_color()
-                    );
-                }
-            }
-        }
-    }
 
     #[test]
     fn f3_settings_and_config_apply_preset_agree() {
@@ -1852,64 +1407,7 @@ mod phase1_1_tests {
 
     // ---------------- Finding 4: non-destructive legacy paper updates ----------------
 
-    #[test]
-    fn f4_set_legacy_paper_preserves_unrelated_settings_and_provenance() {
-        let mut s = DrawingSettings::from_preset(PaperPresetId::KraftPlain);
-        s.set_legacy_grid(GridType::Square);
-        s.set_grid_spacing(40.0);
-        s.paper_config.pattern.line_width = 1.3;
-        let before = s.paper_config;
 
-        s.set_legacy_paper(PaperType::Blueprint);
-        let after = s.paper_config;
-        assert_eq!(s.paper, PaperType::Blueprint);
-        assert_eq!(
-            after.surface.base_color32(),
-            PaperType::Blueprint.bg_color()
-        );
-        // Preset provenance, texture/grain, and all pattern fields (including color/opacity) are preserved:
-        assert_eq!(after.preset, Some(PaperPresetId::KraftPlain));
-        assert!(after.is_modified_from_preset());
-        assert_eq!(after.surface.texture, before.surface.texture);
-        assert_eq!(
-            after.surface.grain_intensity,
-            before.surface.grain_intensity
-        );
-        assert_eq!(after.pattern, before.pattern);
-        assert!(s.legacy_mirrors_consistent());
-    }
-
-    #[test]
-    fn f4_set_legacy_paper_preserves_custom_ink_and_updates_default_legacy_ink() {
-        // Default (uncustomized) legacy doc updates grid ink so dark papers remain legible.
-        let mut legacy = DrawingSettings::default();
-        legacy.paper_config.surface.texture = PaperTexture::Cotton;
-        legacy.paper_config.surface.grain_intensity = Some(0.18);
-        legacy.set_legacy_paper(PaperType::Blueprint);
-        assert_eq!(
-            legacy.paper_config.surface.base_color32(),
-            PaperType::Blueprint.bg_color()
-        );
-        assert_eq!(
-            legacy.paper_config.pattern.effective_color32(),
-            PaperType::Blueprint.grid_color()
-        );
-        assert_eq!(legacy.paper_config.surface.texture, PaperTexture::Cotton);
-        assert_eq!(legacy.paper_config.surface.grain_intensity, Some(0.18));
-
-        // Customized pattern color/opacity is NOT overwritten by a legacy paper change.
-        let mut custom = DrawingSettings::default();
-        custom.paper_config.pattern.color = [210, 60, 60, 255];
-        custom.paper_config.pattern.opacity = 0.65;
-        custom.set_legacy_paper(PaperType::Kraft);
-        assert_eq!(
-            custom.paper_config.surface.base_color32(),
-            PaperType::Kraft.bg_color()
-        );
-        assert_eq!(custom.paper_config.pattern.color, [210, 60, 60, 255]);
-        assert!((custom.paper_config.pattern.opacity - 0.65).abs() < 1e-6);
-        assert!(custom.legacy_mirrors_consistent());
-    }
 
     #[test]
     fn f4_modified_preset_is_detectable_and_resettable() {

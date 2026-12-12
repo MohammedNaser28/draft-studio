@@ -43,6 +43,7 @@ use crate::model::{
     BrushParams, Document, GridType, Layer, PressureMapping, PressureProvenance, SceneObjectRef,
     ShapeGuide, Stroke, StrokePoint, StrokeRenderCache, ToolKind, ToolSlot, UiTheme,
 };
+use crate::model_egui::*;
 use crate::shapes::{
     build_polyline_shape, build_shape_from_drag, constrain_angle_step, preserve_aspect_scale,
     ShapeGeometry, ShapeKind, ShapeToolConfig, Transform, VectorShape,

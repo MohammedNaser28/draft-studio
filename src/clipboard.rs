@@ -20,6 +20,7 @@ use crate::model::{
     BrushParams, Document, PressureMapping, PressureProvenance, SceneObjectRef, Stroke,
     StrokePoint, StrokeRenderCache, ToolKind,
 };
+use crate::model_egui::*;
 use crate::shapes::{regular_polygon_vertices, ShapeGeometry, ShapeStyle, Transform, VectorShape};
 use egui::{Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
