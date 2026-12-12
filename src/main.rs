@@ -22,6 +22,7 @@ mod palette;
 mod paper;
 mod paper_surface;
 mod pressure;
+mod perf_fixtures;
 mod shapes;
 mod starter;
 mod telemetry;
