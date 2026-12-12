@@ -1,4 +1,4 @@
-use crate::brush::build_live_brush_preview_stroke;
+use crate::brush_preview::build_live_brush_preview_stroke;
 use crate::canvas::{draw_shape, draw_stroke};
 use crate::input::{TabletDeviceInfo, TabletStatus};
 use crate::model::{

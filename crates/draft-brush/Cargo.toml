@@ -1,0 +1,10 @@
+[package]
+name = "draft-brush"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Brush engine for Draft Studio: pressure response, stroke tessellation, eraser (headless mesh generation)"
+
+[dependencies]
+draft-core = { path = "../draft-core" }
+egui = { version = "0.31", default-features = false }

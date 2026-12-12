@@ -6,21 +6,32 @@
 //! `FilledStroke`) produces distinct, zoom-consistent vector geometry while avoiding
 //! per-frame tessellation or allocations during pan/zoom/redraw.
 
-use crate::geometry::{
-    build_stroke_geometry, dist_point_to_segment, interpolate_point,
-    is_intentional_sharp_corner_pts, point_in_polygon, polyline_arc_len, segment_capsule_interval,
-    stroke_bounds,
-};
-use crate::model::{
-    BrushParams, PressureMapping, PressureProvenance, Stroke, StrokeMeshVertex, StrokePoint,
-    StrokeRenderCache, ToolKind, ToolSlot,
-};
-use crate::model_egui::*;
 use crate::pressure::{
     evaluate_sample_response, smooth_pressure_channel, smooth_pressure_channel_causal_seeded,
     tilt_magnitude_and_angle,
 };
+use draft_core::geometry::{
+    build_stroke_geometry, dist_point_to_segment, interpolate_point,
+    is_intentional_sharp_corner_pts, point_in_polygon, polyline_arc_len, segment_capsule_interval,
+    stroke_bounds,
+};
+use draft_core::model::{
+    BrushParams, PressureMapping, PressureProvenance, Stroke, StrokeMeshVertex, StrokePoint,
+    StrokeRenderCache, ToolKind, ToolSlot,
+};
 use egui::{Pos2, Rect, Vec2};
+
+/// Crate-local `StrokePoint` → `Pos2` conversion (mirrors the app-side
+/// `StrokePointEguiExt` in `model_egui`, kept local so this crate does not
+/// depend on application modules).
+trait StrokePointPosExt {
+    fn pos(&self) -> Pos2;
+}
+impl StrokePointPosExt for StrokePoint {
+    fn pos(&self) -> Pos2 {
+        Pos2::new(self.x, self.y)
+    }
+}
 use std::f32::consts::{PI, TAU};
 
 /// Maximum spine points after gap-filling resampling (keeps memory & frame time bounded).
@@ -270,7 +281,11 @@ pub fn erase_stroke_with_capsule_ex(
     // Fast AABB rejection
     if let Some(bounds) = stroke_bounds(stroke) {
         let cap_bounds = Rect::from_two_pos(cap_a, cap_b).expand(eff_r + stroke.width * 0.5 + 1.0);
-        if !bounds.intersects(cap_bounds) {
+        if bounds[0] > cap_bounds.max.x
+            || cap_bounds.min.x > bounds[2]
+            || bounds[1] > cap_bounds.max.y
+            || cap_bounds.min.y > bounds[3]
+        {
             return None;
         }
     } else {
@@ -278,22 +293,34 @@ pub fn erase_stroke_with_capsule_ex(
     }
 
     // Closed FilledStroke: erase whole fill when capsule touches edge or interior
-    if stroke.tool == crate::model::ToolKind::FilledStroke {
+    if stroke.tool == draft_core::model::ToolKind::FilledStroke {
         let rpts = stroke.render_points();
-        let mut hit = point_in_polygon(cap_a, rpts) || point_in_polygon(cap_b, rpts);
+        let mut hit = point_in_polygon([cap_a.x, cap_a.y], rpts)
+            || point_in_polygon([cap_b.x, cap_b.y], rpts);
         if !hit {
             for w in rpts.windows(2) {
-                if segment_capsule_interval(w[0].pos(), w[1].pos(), cap_a, cap_b, eff_r).is_some() {
+                if segment_capsule_interval(
+                    [w[0].x, w[0].y],
+                    [w[1].x, w[1].y],
+                    [cap_a.x, cap_a.y],
+                    [cap_b.x, cap_b.y],
+                    eff_r,
+                )
+                .is_some()
+                {
                     hit = true;
                     break;
                 }
             }
             if !hit && rpts.len() >= 3 {
                 if segment_capsule_interval(
-                    rpts.last().unwrap().pos(),
-                    rpts[0].pos(),
-                    cap_a,
-                    cap_b,
+                    {
+                        let q = rpts.last().unwrap();
+                        [q.x, q.y]
+                    },
+                    [rpts[0].x, rpts[0].y],
+                    [cap_a.x, cap_a.y],
+                    [cap_b.x, cap_b.y],
                     eff_r,
                 )
                 .is_some()
@@ -307,7 +334,11 @@ pub fn erase_stroke_with_capsule_ex(
 
     // Single-point dot stroke
     if stroke.points.len() == 1 {
-        let d = dist_point_to_segment(stroke.points[0].pos(), cap_a, cap_b);
+        let d = dist_point_to_segment(
+            [stroke.points[0].x, stroke.points[0].y],
+            [cap_a.x, cap_a.y],
+            [cap_b.x, cap_b.y],
+        );
         return if d <= safe_r + stroke.width * 0.5 {
             Some(Vec::new())
         } else {
@@ -328,7 +359,15 @@ pub fn erase_stroke_with_capsule_ex(
     // the capsule but no segment actually intersects!
     let mut any_seg_hit = false;
     for w in source_pts.windows(2) {
-        if segment_capsule_interval(w[0].pos(), w[1].pos(), cap_a, cap_b, eff_r).is_some() {
+        if segment_capsule_interval(
+            [w[0].x, w[0].y],
+            [w[1].x, w[1].y],
+            [cap_a.x, cap_a.y],
+            [cap_b.x, cap_b.y],
+            eff_r,
+        )
+        .is_some()
+        {
             any_seg_hit = true;
             break;
         }
@@ -343,7 +382,13 @@ pub fn erase_stroke_with_capsule_ex(
     for w in source_pts.windows(2) {
         let p0 = w[0];
         let p1 = w[1];
-        if let Some((t0, t1)) = segment_capsule_interval(p0.pos(), p1.pos(), cap_a, cap_b, eff_r) {
+        if let Some((t0, t1)) = segment_capsule_interval(
+            [p0.x, p0.y],
+            [p1.x, p1.y],
+            [cap_a.x, cap_a.y],
+            [cap_b.x, cap_b.y],
+            eff_r,
+        ) {
             if t0 > 1e-4 {
                 if current.is_empty() {
                     current.push(p0);
@@ -396,7 +441,7 @@ pub fn erase_stroke_with_capsule_ex(
             input_provenance: stroke.input_provenance,
             points: pts,
             smoothed: Vec::new(),
-            render_cache: crate::model::StrokeRenderCache::default(),
+            render_cache: draft_core::model::StrokeRenderCache::default(),
         };
         build_stroke_geometry(
             &frag.points,
@@ -3562,60 +3607,10 @@ fn hash_01(mut x: u64) -> f32 {
     ((x >> 40) as f32) / ((1u32 << 24) as f32)
 }
 
-/// Build a deterministic live preview stroke inside `preview_rect` using a `ToolSlot`'s exact
-/// settings, showcasing a smooth S-wave with gentle-to-firm-to-gentle hardware pressure ramp.
-pub fn build_live_brush_preview_stroke(slot: &ToolSlot, preview_rect: Rect) -> Stroke {
-    let steps = 28usize;
-    let pad_x = 14.0_f32;
-    let x0 = preview_rect.min.x + pad_x;
-    let x1 = (preview_rect.max.x - pad_x).max(x0 + 20.0);
-    let cy = preview_rect.center().y;
-    let amp = (preview_rect.height() * 0.24).clamp(4.0, 14.0);
-
-    let mut points = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let x = x0 + (x1 - x0) * t;
-        let y = cy - (t * TAU).sin() * amp;
-        // Smooth pressure envelope: light entry -> full peak -> tapered exit
-        let env = (t * PI).sin().powf(0.85);
-        let p = (0.08 + 0.92 * env).clamp(0.0, 1.0);
-        let pt = if slot.kind.supports_pressure_dynamics() {
-            StrokePoint::from_hardware(x, y, p, None, None, (t * 240.0) as u32)
-        } else {
-            StrokePoint::from_mouse(x, y, (t * 240.0) as u32)
-        };
-        points.push(pt);
-    }
-
-    let preview_width = slot.width.min((preview_rect.height() * 0.42).max(4.0));
-    let mut stroke = Stroke {
-        id: 0x5052_4556,
-        tool: slot.kind,
-        color: slot.color,
-        width: preview_width,
-        opacity: slot.opacity,
-        smoothing: 0.0,
-        stabilization: 0.0,
-        pressure_mapping: slot.pressure_mapping,
-        brush_params: slot.brush_params,
-        input_provenance: if slot.kind.supports_pressure_dynamics() {
-            PressureProvenance::Hardware
-        } else {
-            PressureProvenance::MouseDefault
-        },
-        points,
-        smoothed: Vec::new(),
-        render_cache: StrokeRenderCache::default(),
-    };
-    rebuild_stroke_render_cache(&mut stroke);
-    stroke
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::PressureCurvePreset;
+    use draft_core::model::PressureCurvePreset;
 
     fn make_pressure_ramp_points(count: usize, dx: f32) -> Vec<StrokePoint> {
         (0..count)
@@ -3849,7 +3844,7 @@ mod tests {
             .map(|i| StrokePoint::from_mouse(i as f32 * 10.0, 0.0, i * 10))
             .collect();
         let mut mapping = PressureMapping::for_tool(ToolKind::Pen);
-        mapping.curve = crate::model::PressureCurve::from_preset(PressureCurvePreset::Firm);
+        mapping.curve = draft_core::model::PressureCurve::from_preset(PressureCurvePreset::Firm);
         let params = BrushParams::for_tool(ToolKind::Pen);
         let mut cache = StrokeRenderCache::default();
 
@@ -3946,75 +3941,6 @@ mod tests {
         assert!(!cache.vertices.is_empty());
     }
 
-    #[test]
-    fn benchmark_stroke_engine_latency_and_throughput() {
-        use std::time::Instant;
-
-        // 1) High-frequency 500-sample stroke full pipeline benchmark across all dynamic brushes
-        let raw_500 = make_pressure_ramp_points(500, 3.0);
-        let mut cache = StrokeRenderCache::default();
-        let t0 = Instant::now();
-        for tool in [
-            ToolKind::Pen,
-            ToolKind::FountainPen,
-            ToolKind::Pencil,
-            ToolKind::Marker,
-            ToolKind::Airbrush,
-        ] {
-            let tb = Instant::now();
-            build_stroke_render_cache(
-                tool,
-                &raw_500,
-                10.0,
-                0.85,
-                &PressureMapping::for_tool(tool),
-                &BrushParams::for_tool(tool),
-                123,
-                &mut cache,
-            );
-            let us = tb.elapsed().as_secs_f64() * 1000.0;
-            eprintln!(
-                "[bench] {tool:?} (500 raw pts -> {} verts, {} tris): {:.3} ms",
-                cache.vertices.len(),
-                cache.indices.len() / 3,
-                us
-            );
-            assert!(cache.valid && !cache.vertices.is_empty());
-        }
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        eprintln!("[bench] total 5x 500-pt brush builds: {:.3} ms", elapsed_ms);
-
-        // 2) Full handwriting verification document: build + per-frame world-to-screen AA transform
-        let hw_doc = crate::starter::handwriting_verification_doc(1.0, [0.0, 0.0]);
-        let mut total_verts = 0usize;
-        let mut total_tris = 0usize;
-        let t_xform = Instant::now();
-        let center = Pos2::new(680.0, 430.0);
-        let mut checksum = 0.0_f32;
-        for layer in &hw_doc.layers {
-            for s in &layer.strokes {
-                total_verts += s.render_cache.vertices.len();
-                total_tris += s.render_cache.indices.len() / 3;
-                for v in &s.render_cache.vertices {
-                    let (sp, cov) = crate::canvas::transform_stroke_vertex_to_screen(
-                        v, 0.0, 0.0, 1.0, center, 1.0,
-                    );
-                    checksum += sp.x * 1e-4 + cov;
-                }
-            }
-        }
-        let xform_ms = t_xform.elapsed().as_secs_f64() * 1000.0;
-        eprintln!(
-            "[bench] handwriting doc per-frame AA transform ({total_verts} verts, {total_tris} tris): {xform_ms:.3} ms (chk={checksum:.1})"
-        );
-        assert!(checksum.is_finite());
-
-        // Even in unoptimized debug builds, 5x 500-sample full brush builds must stay well under 250ms
-        assert!(
-            elapsed_ms < 250.0,
-            "stroke engine too slow in debug build: {elapsed_ms:.2} ms"
-        );
-    }
 
     #[test]
     fn centripetal_catmull_rom_avoids_overshoot_on_unequal_spacing() {
@@ -4137,54 +4063,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn screen_space_aa_is_zoom_and_dpi_invariant_with_subpixel_continuity() {
-        let hw = 0.75_f32; // 1.5-world-unit thin handwriting pen
-        let inner_l = StrokeMeshVertex::edge([0.0, hw], [0.0, 1.0], -0.5, hw, 1.0);
-        let outer_l = StrokeMeshVertex::edge([0.0, hw], [0.0, 1.0], 0.5, hw, 0.0);
-        let inner_r = StrokeMeshVertex::edge([0.0, -hw], [0.0, -1.0], -0.5, hw, 1.0);
-        let center = Pos2::ZERO;
-
-        let expected_fringe = 2.0 * crate::canvas::AA_HALF_PHYS_PX;
-        // 1) Normal & zoomed-in: AA fringe width is ALWAYS 2 * AA_HALF_PHYS_PX physical pixels
-        for &ppp in &[1.0_f32, 1.25_f32, 1.5_f32, 2.0_f32] {
-            for &zoom in &[1.0_f32, 1.33_f32, 3.2_f32, 8.0_f32] {
-                let (p_il, cov_il) = crate::canvas::transform_stroke_vertex_to_screen(
-                    &inner_l, 0.0, 0.0, zoom, center, ppp,
-                );
-                let (p_ol, _) = crate::canvas::transform_stroke_vertex_to_screen(
-                    &outer_l, 0.0, 0.0, zoom, center, ppp,
-                );
-                let fringe_phys = (p_ol.y - p_il.y) * ppp;
-                assert!(
-                    (fringe_phys - expected_fringe).abs() < 1e-3,
-                    "expected {expected_fringe} physical-pixel AA fringe at zoom={zoom}, ppp={ppp}, got {fringe_phys}"
-                );
-                assert!((cov_il - 1.0).abs() < 1e-4);
-            }
-        }
-
-        // 2) Zoomed-out thin stroke (zoom = 0.55, screen_hw = 0.4125 < aa_half):
-        //    inner_L and inner_R must meet cleanly at centerline (zero crossing!) with attenuated coverage
-        let (p_il, cov_l) =
-            crate::canvas::transform_stroke_vertex_to_screen(&inner_l, 0.0, 0.0, 0.55, center, 1.0);
-        let (p_ir, cov_r) =
-            crate::canvas::transform_stroke_vertex_to_screen(&inner_r, 0.0, 0.0, 0.55, center, 1.0);
-        let (p_ol, _) =
-            crate::canvas::transform_stroke_vertex_to_screen(&outer_l, 0.0, 0.0, 0.55, center, 1.0);
-        assert!(
-            p_il.y >= p_ir.y - 1e-4,
-            "sub-pixel inner edges crossed over!"
-        );
-        assert!(p_il.y.abs() < 1e-4 && p_ir.y.abs() < 1e-4);
-        assert!((p_ol.y - expected_fringe).abs() < 1e-3);
-        assert!(cov_l > 0.5 && cov_l < 0.9 && (cov_l - cov_r).abs() < 1e-5);
-    }
 
     #[test]
     fn incremental_active_mesh_builder_matches_full_on_finish_and_benchmarks_speedup() {
         use crate::brush::refresh_stroke_cache;
-        use crate::geometry::ActiveStrokeGeometry;
+        use draft_core::geometry::ActiveStrokeGeometry;
         use std::time::Instant;
 
         let raw = make_pressure_ramp_points(260, 4.0);
@@ -4352,128 +4235,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn large_document_3000_strokes_memory_grid_and_fallback_benchmark() {
-        use crate::canvas::build_grid_mesh;
-        use crate::gpu_canvas::GpuStrokeVertex;
-        use crate::model::{Camera, Document, Layer};
-        use std::time::Instant;
-
-        let mut doc = Document::new_blank("bench-3k", "Large Document 3000 Strokes");
-        doc.layers.clear();
-        let mut layer = Layer::new(1, "Dense Handwriting");
-        let mut total_verts = 0usize;
-        let mut total_tris = 0usize;
-
-        let t_build = Instant::now();
-        for s_idx in 0..3000u64 {
-            let row = (s_idx / 50) as f32;
-            let col = (s_idx % 50) as f32;
-            let ox = -1800.0 + col * 72.0;
-            let oy = -1800.0 + row * 60.0;
-            let pts: Vec<StrokePoint> = (0..12)
-                .map(|i| {
-                    let t = i as f32 / 11.0;
-                    StrokePoint::from_hardware(
-                        ox + t * 56.0,
-                        oy + (t * TAU).sin() * 14.0,
-                        0.3 + 0.65 * (t * PI).sin(),
-                        None,
-                        None,
-                        i as u32 * 8,
-                    )
-                })
-                .collect();
-            let tool = match s_idx % 4 {
-                0 => ToolKind::Pen,
-                1 => ToolKind::FountainPen,
-                2 => ToolKind::WirePen,
-                _ => ToolKind::Marker,
-            };
-            let mut st = Stroke {
-                id: s_idx + 1,
-                tool,
-                color: [28, 34, 42, 255],
-                width: 2.6,
-                opacity: 1.0,
-                smoothing: 0.2,
-                stabilization: 0.0,
-                pressure_mapping: PressureMapping::for_tool(tool),
-                brush_params: BrushParams::for_tool(tool),
-                input_provenance: PressureProvenance::Hardware,
-                points: pts,
-                smoothed: Vec::new(),
-                render_cache: StrokeRenderCache::default(),
-            };
-            crate::brush::refresh_stroke_cache(&mut st);
-            total_verts += st.render_cache.vertices.len();
-            total_tris += st.render_cache.indices.len() / 3;
-            layer.strokes.push(st);
-        }
-        let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
-        doc.layers.push(layer);
-
-        let gpu_vbo_mb =
-            (total_verts * std::mem::size_of::<GpuStrokeVertex>()) as f64 / (1024.0 * 1024.0);
-        let gpu_ebo_mb = (total_tris * 3 * std::mem::size_of::<u32>()) as f64 / (1024.0 * 1024.0);
-
-        // Benchmark batched grid mesh build (1360x860 Dot grid -> 1 mesh vs ~1,160 circles)
-        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
-        let t_grid = Instant::now();
-        let grid_mesh = build_grid_mesh(vp, &doc, 1.0);
-        let grid_ms = t_grid.elapsed().as_secs_f64() * 1000.0;
-        assert!(!grid_mesh.indices.is_empty());
-
-        // Benchmark CPU batched fallback transform on zoomed-in viewport (only visible strokes!)
-        let cam = Camera {
-            center: [0.0, 0.0],
-            zoom: 1.5,
-        };
-        let mut batched = egui::Mesh::default();
-        let pad_world = 48.0 / cam.zoom;
-        let world_view = Rect::from_center_size(
-            Pos2::ZERO,
-            Vec2::new(
-                vp.width() / cam.zoom + pad_world * 2.0,
-                vp.height() / cam.zoom + pad_world * 2.0,
-            ),
-        );
-        let mut vis_count = 0usize;
-        let t_batch = Instant::now();
-        for st in &doc.layers[0].strokes {
-            if let Some(b) = st.render_cache.bounds {
-                if !world_view.intersects(Rect::from_min_max(
-                    Pos2::new(b[0], b[1]),
-                    Pos2::new(b[2], b[3]),
-                )) {
-                    continue;
-                }
-            }
-            vis_count += 1;
-            crate::canvas::append_cached_stroke_mesh_into(
-                &mut batched,
-                &st.render_cache,
-                st.color,
-                st.opacity,
-                &cam,
-                vp,
-                1.0,
-            );
-        }
-        let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
-
-        eprintln!(
-            "[bench-3k] 3000 strokes -> {total_verts} verts, {total_tris} tris | GPU VBO={gpu_vbo_mb:.2} MB, EBO={gpu_ebo_mb:.2} MB | build={build_ms:.1} ms | grid_mesh({} tris)={grid_ms:.3} ms | cpu_fallback_batch({vis_count} vis strokes -> 1 mesh)={batch_ms:.3} ms",
-            grid_mesh.indices.len() / 3
-        );
-        assert!(vis_count > 50 && vis_count < 300);
-        assert!(!batched.indices.is_empty());
-    }
 
     #[test]
     fn active_mesh_builder_handles_all_brushes_sharp_seams_loops_and_midstroke_zoom() {
         use crate::brush::refresh_stroke_cache;
-        use crate::geometry::ActiveStrokeGeometry;
+        use draft_core::geometry::ActiveStrokeGeometry;
 
         // Construct a stroke containing loops, pressure ramps, AND sharp 90° corners near
         // 16-station boundaries to stress seam freezing, causal pressure seeding, and joins.
@@ -4589,7 +4355,7 @@ mod tests {
     #[test]
     fn pencil_incremental_active_mesh_builder_uses_incremental_fast_path_and_matches_full() {
         use crate::brush::refresh_stroke_cache;
-        use crate::geometry::ActiveStrokeGeometry;
+        use draft_core::geometry::ActiveStrokeGeometry;
 
         let mut pts = Vec::with_capacity(240);
         for i in 0..240usize {
@@ -4881,7 +4647,7 @@ mod tests {
     #[test]
     fn airbrush_is_independent_of_input_event_frequency_and_supports_incremental() {
         use crate::brush::refresh_stroke_cache;
-        use crate::geometry::ActiveStrokeGeometry;
+        use draft_core::geometry::ActiveStrokeGeometry;
 
         let make_stream = |count: usize| -> Vec<StrokePoint> {
             (0..count)
@@ -5042,7 +4808,7 @@ mod tests {
 
     #[test]
     fn benchmark_all_six_brushes_canonical_vs_live_incremental() {
-        use crate::geometry::ActiveStrokeGeometry;
+        use draft_core::geometry::ActiveStrokeGeometry;
         use std::time::Instant;
 
         let raw: Vec<StrokePoint> = (0..400usize)

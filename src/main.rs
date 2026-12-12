@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod brush;
+mod brush_preview;
 mod canvas;
 mod clipboard;
 #[cfg(target_os = "linux")]
@@ -22,7 +22,6 @@ mod math_poc;
 mod model_egui;
 mod palette;
 mod paper_surface;
-mod pressure;
 mod perf_fixtures;
 mod shapes;
 mod starter;
@@ -35,6 +34,7 @@ mod update_install;
 
 // Core domain types live in `draft-core`; re-exported to preserve `crate::model` etc. paths.
 pub use draft_core::{image_data, model, paper, shape_data, transform, typography};
+pub use draft_brush::{brush, pressure};
 
 use app::{DraftStudioApp, ShowcasePreset};
 use std::path::PathBuf;

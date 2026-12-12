@@ -7,6 +7,7 @@
 
 #![allow(unused_imports)]
 
+use crate::brush::*;
 use crate::geometry::snap_to_grid_point;
 use crate::model::*;
 use crate::model_egui::*;
@@ -14,6 +15,7 @@ use crate::paper::*;
 use crate::shapes::VectorShape;
 use egui::{Pos2, Rect, Vec2};
 use std::collections::HashSet;
+use std::f32::consts::{PI, TAU};
 
 fn assert_spacing_synced(s: &DrawingSettings, expected: f32) {
     assert_eq!(s.grid_spacing, expected);
@@ -760,4 +762,251 @@ fn f4_set_legacy_paper_preserves_custom_ink_and_updates_default_legacy_ink() {
     assert_eq!(custom.paper_config.pattern.color, [210, 60, 60, 255]);
     assert!((custom.paper_config.pattern.opacity - 0.65).abs() < 1e-6);
     assert!(custom.legacy_mirrors_consistent());
+}
+
+fn make_pressure_ramp_points(count: usize, dx: f32) -> Vec<StrokePoint> {
+    (0..count)
+        .map(|i| {
+            let t = i as f32 / (count - 1).max(1) as f32;
+            StrokePoint::from_hardware(
+                i as f32 * dx,
+                (t * PI).sin() * 12.0,
+                0.05 + 0.95 * t,
+                None,
+                None,
+                i as u32 * 8,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn benchmark_stroke_engine_latency_and_throughput() {
+    use std::time::Instant;
+
+    // 1) High-frequency 500-sample stroke full pipeline benchmark across all dynamic brushes
+    let raw_500 = make_pressure_ramp_points(500, 3.0);
+    let mut cache = StrokeRenderCache::default();
+    let t0 = Instant::now();
+    for tool in [
+        ToolKind::Pen,
+        ToolKind::FountainPen,
+        ToolKind::Pencil,
+        ToolKind::Marker,
+        ToolKind::Airbrush,
+    ] {
+        let tb = Instant::now();
+        build_stroke_render_cache(
+            tool,
+            &raw_500,
+            10.0,
+            0.85,
+            &PressureMapping::for_tool(tool),
+            &BrushParams::for_tool(tool),
+            123,
+            &mut cache,
+        );
+        let us = tb.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[bench] {tool:?} (500 raw pts -> {} verts, {} tris): {:.3} ms",
+            cache.vertices.len(),
+            cache.indices.len() / 3,
+            us
+        );
+        assert!(cache.valid && !cache.vertices.is_empty());
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("[bench] total 5x 500-pt brush builds: {:.3} ms", elapsed_ms);
+
+    // 2) Full handwriting verification document: build + per-frame world-to-screen AA transform
+    let hw_doc = crate::starter::handwriting_verification_doc(1.0, [0.0, 0.0]);
+    let mut total_verts = 0usize;
+    let mut total_tris = 0usize;
+    let t_xform = Instant::now();
+    let center = Pos2::new(680.0, 430.0);
+    let mut checksum = 0.0_f32;
+    for layer in &hw_doc.layers {
+        for s in &layer.strokes {
+            total_verts += s.render_cache.vertices.len();
+            total_tris += s.render_cache.indices.len() / 3;
+            for v in &s.render_cache.vertices {
+                let (sp, cov) =
+                    crate::canvas::transform_stroke_vertex_to_screen(v, 0.0, 0.0, 1.0, center, 1.0);
+                checksum += sp.x * 1e-4 + cov;
+            }
+        }
+    }
+    let xform_ms = t_xform.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+            "[bench] handwriting doc per-frame AA transform ({total_verts} verts, {total_tris} tris): {xform_ms:.3} ms (chk={checksum:.1})"
+        );
+    assert!(checksum.is_finite());
+
+    // Even in unoptimized debug builds, 5x 500-sample full brush builds must stay well under 250ms
+    assert!(
+        elapsed_ms < 250.0,
+        "stroke engine too slow in debug build: {elapsed_ms:.2} ms"
+    );
+}
+
+#[test]
+fn screen_space_aa_is_zoom_and_dpi_invariant_with_subpixel_continuity() {
+    let hw = 0.75_f32; // 1.5-world-unit thin handwriting pen
+    let inner_l = StrokeMeshVertex::edge([0.0, hw], [0.0, 1.0], -0.5, hw, 1.0);
+    let outer_l = StrokeMeshVertex::edge([0.0, hw], [0.0, 1.0], 0.5, hw, 0.0);
+    let inner_r = StrokeMeshVertex::edge([0.0, -hw], [0.0, -1.0], -0.5, hw, 1.0);
+    let center = Pos2::ZERO;
+
+    let expected_fringe = 2.0 * crate::canvas::AA_HALF_PHYS_PX;
+    // 1) Normal & zoomed-in: AA fringe width is ALWAYS 2 * AA_HALF_PHYS_PX physical pixels
+    for &ppp in &[1.0_f32, 1.25_f32, 1.5_f32, 2.0_f32] {
+        for &zoom in &[1.0_f32, 1.33_f32, 3.2_f32, 8.0_f32] {
+            let (p_il, cov_il) = crate::canvas::transform_stroke_vertex_to_screen(
+                &inner_l, 0.0, 0.0, zoom, center, ppp,
+            );
+            let (p_ol, _) = crate::canvas::transform_stroke_vertex_to_screen(
+                &outer_l, 0.0, 0.0, zoom, center, ppp,
+            );
+            let fringe_phys = (p_ol.y - p_il.y) * ppp;
+            assert!(
+                    (fringe_phys - expected_fringe).abs() < 1e-3,
+                    "expected {expected_fringe} physical-pixel AA fringe at zoom={zoom}, ppp={ppp}, got {fringe_phys}"
+                );
+            assert!((cov_il - 1.0).abs() < 1e-4);
+        }
+    }
+
+    // 2) Zoomed-out thin stroke (zoom = 0.55, screen_hw = 0.4125 < aa_half):
+    //    inner_L and inner_R must meet cleanly at centerline (zero crossing!) with attenuated coverage
+    let (p_il, cov_l) =
+        crate::canvas::transform_stroke_vertex_to_screen(&inner_l, 0.0, 0.0, 0.55, center, 1.0);
+    let (p_ir, cov_r) =
+        crate::canvas::transform_stroke_vertex_to_screen(&inner_r, 0.0, 0.0, 0.55, center, 1.0);
+    let (p_ol, _) =
+        crate::canvas::transform_stroke_vertex_to_screen(&outer_l, 0.0, 0.0, 0.55, center, 1.0);
+    assert!(
+        p_il.y >= p_ir.y - 1e-4,
+        "sub-pixel inner edges crossed over!"
+    );
+    assert!(p_il.y.abs() < 1e-4 && p_ir.y.abs() < 1e-4);
+    assert!((p_ol.y - expected_fringe).abs() < 1e-3);
+    assert!(cov_l > 0.5 && cov_l < 0.9 && (cov_l - cov_r).abs() < 1e-5);
+}
+
+#[test]
+fn large_document_3000_strokes_memory_grid_and_fallback_benchmark() {
+    use crate::canvas::build_grid_mesh;
+    use crate::gpu_canvas::GpuStrokeVertex;
+    use crate::model::{Camera, Document, Layer};
+    use std::time::Instant;
+
+    let mut doc = Document::new_blank("bench-3k", "Large Document 3000 Strokes");
+    doc.layers.clear();
+    let mut layer = Layer::new(1, "Dense Handwriting");
+    let mut total_verts = 0usize;
+    let mut total_tris = 0usize;
+
+    let t_build = Instant::now();
+    for s_idx in 0..3000u64 {
+        let row = (s_idx / 50) as f32;
+        let col = (s_idx % 50) as f32;
+        let ox = -1800.0 + col * 72.0;
+        let oy = -1800.0 + row * 60.0;
+        let pts: Vec<StrokePoint> = (0..12)
+            .map(|i| {
+                let t = i as f32 / 11.0;
+                StrokePoint::from_hardware(
+                    ox + t * 56.0,
+                    oy + (t * TAU).sin() * 14.0,
+                    0.3 + 0.65 * (t * PI).sin(),
+                    None,
+                    None,
+                    i as u32 * 8,
+                )
+            })
+            .collect();
+        let tool = match s_idx % 4 {
+            0 => ToolKind::Pen,
+            1 => ToolKind::FountainPen,
+            2 => ToolKind::WirePen,
+            _ => ToolKind::Marker,
+        };
+        let mut st = Stroke {
+            id: s_idx + 1,
+            tool,
+            color: [28, 34, 42, 255],
+            width: 2.6,
+            opacity: 1.0,
+            smoothing: 0.2,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(tool),
+            brush_params: BrushParams::for_tool(tool),
+            input_provenance: PressureProvenance::Hardware,
+            points: pts,
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        crate::brush::refresh_stroke_cache(&mut st);
+        total_verts += st.render_cache.vertices.len();
+        total_tris += st.render_cache.indices.len() / 3;
+        layer.strokes.push(st);
+    }
+    let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+    doc.layers.push(layer);
+
+    let gpu_vbo_mb =
+        (total_verts * std::mem::size_of::<GpuStrokeVertex>()) as f64 / (1024.0 * 1024.0);
+    let gpu_ebo_mb = (total_tris * 3 * std::mem::size_of::<u32>()) as f64 / (1024.0 * 1024.0);
+
+    // Benchmark batched grid mesh build (1360x860 Dot grid -> 1 mesh vs ~1,160 circles)
+    let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+    let t_grid = Instant::now();
+    let grid_mesh = build_grid_mesh(vp, &doc, 1.0);
+    let grid_ms = t_grid.elapsed().as_secs_f64() * 1000.0;
+    assert!(!grid_mesh.indices.is_empty());
+
+    // Benchmark CPU batched fallback transform on zoomed-in viewport (only visible strokes!)
+    let cam = Camera {
+        center: [0.0, 0.0],
+        zoom: 1.5,
+    };
+    let mut batched = egui::Mesh::default();
+    let pad_world = 48.0 / cam.zoom;
+    let world_view = Rect::from_center_size(
+        Pos2::ZERO,
+        Vec2::new(
+            vp.width() / cam.zoom + pad_world * 2.0,
+            vp.height() / cam.zoom + pad_world * 2.0,
+        ),
+    );
+    let mut vis_count = 0usize;
+    let t_batch = Instant::now();
+    for st in &doc.layers[0].strokes {
+        if let Some(b) = st.render_cache.bounds {
+            if !world_view.intersects(Rect::from_min_max(
+                Pos2::new(b[0], b[1]),
+                Pos2::new(b[2], b[3]),
+            )) {
+                continue;
+            }
+        }
+        vis_count += 1;
+        crate::canvas::append_cached_stroke_mesh_into(
+            &mut batched,
+            &st.render_cache,
+            st.color,
+            st.opacity,
+            &cam,
+            vp,
+            1.0,
+        );
+    }
+    let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+            "[bench-3k] 3000 strokes -> {total_verts} verts, {total_tris} tris | GPU VBO={gpu_vbo_mb:.2} MB, EBO={gpu_ebo_mb:.2} MB | build={build_ms:.1} ms | grid_mesh({} tris)={grid_ms:.3} ms | cpu_fallback_batch({vis_count} vis strokes -> 1 mesh)={batch_ms:.3} ms",
+            grid_mesh.indices.len() / 3
+        );
+    assert!(vis_count > 50 && vis_count < 300);
+    assert!(!batched.indices.is_empty());
 }

@@ -1,4 +1,4 @@
-use crate::model::{
+use draft_core::model::{
     sanitize_pressure, sanitize_tilt_deg, PressureCurve, PressureMapping, PressureProvenance,
     StrokePoint,
 };
@@ -425,7 +425,7 @@ pub fn tilt_magnitude_and_angle(tilt_x_deg: f32, tilt_y_deg: f32) -> (f32, f32) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{PressureCurvePreset, ToolKind};
+    use draft_core::model::{PressureCurvePreset, ToolKind};
 
     #[test]
     fn linear_curve_is_identity() {
