@@ -116,6 +116,18 @@ impl DraftStudioApp {
                     valid.insert(r);
                 }
             }
+            for t in &layer.texts {
+                let r = SceneObjectRef::Text(t.id);
+                if self.selected_objects.contains(&r) {
+                    valid.insert(r);
+                }
+            }
+            for m in &layer.maths {
+                let r = SceneObjectRef::Math(m.id);
+                if self.selected_objects.contains(&r) {
+                    valid.insert(r);
+                }
+            }
         }
         self.selected_objects = valid;
         self.sync_selected_vertex();
@@ -203,6 +215,10 @@ impl DraftStudioApp {
             }) || layer.images.iter().any(|im| {
                 self.selected_objects
                     .contains(&SceneObjectRef::Image(im.id))
+            }) || layer.texts.iter().any(|t| {
+                self.selected_objects.contains(&SceneObjectRef::Text(t.id))
+            }) || layer.maths.iter().any(|m| {
+                self.selected_objects.contains(&SceneObjectRef::Math(m.id))
             });
             if has_any {
                 affected.push(li);
@@ -1039,10 +1055,45 @@ impl DraftStudioApp {
         self.selected_vertex = None;
     }
 
+    /// True when at least one selected object lives on an unlocked layer.
+    /// Shared by the selection transform ops so they can skip pushing an
+    /// undo snapshot for operations that cannot change anything (B6).
+    pub(super) fn has_selected_in_unlocked_layer(&self) -> bool {
+        self.doc()
+            .layers
+            .iter()
+            .filter(|layer| !layer.locked)
+            .any(|layer| {
+                layer
+                    .strokes
+                    .iter()
+                    .any(|s| self.selected_objects.contains(&SceneObjectRef::Stroke(s.id)))
+                    || layer
+                        .shapes
+                        .iter()
+                        .any(|sh| self.selected_objects.contains(&SceneObjectRef::Shape(sh.id)))
+                    || layer
+                        .images
+                        .iter()
+                        .any(|im| self.selected_objects.contains(&SceneObjectRef::Image(im.id)))
+                    || layer
+                        .texts
+                        .iter()
+                        .any(|t| self.selected_objects.contains(&SceneObjectRef::Text(t.id)))
+                    || layer
+                        .maths
+                        .iter()
+                        .any(|m| self.selected_objects.contains(&SceneObjectRef::Math(m.id)))
+            })
+    }
+
     pub(super) fn flip_selection(&mut self, horizontal: bool) {
         let Some(bounds) = self.selection_world_bounds() else {
             return;
         };
+        if !self.has_selected_in_unlocked_layer() {
+            return;
+        }
         self.push_undo();
         let selected = self.selected_objects.clone();
         let has_strokes = selected
@@ -1080,6 +1131,28 @@ impl DraftStudioApp {
                     }
                 }
             }
+            // Text follows drag-resize semantics (see Resize in
+            // `handle_select_tool`): only the anchor position mirrors;
+            // box size, rotation, and scale are untouched so glyphs are
+            // never mirrored.
+            for t in &mut layer.texts {
+                if selected.contains(&SceneObjectRef::Text(t.id)) {
+                    if horizontal {
+                        t.transform.position[0] = 2.0 * pivot.x - t.transform.position[0];
+                    } else {
+                        t.transform.position[1] = 2.0 * pivot.y - t.transform.position[1];
+                    }
+                }
+            }
+            for m in &mut layer.maths {
+                if selected.contains(&SceneObjectRef::Math(m.id)) {
+                    if horizontal {
+                        m.transform.flip_horizontal_around(pivot.x);
+                    } else {
+                        m.transform.flip_vertical_around(pivot.y);
+                    }
+                }
+            }
         }
         if has_strokes {
             self.mark_stroke_dirty();
@@ -1092,6 +1165,11 @@ impl DraftStudioApp {
         let Some(bounds) = self.selection_world_bounds() else {
             return;
         };
+        if crate::transform::normalize_angle_rad(angle_rad).abs() < 1e-4
+            || !self.has_selected_in_unlocked_layer()
+        {
+            return;
+        }
         self.push_undo();
         let selected = self.selected_objects.clone();
         let has_strokes = selected
@@ -1117,6 +1195,25 @@ impl DraftStudioApp {
                     image.rotate_around(pivot, angle_rad);
                 }
             }
+            // Text follows drag-rotate semantics (see Rotate in
+            // `handle_select_tool`): rotation advances by the delta and
+            // the anchor orbits the pivot; box size is unchanged.
+            for t in &mut layer.texts {
+                if selected.contains(&SceneObjectRef::Text(t.id)) {
+                    t.transform.rotation += angle_rad;
+                    let p = t.transform.position;
+                    let dx = p[0] - pivot.x;
+                    let dy = p[1] - pivot.y;
+                    let (s, c) = angle_rad.sin_cos();
+                    t.transform.position[0] = pivot.x + dx * c - dy * s;
+                    t.transform.position[1] = pivot.y + dx * s + dy * c;
+                }
+            }
+            for m in &mut layer.maths {
+                if selected.contains(&SceneObjectRef::Math(m.id)) {
+                    m.transform.rotate_around(pivot, angle_rad);
+                }
+            }
         }
         if has_strokes {
             self.mark_stroke_dirty();
@@ -1129,6 +1226,11 @@ impl DraftStudioApp {
         let Some(bounds) = self.selection_world_bounds() else {
             return;
         };
+        if ((sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4)
+            || !self.has_selected_in_unlocked_layer()
+        {
+            return;
+        }
         self.push_undo();
         let selected = self.selected_objects.clone();
         let has_strokes = selected
@@ -1152,6 +1254,25 @@ impl DraftStudioApp {
             for image in &mut layer.images {
                 if selected.contains(&SceneObjectRef::Image(image.id)) {
                     image.scale_around(pivot, sx, sy);
+                }
+            }
+            // Text follows drag-resize semantics (see Resize in
+            // `handle_select_tool`): anchor scales around the pivot and
+            // the box scales by |factor|; transform scale is untouched
+            // so glyphs are never mirrored or distorted.
+            for t in &mut layer.texts {
+                if selected.contains(&SceneObjectRef::Text(t.id)) {
+                    t.transform.position[0] =
+                        pivot.x + (t.transform.position[0] - pivot.x) * sx;
+                    t.transform.position[1] =
+                        pivot.y + (t.transform.position[1] - pivot.y) * sy;
+                    t.box_width = (t.box_width * sx.abs()).max(20.0);
+                    t.box_height = (t.box_height * sy.abs()).max(20.0);
+                }
+            }
+            for m in &mut layer.maths {
+                if selected.contains(&SceneObjectRef::Math(m.id)) {
+                    m.transform.scale_around(pivot, sx, sy);
                 }
             }
         }
@@ -1411,7 +1532,10 @@ impl DraftStudioApp {
                 return;
             }
         }
-        if self.selected_objects.is_empty() {
+        if self.selected_objects.is_empty()
+            || delta == Vec2::ZERO
+            || !self.has_selected_in_unlocked_layer()
+        {
             return;
         }
         self.push_undo();
@@ -1434,6 +1558,16 @@ impl DraftStudioApp {
             for image in &mut layer.images {
                 if sel.contains(&SceneObjectRef::Image(image.id)) {
                     image.translate(delta);
+                }
+            }
+            for t in &mut layer.texts {
+                if sel.contains(&SceneObjectRef::Text(t.id)) {
+                    t.translate(delta);
+                }
+            }
+            for m in &mut layer.maths {
+                if sel.contains(&SceneObjectRef::Math(m.id)) {
+                    m.translate(delta);
                 }
             }
         }
@@ -1590,6 +1724,7 @@ impl DraftStudioApp {
             self.push_undo();
             let selected = self.selected_objects.clone();
             let col = self.active_swatch_color();
+            let mut changed = false;
             for layer in &mut self.doc_mut().layers {
                 if layer.locked {
                     continue;
@@ -1598,15 +1733,19 @@ impl DraftStudioApp {
                     if selected.contains(&SceneObjectRef::Stroke(s.id)) {
                         let s = std::sync::Arc::make_mut(s);
                         s.color = col;
+                        changed = true;
                     }
                 }
                 for sh in &mut layer.shapes {
                     if selected.contains(&SceneObjectRef::Shape(sh.id)) {
                         sh.style.stroke_color = col;
+                        changed = true;
                     }
                 }
             }
-            if has_strokes {
+            if !changed {
+                self.undo_stack.pop();
+            } else if has_strokes {
                 self.mark_stroke_dirty();
             }
         }
@@ -1620,6 +1759,7 @@ impl DraftStudioApp {
             } else {
                 self.tools[self.active_tool].color
             };
+            let mut changed = false;
             for layer in &mut self.doc_mut().layers {
                 if layer.locked {
                     continue;
@@ -1628,8 +1768,12 @@ impl DraftStudioApp {
                     if selected.contains(&SceneObjectRef::Shape(sh.id)) && sh.supports_fill_now() {
                         sh.style.fill_color = col;
                         sh.style.fill_enabled = true;
+                        changed = true;
                     }
                 }
+            }
+            if !changed {
+                self.undo_stack.pop();
             }
         }
     }
@@ -1639,6 +1783,7 @@ impl DraftStudioApp {
             let target_state = !summary.any_shape_filled;
             self.push_undo();
             let selected = self.selected_objects.clone();
+            let mut changed = false;
             for layer in &mut self.doc_mut().layers {
                 if layer.locked {
                     continue;
@@ -1646,8 +1791,12 @@ impl DraftStudioApp {
                 for sh in &mut layer.shapes {
                     if selected.contains(&SceneObjectRef::Shape(sh.id)) && sh.supports_fill_now() {
                         sh.style.fill_enabled = target_state;
+                        changed = true;
                     }
                 }
+            }
+            if !changed {
+                self.undo_stack.pop();
             }
         }
     }
@@ -1659,6 +1808,7 @@ impl DraftStudioApp {
                 .any(|r| matches!(r, SceneObjectRef::Stroke(_)));
             self.push_undo();
             let selected = self.selected_objects.clone();
+            let mut changed = false;
             for layer in &mut self.doc_mut().layers {
                 if layer.locked {
                     continue;
@@ -1668,15 +1818,19 @@ impl DraftStudioApp {
                         let s = std::sync::Arc::make_mut(s);
                         s.width = (s.width + delta).clamp(0.6, 80.0);
                         rebuild_stroke_render_cache(s);
+                        changed = true;
                     }
                 }
                 for sh in &mut layer.shapes {
                     if selected.contains(&SceneObjectRef::Shape(sh.id)) {
                         sh.style.stroke_width = (sh.style.stroke_width + delta).clamp(0.6, 80.0);
+                        changed = true;
                     }
                 }
             }
-            if has_strokes {
+            if !changed {
+                self.undo_stack.pop();
+            } else if has_strokes {
                 self.mark_stroke_dirty();
             }
         }
@@ -1685,6 +1839,7 @@ impl DraftStudioApp {
         if !self.selected_objects.is_empty() {
             self.push_undo();
             let selected = self.selected_objects.clone();
+            let mut changed = false;
             for layer in &mut self.doc_mut().layers {
                 if layer.locked {
                     continue;
@@ -1694,10 +1849,15 @@ impl DraftStudioApp {
                         let s = std::sync::Arc::make_mut(s);
                         s.smoothing = (s.smoothing + 0.2).min(1.0);
                         refresh_stroke_cache(s);
+                        changed = true;
                     }
                 }
             }
-            self.mark_stroke_dirty();
+            if !changed {
+                self.undo_stack.pop();
+            } else {
+                self.mark_stroke_dirty();
+            }
         }
     }
 }

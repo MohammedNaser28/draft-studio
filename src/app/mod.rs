@@ -400,7 +400,7 @@ pub struct DraftStudioApp {
     math_edit: Option<MathEditState>,
     math_layout_cache: HashMap<(String, bool, [u8; 4]), crate::math_poc::MathDrawList>,
 
-    // Unified mixed selection (strokes + vector shapes)
+    // Unified mixed selection (strokes, shapes, images, texts, maths)
     selected_objects: HashSet<SceneObjectRef>,
     selected_vertex: Option<(u64, usize)>,
     select_drag: SelectDrag,
@@ -4590,6 +4590,16 @@ impl DraftStudioApp {
                                     hits.push(SceneObjectRef::Image(image.id));
                                 }
                             }
+                            for t in &layer.texts {
+                                if t.world_bounds().intersects(rect) {
+                                    hits.push(SceneObjectRef::Text(t.id));
+                                }
+                            }
+                            for m in &layer.maths {
+                                if math_world_bounds(m).intersects(rect) {
+                                    hits.push(SceneObjectRef::Math(m.id));
+                                }
+                            }
                         }
                         self.selected_objects.extend(hits);
                         self.selected_vertex = None;
@@ -6584,6 +6594,440 @@ mod tests {
         app.undo();
         assert_eq!(app.doc().total_strokes(), 2);
         assert_eq!(app.doc().total_shapes(), 2);
+    }
+
+    // --- Selection consistency (characterization for B1-B6) ---
+
+    #[allow(clippy::too_many_arguments)]
+    fn selection_consistency_app() -> (
+        DraftStudioApp,
+        usize,
+        u64, // stroke
+        u64, // shape
+        u64, // image
+        u64, // text
+        u64, // math
+    ) {
+        let mut app = make_clean_clipboard_test_app();
+        let layer_idx = app.doc().active_layer;
+
+        let stroke_id = app.doc_mut().alloc_id();
+        app.doc_mut().layers[layer_idx].push_stroke(Stroke {
+            id: stroke_id,
+            tool: ToolKind::FountainPen,
+            color: [30, 34, 40, 255],
+            width: 3.0,
+            opacity: 1.0,
+            smoothing: 0.0,
+            stabilization: 0.0,
+            pressure_mapping: crate::model::PressureMapping::for_tool(ToolKind::FountainPen),
+            brush_params: BrushParams::for_tool(ToolKind::FountainPen),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: vec![
+                StrokePoint::from_mouse(0.0, 0.0, 0),
+                StrokePoint::from_mouse(60.0, 10.0, 10),
+            ],
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        });
+
+        let shape_id = app.doc_mut().alloc_id();
+        let shape = build_shape_from_drag(
+            shape_id,
+            Pos2::new(20.0, 20.0),
+            Pos2::new(100.0, 80.0),
+            false,
+            false,
+            &app.shape_cfg,
+        );
+        app.doc_mut().layers[layer_idx].push_shape(shape);
+
+        let asset_id = app.doc_mut().alloc_id();
+        let png_bytes = make_test_png(4, 4, &[255u8; 64]);
+        let asset = crate::image::ImageAsset::from_encoded(
+            asset_id,
+            "sel.png",
+            crate::image::ImageFormat::Png,
+            4,
+            4,
+            Arc::new(png_bytes),
+        );
+        let (asset_id, _) = app.doc_mut().assets.insert(asset);
+        let image_id = app.doc_mut().alloc_id();
+        let image = crate::image::ImageObject::new(
+            image_id,
+            asset_id,
+            Transform {
+                position: [150.0, 120.0],
+                rotation: 0.0,
+                scale: [1.0, 1.0],
+            },
+        );
+        app.doc_mut().layers[layer_idx].push_image(image);
+
+        let text_id = app.doc_mut().alloc_id();
+        let mut text = crate::model::TextObject::new(text_id, Pos2::new(200.0, 150.0));
+        text.set_plain_text("Hello");
+        app.doc_mut().layers[layer_idx].push_text(text);
+        app.refresh_text_bounds_for(layer_idx, text_id);
+
+        let math_id = app.doc_mut().alloc_id();
+        let mut math = crate::model::MathObject::new(math_id, Pos2::new(300.0, 150.0));
+        math.latex = "x+1".to_string();
+        app.doc_mut().layers[layer_idx].push_math(math);
+
+        app.undo_stack.clear();
+        app.redo_stack.clear();
+        app.selected_objects.clear();
+        (
+            app, layer_idx, stroke_id, shape_id, image_id, text_id, math_id,
+        )
+    }
+
+    fn text_pos(app: &DraftStudioApp, id: u64) -> (f32, f32) {
+        let t = app
+            .doc()
+            .layers
+            .iter()
+            .flat_map(|l| l.texts.iter())
+            .find(|t| t.id == id)
+            .expect("text exists");
+        (t.transform.position[0], t.transform.position[1])
+    }
+
+    fn math_tf(app: &DraftStudioApp, id: u64) -> (f32, f32, f32, f32, f32) {
+        let m = app
+            .doc()
+            .layers
+            .iter()
+            .flat_map(|l| l.maths.iter())
+            .find(|m| m.id == id)
+            .expect("math exists");
+        (
+            m.transform.position[0],
+            m.transform.position[1],
+            m.transform.rotation,
+            m.transform.scale[0],
+            m.transform.scale[1],
+        )
+    }
+
+    #[test]
+    fn selection_prune_preserves_text_and_math_and_drops_missing() {
+        let (mut app, _, s, sh, im, t, m) = selection_consistency_app();
+        for r in [
+            SceneObjectRef::Stroke(s),
+            SceneObjectRef::Shape(sh),
+            SceneObjectRef::Image(im),
+            SceneObjectRef::Text(t),
+            SceneObjectRef::Math(m),
+            SceneObjectRef::Text(999_999),
+            SceneObjectRef::Math(999_999),
+            SceneObjectRef::Stroke(999_999),
+        ] {
+            app.selected_objects.insert(r);
+        }
+        app.prune_invalid_selection();
+        assert!(app.selected_objects.contains(&SceneObjectRef::Text(t)));
+        assert!(app.selected_objects.contains(&SceneObjectRef::Math(m)));
+        assert!(app.selected_objects.contains(&SceneObjectRef::Stroke(s)));
+        assert!(app.selected_objects.contains(&SceneObjectRef::Shape(sh)));
+        assert!(app.selected_objects.contains(&SceneObjectRef::Image(im)));
+        assert!(!app.selected_objects.contains(&SceneObjectRef::Text(999_999)));
+        assert!(!app.selected_objects.contains(&SceneObjectRef::Math(999_999)));
+        assert!(!app.selected_objects.contains(&SceneObjectRef::Stroke(999_999)));
+    }
+
+    #[test]
+    fn selection_text_math_survive_undo() {
+        let (mut app, layer_idx, _, _, _, t, m) = selection_consistency_app();
+        app.selected_objects.insert(SceneObjectRef::Text(t));
+        app.selected_objects.insert(SceneObjectRef::Math(m));
+        let orig = text_pos(&app, t);
+        app.push_undo();
+        app.doc_mut().layers[layer_idx]
+            .texts
+            .iter_mut()
+            .find(|x| x.id == t)
+            .expect("text")
+            .transform
+            .position[0] += 50.0;
+        app.undo();
+        assert_eq!(text_pos(&app, t), orig);
+        assert!(app.selected_objects.contains(&SceneObjectRef::Text(t)));
+        assert!(app.selected_objects.contains(&SceneObjectRef::Math(m)));
+    }
+
+    #[test]
+    fn selection_nudge_moves_text_and_math() {
+        let (mut app, _, s, _, _, t, m) = selection_consistency_app();
+        app.selected_objects.insert(SceneObjectRef::Stroke(s));
+        app.selected_objects.insert(SceneObjectRef::Text(t));
+        app.selected_objects.insert(SceneObjectRef::Math(m));
+        let (tx, ty) = text_pos(&app, t);
+        let (mx, my, _, _, _) = math_tf(&app, m);
+        app.nudge_selection_or_vertex(Vec2::new(10.0, -5.0));
+        assert_eq!(text_pos(&app, t), (tx + 10.0, ty - 5.0));
+        let (mx2, my2, _, _, _) = math_tf(&app, m);
+        assert_eq!((mx2, my2), (mx + 10.0, my - 5.0));
+        app.undo();
+        assert_eq!(text_pos(&app, t), (tx, ty));
+    }
+
+    #[test]
+    fn selection_reorder_applies_to_pure_text_and_math() {
+        let (mut app, layer_idx, _, _, _, t, m) = selection_consistency_app();
+        app.selected_objects.insert(SceneObjectRef::Text(t));
+        app.reorder_selected_objects(crate::model::ZOrderOp::BringToFront);
+        assert_eq!(
+            app.doc().layers[layer_idx].resolved_z_order().last(),
+            Some(&SceneObjectRef::Text(t))
+        );
+        assert_eq!(app.undo_stack.len(), 1);
+
+        app.selected_objects.clear();
+        app.selected_objects.insert(SceneObjectRef::Math(m));
+        app.reorder_selected_objects(crate::model::ZOrderOp::SendToBack);
+        assert_eq!(
+            app.doc().layers[layer_idx].resolved_z_order().first(),
+            Some(&SceneObjectRef::Math(m))
+        );
+    }
+
+    #[test]
+    fn selection_flip_text_and_math_follows_drag_semantics() {
+        let (mut app, _, _, _, _, t, m) = selection_consistency_app();
+        app.selected_objects.insert(SceneObjectRef::Text(t));
+        app.selected_objects.insert(SceneObjectRef::Math(m));
+        let pivot = app.selection_world_bounds().expect("bounds").center();
+        let (tx, ty) = text_pos(&app, t);
+        let (mx, _, mrot, mscale_x, _) = math_tf(&app, m);
+        let text_box = app
+            .doc()
+            .layers
+            .iter()
+            .flat_map(|l| l.texts.iter())
+            .find(|x| x.id == t)
+            .map(|x| (x.box_width, x.box_height, x.transform.rotation, x.transform.scale))
+            .expect("text");
+
+        app.flip_selection(true);
+
+        // Text: drag-resize semantics — anchor mirrored, box/rotation/scale untouched.
+        let (tx2, ty2) = text_pos(&app, t);
+        assert!((tx2 - (2.0 * pivot.x - tx)).abs() < 1e-3, "text flip x {tx2}");
+        assert!((ty2 - ty).abs() < 1e-3);
+        let text_after = app
+            .doc()
+            .layers
+            .iter()
+            .flat_map(|l| l.texts.iter())
+            .find(|x| x.id == t)
+            .expect("text");
+        assert_eq!((text_after.box_width, text_after.box_height), (text_box.0, text_box.1));
+        assert_eq!(text_after.transform.rotation, text_box.2);
+        assert_eq!(text_after.transform.scale, text_box.3);
+        // Math: established transform flip (position mirrored, scale sign flipped).
+        let (mx2, _, mrot2, mscale_x2, _) = math_tf(&app, m);
+        assert!((mx2 - (2.0 * pivot.x - mx)).abs() < 1e-3, "math flip x {mx2}");
+        assert!((mrot2 + mrot).abs() < 1e-3);
+        assert!(mscale_x2 < 0.0 && mscale_x > 0.0);
+    }
+
+    #[test]
+    fn selection_rotate_text_and_math() {
+        let (mut app, _, _, _, _, t, m) = selection_consistency_app();
+        app.selected_objects.insert(SceneObjectRef::Text(t));
+        app.selected_objects.insert(SceneObjectRef::Math(m));
+        let pivot = app.selection_world_bounds().expect("bounds").center();
+        let (tx, ty) = text_pos(&app, t);
+        let (mx, my, _, _, _) = math_tf(&app, m);
+        let ang = 0.5f32;
+        app.rotate_selection(ang);
+        let (s, c) = ang.sin_cos();
+        let exp_tx = pivot.x + (tx - pivot.x) * c - (ty - pivot.y) * s;
+        let exp_ty = pivot.y + (tx - pivot.x) * s + (ty - pivot.y) * c;
+        let (tx2, ty2) = text_pos(&app, t);
+        assert!((tx2 - exp_tx).abs() < 1e-3 && (ty2 - exp_ty).abs() < 1e-3);
+        let trot = app
+            .doc()
+            .layers
+            .iter()
+            .flat_map(|l| l.texts.iter())
+            .find(|x| x.id == t)
+            .expect("text")
+            .transform
+            .rotation;
+        assert!((trot - ang).abs() < 1e-3, "text rotation {trot}");
+        let exp_mx = pivot.x + (mx - pivot.x) * c - (my - pivot.y) * s;
+        let exp_my = pivot.y + (mx - pivot.x) * s + (my - pivot.y) * c;
+        let (mx2, my2, mrot, _, _) = math_tf(&app, m);
+        assert!((mx2 - exp_mx).abs() < 1e-3 && (my2 - exp_my).abs() < 1e-3);
+        assert!((mrot - ang).abs() < 1e-3, "math rotation {mrot}");
+    }
+
+    #[test]
+    fn selection_scale_text_and_math() {
+        let (mut app, layer_idx, _, _, _, t, m) = selection_consistency_app();
+        // Give text a definite box; drag-resize scales box by |factor|.
+        {
+            let obj = app.doc_mut().layers[layer_idx]
+                .texts
+                .iter_mut()
+                .find(|x| x.id == t)
+                .expect("text");
+            obj.box_width = 100.0;
+            obj.box_height = 80.0;
+        }
+        app.selected_objects.insert(SceneObjectRef::Text(t));
+        app.selected_objects.insert(SceneObjectRef::Math(m));
+        let pivot = app.selection_world_bounds().expect("bounds").center();
+        let (tx, ty) = text_pos(&app, t);
+        let (mx, my, _, _, _) = math_tf(&app, m);
+
+        app.scale_selection(2.0, 0.5);
+
+        let (tx2, ty2) = text_pos(&app, t);
+        assert!((tx2 - (pivot.x + (tx - pivot.x) * 2.0)).abs() < 1e-3);
+        assert!((ty2 - (pivot.y + (ty - pivot.y) * 0.5)).abs() < 1e-3);
+        let text_after = app
+            .doc()
+            .layers
+            .iter()
+            .flat_map(|l| l.texts.iter())
+            .find(|x| x.id == t)
+            .expect("text");
+        assert!((text_after.box_width - 200.0).abs() < 1e-3);
+        assert!((text_after.box_height - 40.0).abs() < 1e-3);
+        assert_eq!(text_after.transform.scale, [1.0, 1.0]);
+        let (mx2, my2, _, msx, msy) = math_tf(&app, m);
+        assert!((mx2 - (pivot.x + (mx - pivot.x) * 2.0)).abs() < 1e-3);
+        assert!((my2 - (pivot.y + (my - pivot.y) * 0.5)).abs() < 1e-3);
+        assert!((msx - 2.0).abs() < 1e-3 && (msy - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn selection_noop_transforms_do_not_push_undo() {
+        let (mut app, layer_idx, _, _, _, t, _) = selection_consistency_app();
+        app.selected_objects.insert(SceneObjectRef::Text(t));
+        // Identity transforms on an unlocked layer are no-ops.
+        app.rotate_selection(0.0);
+        app.scale_selection(1.0, 1.0);
+        assert!(app.undo_stack.is_empty(), "identity transform pushed undo");
+        // Locked layer: nothing applies, so no undo entries and no movement.
+        let before = text_pos(&app, t);
+        app.doc_mut().layers[layer_idx].locked = true;
+        app.flip_selection(true);
+        app.rotate_selection(0.5);
+        app.scale_selection(2.0, 2.0);
+        app.nudge_selection_or_vertex(Vec2::new(10.0, 0.0));
+        assert!(app.undo_stack.is_empty(), "locked-layer transform pushed undo");
+        assert_eq!(text_pos(&app, t), before);
+    }
+
+    #[test]
+    fn selection_mixed_all_kinds_transform_and_undo() {
+        let (mut app, _, s, sh, im, t, m) = selection_consistency_app();
+        for r in [
+            SceneObjectRef::Stroke(s),
+            SceneObjectRef::Shape(sh),
+            SceneObjectRef::Image(im),
+            SceneObjectRef::Text(t),
+            SceneObjectRef::Math(m),
+        ] {
+            app.selected_objects.insert(r);
+        }
+        let (tx0, ty0) = text_pos(&app, t);
+        let (mx0, my0, _, _, _) = math_tf(&app, m);
+        app.rotate_selection(0.4);
+        assert_ne!(text_pos(&app, t), (tx0, ty0));
+        assert_ne!(math_tf(&app, m).0, mx0);
+        app.undo();
+        assert_eq!(text_pos(&app, t), (tx0, ty0));
+        let (mx1, my1, _, _, _) = math_tf(&app, m);
+        assert!((mx1 - mx0).abs() < 1e-3 && (my1 - my0).abs() < 1e-3);
+        assert_eq!(app.selected_objects.len(), 5, "undo must preserve all-kind selection");
+    }
+
+    #[test]
+    fn selection_marquee_includes_text_and_math() {
+        let (mut app, _, s, sh, im, t, m) = selection_consistency_app();
+        app.active_tool = TOOL_IDX_SELECT;
+        app.tools[TOOL_IDX_SELECT].kind = ToolKind::Select;
+        app.shapes_active = false;
+        app.doc_mut().camera.center = [0.0, 0.0];
+        app.doc_mut().camera.zoom = 1.0;
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let mut run_frame = |app: &mut DraftStudioApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(vp),
+                events,
+                time: Some(ctx.input(|i| i.time) + 0.016),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let rect = ui.max_rect();
+                        app.last_canvas_viewport = rect;
+                        let response = ui.allocate_rect(rect, Sense::click_and_drag());
+                        app.handle_canvas_interaction(ctx, &response, rect);
+                    });
+            });
+        };
+        // World (-80,-60) -> screen (560,340); world (380,220) -> screen (1020,620).
+        // Prime hover first (egui resolves press position from prior hover),
+        // following the canvas-navigation test pattern.
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(Pos2::new(560.0, 340.0))],
+        );
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(560.0, 340.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        // Incremental moves: egui reports drag-started on the first move
+        // past its threshold, and the marquee anchors there.
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(Pos2::new(566.0, 346.0))],
+        );
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(Pos2::new(580.0, 360.0))],
+        );
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(Pos2::new(800.0, 480.0))],
+        );
+        run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(1020.0, 620.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(1020.0, 620.0),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        for r in [
+            SceneObjectRef::Stroke(s),
+            SceneObjectRef::Shape(sh),
+            SceneObjectRef::Image(im),
+            SceneObjectRef::Text(t),
+            SceneObjectRef::Math(m),
+        ] {
+            assert!(app.selected_objects.contains(&r), "marquee missed {r:?}");
+        }
     }
 
     #[test]
