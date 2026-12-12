@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - master
+      - development
     tags:
       - "v*"
   pull_request:
@@ -47,8 +48,11 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Check workspace
+        run: cargo check --workspace --locked
+
       - name: Run unit tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Build release binary
         run: cargo build --release --locked
@@ -143,8 +147,11 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Check workspace
+        run: cargo check --workspace --locked
+
       - name: Run unit tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Build Apple Silicon binary
         run: cargo build --release --locked --target aarch64-apple-darwin
@@ -245,8 +252,11 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Check workspace
+        run: cargo check --workspace --locked
+
       - name: Run unit tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Build release binary
         run: cargo build --release --locked
