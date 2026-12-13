@@ -15,9 +15,83 @@ permissions:
   contents: write
 
 jobs:
+  validate:
+    name: Validate release version & changelog (tags only)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate tag version and changelog
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE:-}" != "tag" ]]; then
+            echo "Not a tag build; skipping version/changelog validation."
+            exit 0
+          fi
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          fail=0
+          for manifest in Cargo.toml crates/draft-core/Cargo.toml crates/draft-brush/Cargo.toml; do
+            version="$(awk -F'"' '/^version *=/{print $2; exit}' "$manifest")"
+            if [[ "$version" != "$TAG_VERSION" ]]; then
+              echo "::error title=Version mismatch::$manifest has version '$version', but tag ${GITHUB_REF_NAME} is version '$TAG_VERSION'. Update '$manifest' to $TAG_VERSION (the Git tag is the source of truth) and re-tag."
+              fail=1
+            fi
+          done
+          heading="$(grep -F "## [$TAG_VERSION]" CHANGELOG.md | head -n 1 || true)"
+          if [[ -z "$heading" ]]; then
+            echo "::error title=Changelog section missing::CHANGELOG.md has no '## [$TAG_VERSION]' section. Add a [$TAG_VERSION] section to CHANGELOG.md before tagging."
+            fail=1
+          elif [[ "$heading" == *"Unreleased"* ]]; then
+            echo "::error title=Changelog section still Unreleased::CHANGELOG.md heading '$heading' is still marked Unreleased. Finalize the [$TAG_VERSION] section (date it instead of 'Unreleased') before tagging."
+            fail=1
+          fi
+          exit "$fail"
+
+  lint:
+    name: Format & Clippy (advisory)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxi-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libfontconfig1-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (advisory)
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (advisory)
+        if: always()
+        run: cargo clippy --workspace --all-targets --locked
+
   linux-appimage:
     name: Linux AppImage (x86_64)
     runs-on: ubuntu-24.04
+    needs: validate
 
     steps:
       - name: Checkout repository
@@ -132,6 +206,7 @@ jobs:
   macos-dmg:
     name: macOS Universal DMG (Apple Silicon & Intel)
     runs-on: macos-15
+    needs: validate
 
     steps:
       - name: Checkout repository
@@ -239,6 +314,7 @@ jobs:
   windows-zip:
     name: Windows Portable ZIP (x86_64)
     runs-on: windows-latest
+    needs: validate
 
     steps:
       - name: Checkout repository
@@ -296,21 +372,47 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: Publish GitHub Release
+    name: Create draft GitHub Release
     needs: [linux-appimage, macos-dmg, windows-zip]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Publish GitHub Release
+      - name: Extract changelog section for this tag
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag[1:] if tag.startswith("v") else tag
+          text = open("CHANGELOG.md").read()
+          m = re.search(rf"^## \[{re.escape(version)}\].*$", text, re.M)
+          if not m:
+              sys.exit(f"::error::CHANGELOG.md has no '## [{version}]' section for tag {tag}. Add the section before tagging.")
+          if "Unreleased" in m.group(0):
+              sys.exit(f"::error::CHANGELOG.md heading '{m.group(0)}' is still marked Unreleased. Finalize it before tagging.")
+          rest = text[m.end():]
+          nxt = re.search(r"^## \[", rest, re.M)
+          section = rest[:nxt.start()] if nxt else rest
+          if not section.strip():
+              sys.exit(f"::error::CHANGELOG.md section for {version} is empty or malformed. Add release notes under its heading.")
+          open("changelog-section.md", "w").write(m.group(0) + "\n" + section.rstrip() + "\n")
+          print(f"Extracted CHANGELOG.md section for {version} ({len(section.splitlines())} lines).")
+          PY
+
+      - name: Create draft GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
+          body_path: changelog-section.md
           generate_release_notes: true
           files: release-assets/*

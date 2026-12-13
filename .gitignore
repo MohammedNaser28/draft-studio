@@ -51,6 +51,15 @@ MECHANICS.md
 /draft-studio-context.zip
 vendor/latex-rust/target/
 
+# Local benchmark baselines (machine-specific; never commit or publish)
+/docs/baselines/
+
+# Local research notes (never commit or publish)
+/docs/research/
+
+# Generated at Pages deploy time from the latest GitHub Release
+/docs/release-data.json
+
 # Project assets and recordings
 A · Tiled windows.png
 B · Showcase.png

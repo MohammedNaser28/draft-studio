@@ -39,6 +39,18 @@ jobs:
           test -f docs/index.html
           test -f docs/.nojekyll
 
+          # Benchmark baselines are local-only and must never be published
+          if [ -e docs/baselines ]; then
+            echo "::error::docs/baselines must remain local-only and must not be published to GitHub Pages."
+            exit 1
+          fi
+
+          # Research notes are local-only and must never be published
+          if [ -e docs/research ]; then
+            echo "::error::docs/research must remain local-only and must not be published to GitHub Pages."
+            exit 1
+          fi
+
           # Ensure no video files are published to Pages
           if find docs -type f \( -name '*.mp4' -o -name '*.webm' -o -name '*.mov' \) | grep -q .; then
             echo "::error::Video files found under docs/; remove them before deploying."
@@ -53,6 +65,77 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Generate latest release data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.request
+
+          out_path = "docs/release-data.json"
+
+          def unavailable(reason):
+              print(f"::warning::Latest release data unavailable ({reason}); site will keep its built-in download links.")
+              json.dump({"available": False}, open(out_path, "w"))
+
+          try:
+              fixture = os.environ.get("RELEASE_JSON_FILE")
+              if fixture:
+                  data = json.load(open(fixture))
+              else:
+                  req = urllib.request.Request(
+                      f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/releases/latest",
+                      headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {os.environ['GH_TOKEN']}", "User-Agent": "draft-studio-pages"},
+                  )
+                  data = json.load(urllib.request.urlopen(req, timeout=30))
+          except Exception as e:
+              unavailable(e)
+              sys.exit(0)
+
+          tag = data.get("tag_name") or ""
+          version = tag[1:] if tag.startswith("v") else tag
+          assets = [
+              {"name": a.get("name"), "browser_download_url": a.get("browser_download_url"), "size": a.get("size")}
+              for a in data.get("assets", [])
+              if a.get("name") and a.get("browser_download_url")
+          ]
+          if not tag or not assets:
+              unavailable("no published release or assets")
+              sys.exit(0)
+
+          body = data.get("body") or ""
+          changelog = None
+          try:
+              text = open("CHANGELOG.md").read()
+              m = re.search(rf"^## \[{re.escape(version)}\].*$", text, re.M)
+              if m and "Unreleased" not in m.group(0):
+                  rest = text[m.end():]
+                  nxt = re.search(r"^## \[", rest, re.M)
+                  section = (m.group(0) + rest[:nxt.start() if nxt else len(rest)]).strip()
+                  # Avoid duplication: published release bodies built by the
+                  # release workflow already embed the changelog section.
+                  if section.strip() and m.group(0) not in body:
+                      changelog = section
+          except FileNotFoundError:
+              pass
+
+          json.dump(
+              {
+                  "available": True,
+                  "tag": tag,
+                  "version": version,
+                  "published_at": data.get("published_at"),
+                  "html_url": data.get("html_url"),
+                  "body": body,
+                  "changelog": changelog,
+                  "assets": assets,
+              },
+              open(out_path, "w"),
+              indent=2,
+          )
+          print(f"Wrote latest release data for {tag} ({len(assets)} assets, changelog={'yes' if changelog else 'no'}).")
+          PY
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5

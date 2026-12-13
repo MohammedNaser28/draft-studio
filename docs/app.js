@@ -223,11 +223,11 @@
   };
 
   const detected = detectOS();
+  const names = { linux: "Linux", macos: "macOS", windows: "Windows" };
   if (detected) {
     const card = document.querySelector(`.platform-card[data-os="${detected}"]`);
     if (card) card.classList.add("is-detected");
     const heroLbl = document.getElementById("hero-download-label");
-    const names = { linux: "Linux", macos: "macOS", windows: "Windows" };
     if (heroLbl && names[detected]) {
       heroLbl.textContent = `Download for ${names[detected]}`;
     }
@@ -306,4 +306,77 @@
   } else {
     reveals.forEach((el) => el.classList.add("is-visible"));
   }
+
+  // ── 9. Latest Release (data generated at deploy time; hardcoded links remain on any failure) ──
+  const releaseSuffixes = { linux: ".AppImage", macos: ".dmg", windows: ".zip" };
+  fetch("release-data.json")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      if (!data || !data.available) return;
+      const tag = data.tag;
+
+      const heroLbl = document.getElementById("hero-download-label");
+      if (heroLbl && tag) {
+        heroLbl.textContent =
+          detected && names[detected] ? `Download ${tag} for ${names[detected]}` : `Download ${tag}`;
+      }
+      const verEl = document.getElementById("get-version");
+      if (verEl && tag) verEl.textContent = `Get Draft Studio · ${tag}`;
+      const footVer = document.getElementById("footer-version");
+      if (footVer && tag) footVer.textContent = tag;
+      const footLink = document.getElementById("footer-release-link");
+      if (footLink && data.html_url && data.html_url.startsWith("https://")) footLink.href = data.html_url;
+
+      const meta = document.getElementById("latest-release-meta");
+      if (meta && data.published_at) {
+        const d = new Date(data.published_at);
+        const when = Number.isNaN(d.getTime())
+          ? data.published_at
+          : d.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
+        meta.textContent = `Latest release ${tag} · published ${when}`;
+        meta.hidden = false;
+      }
+
+      const assets = Array.isArray(data.assets) ? data.assets : [];
+      const assetNames = new Set(assets.map((a) => a.name));
+      document.querySelectorAll(".platform-card").forEach((card) => {
+        const suffix = releaseSuffixes[card.dataset.os];
+        if (!suffix) return;
+        const dl = card.querySelector(".platform-dl");
+        const sha = card.querySelector(".platform-sha");
+        const metaLine = card.querySelector(".platform-meta");
+        const asset = assets.find((a) => a.name && a.name.endsWith(suffix));
+        if (!asset) {
+          if (dl) {
+            dl.href = "#get";
+            dl.textContent = "Not in latest release";
+          }
+          if (sha) sha.hidden = true;
+          return;
+        }
+        const url = asset.browser_download_url || "";
+        if (dl && url.startsWith("https://")) dl.href = url;
+        if (sha) {
+          if (url.startsWith("https://") && assetNames.has(`${asset.name}.sha256`)) {
+            sha.href = `${url}.sha256`;
+          } else {
+            sha.hidden = true;
+          }
+        }
+        if (metaLine && asset.size) {
+          metaLine.textContent = metaLine.textContent.replace(/[\d.]+ MB/, `${(asset.size / 1048576).toFixed(2)} MB`);
+        }
+      });
+
+      const notes = [data.changelog, data.body].filter(Boolean).join("\n\n---\n\n");
+      const box = document.getElementById("release-notes-box");
+      const pre = document.getElementById("release-notes-text");
+      if (box && pre && notes.trim()) {
+        pre.textContent = notes.trim();
+        box.hidden = false;
+      }
+    })
+    .catch(() => {
+      /* Keep the built-in download links as-is. */
+    });
 })();
