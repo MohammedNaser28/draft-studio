@@ -1,0 +1,63 @@
+name: Feature Request
+description: Suggest an idea for Draft Studio
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement to Draft Studio. No coding knowledge needed — describing the problem you want to solve is the most helpful part.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What problem are you trying to solve? What is hard or missing for you today?
+      placeholder: e.g. "When I sketch architecture diagrams, I keep needing to…"
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed
+    attributes:
+      label: Proposed feature
+      description: Describe the desired functionality in your own words.
+      placeholder: e.g. "It would help if Draft Studio could…"
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: How should the feature work from your point of view as a user? Walk through it like you are using it.
+      placeholder: |
+        1. I open the… menu
+        2. I choose…
+        3. I expect to see…
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Suggested solution or implementation (optional)
+      description: If you have an idea how it could work — including technical ideas — share it here. Not required.
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+      description: Workarounds you use today, other tools, or other approaches you have thought about.
+
+  - type: textarea
+    id: mockups
+    attributes:
+      label: Mockups, screenshots, or references (optional)
+      description: Sketches, screenshots of other apps, or links that illustrate your idea. Drag and drop files here.
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context (optional)
+      description: Anything else relevant — similar features in other apps, related requests, or constraints on your workflow.
