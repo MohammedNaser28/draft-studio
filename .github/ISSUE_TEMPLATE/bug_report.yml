@@ -3,17 +3,21 @@ description: Report a problem with Draft Studio
 title: "[Bug]: "
 labels: ["bug"]
 body:
-  - type: markdown
+  - type: textarea
+    id: summary
     attributes:
-      value: |
-        Thanks for reporting a bug in Draft Studio. Please fill in as much as you can — the more technical you are, the shorter this can be. If something doesn't apply to you, leave it blank.
+      label: Bug summary
+      description: What went wrong?
+      placeholder: "Example: The eraser stops working after switching layers."
+    validations:
+      required: true
 
   - type: input
     id: version
     attributes:
       label: Draft Studio version
-      description: Found in your release download, package, or build (e.g. `0.2.0`, `v0.2.0`, or the git commit if you built from source).
-      placeholder: e.g. 0.2.0
+      description: Release version or commit hash if you built from source.
+      placeholder: "Example: 0.2.0 or a1b2c3d"
     validations:
       required: true
 
@@ -29,116 +33,26 @@ body:
     validations:
       required: true
 
-  - type: input
-    id: linux_distro
-    attributes:
-      label: Linux distribution and version (Linux only)
-      description: "Leave blank if you are not on Linux. For example: Arch Linux, Fedora 41, Ubuntu 24.04."
-      placeholder: e.g. Arch Linux
-
-  - type: input
-    id: desktop_environment
-    attributes:
-      label: Desktop environment (Linux only)
-      description: "Leave blank if you are not on Linux. For example: GNOME, KDE Plasma, XFCE, Hyprland's own session, or 'none / bare window manager'."
-      placeholder: e.g. KDE Plasma
-
-  - type: input
-    id: window_manager
-    attributes:
-      label: Window manager / compositor (Linux only, if different from above)
-      description: "Leave blank if not applicable. For example: Hyprland, Sway, i3, Openbox, or 'same as desktop environment'."
-      placeholder: e.g. Hyprland
-
-  - type: dropdown
-    id: display_server
-    attributes:
-      label: Display server
-      description: Leave blank on Windows/macOS, or if you are not sure.
-      options:
-        - Wayland
-        - X11
-        - Other
-        - Not sure
-
-  - type: dropdown
-    id: install_method
-    attributes:
-      label: Installation method
-      options:
-        - AppImage
-        - Flatpak
-        - Snap
-        - AUR
-        - Build from source
-        - Other
-
-  - type: textarea
-    id: description
-    attributes:
-      label: Description of the problem
-      description: A short, descriptive summary of what went wrong.
-      placeholder: e.g. "The eraser tool stops erasing after I switch layers…"
-    validations:
-      required: true
-
   - type: textarea
     id: steps
     attributes:
       label: Steps to reproduce
-      description: Numbered steps, as precise as you can. If it happens without any special steps, say so.
+      description: List the exact steps that trigger the bug.
       placeholder: |
-        1. Open Draft Studio and create a new document…
-        2. Draw a stroke with the Pen tool…
-        3. Switch to the Eraser tool…
-        4. …
+        1. Open Draft Studio
+        2. Draw a stroke
+        3. Switch to the Eraser tool
+        4. Try to erase the stroke
     validations:
       required: true
 
   - type: textarea
-    id: expected
+    id: expected_actual
     attributes:
-      label: Expected behavior
-      description: What did you expect to happen?
-      placeholder: e.g. "I expected the stroke segment under the eraser to be removed…"
+      label: Expected behavior and actual behavior
+      description: What did you expect to happen, and what happened instead?
+      placeholder: |
+        Expected: The stroke segment under the eraser is removed.
+        Actual: Nothing is erased.
     validations:
       required: true
-
-  - type: textarea
-    id: actual
-    attributes:
-      label: Actual behavior
-      description: What happened instead?
-      placeholder: e.g. "Nothing was erased, and the app stayed responsive…"
-    validations:
-      required: true
-
-  - type: dropdown
-    id: reproducibility
-    attributes:
-      label: How often does it happen?
-      options:
-        - Always
-        - Sometimes
-        - Once
-        - Unable to reproduce
-    validations:
-      required: true
-
-  - type: textarea
-    id: screenshots
-    attributes:
-      label: Screenshots or recordings (optional)
-      description: Drag and drop images or a short screen recording here if they help show the problem.
-
-  - type: textarea
-    id: logs
-    attributes:
-      label: Logs or error messages (optional)
-      description: Paste any terminal output or error text here. Please avoid pasting huge logs — the relevant lines are enough.
-
-  - type: textarea
-    id: context
-    attributes:
-      label: Additional context (optional)
-      description: Anything else that might help — e.g. input device (mouse/tablet model), document size, settings you had enabled, or what you were trying to do.
