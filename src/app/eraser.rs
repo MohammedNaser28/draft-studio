@@ -327,7 +327,7 @@ impl DraftStudioApp {
     }
 
     #[allow(dead_code)]
-    pub(super) fn erase_at_segment(
+    pub(crate) fn erase_at_segment(
         &mut self,
         from_world: Pos2,
         to_world: Pos2,

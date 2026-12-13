@@ -15,7 +15,7 @@ pub(super) struct UndoSnapshot {
 }
 
 impl DraftStudioApp {
-    pub(super) fn push_undo(&mut self) {
+    pub(crate) fn push_undo(&mut self) {
         // Taking a snapshot does not change the document yet; do not invalidate stroke geometry.
         self.mark_visual_dirty();
         let t0 = self.telemetry.is_recording().then(Instant::now);
@@ -40,7 +40,7 @@ impl DraftStudioApp {
         self.redo_stack.clear();
     }
 
-    pub(super) fn undo(&mut self) {
+    pub(crate) fn undo(&mut self) {
         self.commit_eraser_session();
         if let Some(prev) = self.undo_stack.pop() {
             self.mark_scene_dirty();
@@ -65,7 +65,7 @@ impl DraftStudioApp {
         }
     }
 
-    pub(super) fn redo(&mut self) {
+    pub(crate) fn redo(&mut self) {
         self.commit_eraser_session();
         if let Some(next) = self.redo_stack.pop() {
             self.mark_scene_dirty();

@@ -22,7 +22,8 @@ mod math_poc;
 mod model_egui;
 mod palette;
 mod paper_surface;
-mod perf_fixtures;
+#[cfg(test)]
+mod perf;
 mod shapes;
 mod starter;
 mod telemetry;
