@@ -536,7 +536,8 @@ impl MathLayoutEngine {
             }
             match task {
                 Task::Draw(bx, ctx) => {
-                    let baseline = ctx.baseline - dim_to_f32(&bx.shift);
+                    // MathBox::shift is positive-upward, so add it in Draft Studio's Y-up coordinates.
+                    let baseline = ctx.baseline + dim_to_f32(&bx.shift);
                     let w = dim_to_f32(&bx.width);
                     let h = dim_to_f32(&bx.height);
                     let d = dim_to_f32(&bx.depth);
@@ -1781,6 +1782,633 @@ mod tests {
         assert!(
             !report.diagnostics.is_empty(),
             "expected aggregate vertex limit diagnostic"
+        );
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct GlyphGeom {
+        tx: f32,
+        ty: f32,
+        scale: f32,
+        min_x: f32,
+        max_x: f32,
+        min_y: f32,
+        max_y: f32,
+    }
+
+    fn extract_glyphs(dl: &MathDrawList) -> Vec<GlyphGeom> {
+        let mut out = Vec::new();
+        for cmd in &dl.commands {
+            if let MathDrawCommand::GlyphFill {
+                outline, transform, ..
+            } = cmd
+            {
+                let b = outline_bounds(outline, *transform);
+                out.push(GlyphGeom {
+                    tx: transform.tx,
+                    ty: transform.ty,
+                    scale: transform.a,
+                    min_x: b[0],
+                    max_x: b[2],
+                    min_y: b[1],
+                    max_y: b[3],
+                });
+            }
+        }
+        out
+    }
+
+    fn extract_rects(dl: &MathDrawList) -> Vec<(f32, f32, f32, f32)> {
+        let mut out = Vec::new();
+        for cmd in &dl.commands {
+            if let MathDrawCommand::RectFill {
+                rect, transform, ..
+            } = cmd
+            {
+                let p0 = transform.apply(rect[0]);
+                let p1 = transform.apply(rect[1]);
+                out.push((
+                    p0.x.min(p1.x),
+                    p0.x.max(p1.x),
+                    p0.y.min(p1.y),
+                    p0.y.max(p1.y),
+                ));
+            }
+        }
+        out
+    }
+
+    fn extract_lines(dl: &MathDrawList) -> Vec<(f32, f32, f32, f32)> {
+        let mut out = Vec::new();
+        for cmd in &dl.commands {
+            if let MathDrawCommand::LineStroke {
+                from,
+                to,
+                transform,
+                ..
+            } = cmd
+            {
+                let a = transform.apply(*from);
+                let b = transform.apply(*to);
+                out.push((a.x, a.y, b.x, b.y));
+            }
+        }
+        out
+    }
+
+    fn parse_xml_attr<'a>(line: &'a str, attr: &str) -> &'a str {
+        let needle = format!("{attr}=\"");
+        let start = line
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing attr {attr} in {line}"))
+            + needle.len();
+        let end = line[start..]
+            .find('"')
+            .unwrap_or_else(|| panic!("unterminated attr {attr} in {line}"))
+            + start;
+        &line[start..end]
+    }
+
+    struct NativeSvgGeom {
+        glyphs: Vec<(f32, f32, f32)>,
+        rects: Vec<(f32, f32, f32, f32)>,
+        lines: Vec<(f32, f32, f32, f32)>,
+    }
+
+    fn extract_native_svg_geom(tex: &str, font: &MathFont, style: MathStyle) -> NativeSvgGeom {
+        let ast = parse(tex).expect("parse");
+        let tree = layout(&ast, font, style).expect("layout");
+        let opts = latex_rust::SvgOptions {
+            font_size_pt: latex_rust::Dim::from_i64(1),
+            color: latex_rust::Color::rgb(0, 0, 0),
+            display: matches!(style, MathStyle::Display),
+        };
+        let img = latex_rust::render_svg_with_metrics(&tree, font, &opts).expect("render svg");
+        let vb_line = img
+            .svg
+            .lines()
+            .find(|l| l.trim_start().starts_with("<svg "))
+            .expect("<svg> element");
+        let vb_parts: Vec<f32> = parse_xml_attr(vb_line, "viewBox")
+            .split_whitespace()
+            .map(|s| s.parse::<f32>().expect("viewBox float"))
+            .collect();
+        assert_eq!(vb_parts.len(), 4);
+        let baseline_svg_y = vb_parts[1] + dim_to_f32(&img.baseline_pt);
+
+        let mut glyphs = Vec::new();
+        let mut rects = Vec::new();
+        let mut lines = Vec::new();
+
+        for line in img.svg.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("<path ") {
+                let tf = parse_xml_attr(trimmed, "transform");
+                let tr_start = tf.find("translate(").expect("translate(") + "translate(".len();
+                let tr_end = tf[tr_start..].find(')').expect(")") + tr_start;
+                let mut tr_nums = tf[tr_start..tr_end]
+                    .split_whitespace()
+                    .map(|s| s.parse::<f32>().expect("translate float"));
+                let tx = tr_nums.next().expect("tx");
+                let ty_svg = tr_nums.next().expect("ty");
+
+                let sc_start = tf.find("scale(").expect("scale(") + "scale(".len();
+                let sc_end = tf[sc_start..].find(')').expect(")") + sc_start;
+                let sx: f32 = tf[sc_start..sc_end]
+                    .split_whitespace()
+                    .next()
+                    .expect("sx")
+                    .parse()
+                    .expect("sx float");
+
+                glyphs.push((tx, baseline_svg_y - ty_svg, sx));
+            } else if trimmed.starts_with("<rect ") {
+                let x: f32 = parse_xml_attr(trimmed, "x").parse().expect("rect x");
+                let y: f32 = parse_xml_attr(trimmed, "y").parse().expect("rect y");
+                let w: f32 = parse_xml_attr(trimmed, "width").parse().expect("rect w");
+                let h: f32 = parse_xml_attr(trimmed, "height").parse().expect("rect h");
+                rects.push((x, x + w, baseline_svg_y - (y + h), baseline_svg_y - y));
+            } else if trimmed.starts_with("<line ") {
+                let x1: f32 = parse_xml_attr(trimmed, "x1").parse().expect("line x1");
+                let y1: f32 = parse_xml_attr(trimmed, "y1").parse().expect("line y1");
+                let x2: f32 = parse_xml_attr(trimmed, "x2").parse().expect("line x2");
+                let y2: f32 = parse_xml_attr(trimmed, "y2").parse().expect("line y2");
+                lines.push((x1, baseline_svg_y - y1, x2, baseline_svg_y - y2));
+            }
+        }
+
+        NativeSvgGeom {
+            glyphs,
+            rects,
+            lines,
+        }
+    }
+
+    fn assert_drawlist_matches_native_svg(tex: &str, style: MathStyle) {
+        let font = MathFont::stix_two_math().expect("stix");
+        let engine = MathLayoutEngine::new(&font);
+        let dl = engine
+            .layout_to_drawlist(tex, &font, style, Color32::BLACK)
+            .unwrap_or_else(|e| panic!("draft layout {tex} ({style:?}): {e}"));
+        let native = extract_native_svg_geom(tex, &font, style);
+
+        let glyphs = extract_glyphs(&dl);
+        let rects = extract_rects(&dl);
+        let lines = extract_lines(&dl);
+
+        assert_eq!(
+            glyphs.len(),
+            native.glyphs.len(),
+            "{tex} ({style:?}): glyph count mismatch"
+        );
+        for (i, (g, n)) in glyphs.iter().zip(native.glyphs.iter()).enumerate() {
+            assert!(
+                (g.tx - n.0).abs() < 1e-4
+                    && (g.ty - n.1).abs() < 1e-4
+                    && (g.scale - n.2).abs() < 1e-5,
+                "{tex} ({style:?}) glyph[{i}]: draft=({:.5}, {:.5}, scale={:.6}) != native=({:.5}, {:.5}, scale={:.6})",
+                g.tx,
+                g.ty,
+                g.scale,
+                n.0,
+                n.1,
+                n.2
+            );
+        }
+
+        assert_eq!(
+            rects.len(),
+            native.rects.len(),
+            "{tex} ({style:?}): rect count mismatch"
+        );
+        for (i, (r, n)) in rects.iter().zip(native.rects.iter()).enumerate() {
+            assert!(
+                (r.0 - n.0).abs() < 1e-4
+                    && (r.1 - n.1).abs() < 1e-4
+                    && (r.2 - n.2).abs() < 1e-4
+                    && (r.3 - n.3).abs() < 1e-4,
+                "{tex} ({style:?}) rect[{i}]: draft={r:?} != native={n:?}"
+            );
+        }
+
+        assert_eq!(
+            lines.len(),
+            native.lines.len(),
+            "{tex} ({style:?}): line count mismatch"
+        );
+        for (i, (l, n)) in lines.iter().zip(native.lines.iter()).enumerate() {
+            assert!(
+                (l.0 - n.0).abs() < 1e-4
+                    && (l.1 - n.1).abs() < 1e-4
+                    && (l.2 - n.2).abs() < 1e-4
+                    && (l.3 - n.3).abs() < 1e-4,
+                "{tex} ({style:?}) line[{i}]: draft={l:?} != native={n:?}"
+            );
+        }
+
+        // Also verify drawlist_to_svg() preserves rect and line vertical geometry relative to baseline=0.
+        let draft_svg = drawlist_to_svg(&dl, 1.0);
+        let mut svg_rects = Vec::new();
+        let mut svg_lines = Vec::new();
+        for line in draft_svg.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("<rect ") {
+                let x: f32 = parse_xml_attr(trimmed, "x").parse().expect("draft rect x");
+                let y: f32 = parse_xml_attr(trimmed, "y").parse().expect("draft rect y");
+                let w: f32 = parse_xml_attr(trimmed, "width")
+                    .parse()
+                    .expect("draft rect w");
+                let h: f32 = parse_xml_attr(trimmed, "height")
+                    .parse()
+                    .expect("draft rect h");
+                svg_rects.push((x, x + w, -(y + h), -y));
+            } else if trimmed.starts_with("<line ") {
+                let x1: f32 = parse_xml_attr(trimmed, "x1")
+                    .parse()
+                    .expect("draft line x1");
+                let y1: f32 = parse_xml_attr(trimmed, "y1")
+                    .parse()
+                    .expect("draft line y1");
+                let x2: f32 = parse_xml_attr(trimmed, "x2")
+                    .parse()
+                    .expect("draft line x2");
+                let y2: f32 = parse_xml_attr(trimmed, "y2")
+                    .parse()
+                    .expect("draft line y2");
+                svg_lines.push((x1, -y1, x2, -y2));
+            }
+        }
+        assert_eq!(svg_rects.len(), native.rects.len());
+        for (i, (r, n)) in svg_rects.iter().zip(native.rects.iter()).enumerate() {
+            assert!(
+                (r.0 - n.0).abs() < 2e-4
+                    && (r.1 - n.1).abs() < 2e-4
+                    && (r.2 - n.2).abs() < 2e-4
+                    && (r.3 - n.3).abs() < 2e-4,
+                "{tex} ({style:?}) drawlist_to_svg rect[{i}]: {r:?} != native {n:?}"
+            );
+        }
+        assert_eq!(svg_lines.len(), native.lines.len());
+        for (i, (l, n)) in svg_lines.iter().zip(native.lines.iter()).enumerate() {
+            assert!(
+                (l.0 - n.0).abs() < 2e-4
+                    && (l.1 - n.1).abs() < 2e-4
+                    && (l.2 - n.2).abs() < 2e-4
+                    && (l.3 - n.3).abs() < 2e-4,
+                "{tex} ({style:?}) drawlist_to_svg line[{i}]: {l:?} != native {n:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_alignment_matches_native_svg_across_styles() {
+        let cases = [
+            r"\frac{a+b}{c+d}",
+            r"\frac{1}{2}",
+            r"\frac{\frac{1}{2}}{3}",
+            r"\frac{a}{\frac{b}{c}}",
+            r"\frac{\frac{a}{b}}{\frac{c}{d}}",
+            r"\int_{-\infty}^{\infty} e^{-x^2}\,dx",
+            r"\lim_{x\to 0}",
+            r"\sum_{i=0}^{n} i^2",
+            r"x^2",
+            r"x_2",
+            // Additional math_validation formulas (matrices, cases, accents, radicals, large delimiters):
+            r"x^2 + y^2 = z^2",
+            r"\sqrt{x^2+y^2}",
+            r"\sqrt[n]{x}",
+            r"x_{i,j}^{n+1}",
+            r"\begin{bmatrix} a & b \\ c & d \end{bmatrix}",
+            r"\begin{cases} x^2 & x \geq 0 \\ -x & x < 0 \end{cases}",
+            r"\frac{-b \pm \sqrt{b^2-4ac}}{2a}",
+            r"\oint_C \mathbf{F}\cdot d\mathbf{r} = \iint_S (\nabla\times\mathbf{F})\cdot\mathbf{n}\,dS",
+            r"\hat{x} \bar{y} \tilde{z} \vec{v} \dot{a}",
+            r"\sqrt{1+\sqrt{2+\sqrt{3+x}}}",
+            r"\left(\frac{a}{b}\right) \left[\sum_{i=1}^{n} i\right]",
+        ];
+        for style in [MathStyle::Display, MathStyle::Text] {
+            for tex in cases {
+                assert_drawlist_matches_native_svg(tex, style);
+            }
+        }
+    }
+
+    #[test]
+    fn fraction_vertical_geometry_display_and_text() {
+        let font = MathFont::stix_two_math().expect("stix");
+        let engine = MathLayoutEngine::new(&font);
+
+        for style in [MathStyle::Display, MathStyle::Text] {
+            // \frac{a+b}{c+d}: glyphs [a, +, b, c, +, d]
+            let dl = engine
+                .layout_to_drawlist(r"\frac{a+b}{c+d}", &font, style, Color32::BLACK)
+                .expect("layout");
+            let glyphs = extract_glyphs(&dl);
+            let rects = extract_rects(&dl);
+            assert_eq!(glyphs.len(), 6);
+            assert_eq!(rects.len(), 1);
+            let rule = rects[0];
+            let rule_mid_y = 0.5 * (rule.2 + rule.3);
+            assert!(
+                rule_mid_y > 0.2 && rule_mid_y < 0.35,
+                "fraction rule should sit at math axis (~0.25em), got {rule_mid_y:.4} ({style:?})"
+            );
+            for (i, g) in glyphs[0..3].iter().enumerate() {
+                assert!(
+                    g.min_y > rule.3,
+                    "numerator glyph[{i}] min_y {:.4} <= rule top {:.4} ({style:?})",
+                    g.min_y,
+                    rule.3
+                );
+            }
+            for (i, g) in glyphs[3..6].iter().enumerate() {
+                assert!(
+                    g.max_y < rule.2,
+                    "denominator glyph[{i}] max_y {:.4} >= rule bottom {:.4} ({style:?})",
+                    g.max_y,
+                    rule.2
+                );
+            }
+
+            // \frac{1}{2}: glyphs [1, 2]
+            let dl = engine
+                .layout_to_drawlist(r"\frac{1}{2}", &font, style, Color32::BLACK)
+                .expect("layout");
+            let glyphs = extract_glyphs(&dl);
+            let rects = extract_rects(&dl);
+            assert_eq!(glyphs.len(), 2);
+            assert_eq!(rects.len(), 1);
+            let rule = rects[0];
+            let rule_mid_y = 0.5 * (rule.2 + rule.3);
+            assert!(
+                rule_mid_y > 0.2 && rule_mid_y < 0.35,
+                "\\frac{{1}}{{2}} rule mid_y {rule_mid_y:.4} ({style:?})"
+            );
+            assert!(glyphs[0].min_y > rule.3, "1 must be above rule");
+            assert!(glyphs[1].max_y < rule.2, "2 must be below rule");
+        }
+    }
+
+    #[test]
+    fn nested_fractions_vertical_hierarchy() {
+        let font = MathFont::stix_two_math().expect("stix");
+        let engine = MathLayoutEngine::new(&font);
+
+        for style in [MathStyle::Display, MathStyle::Text] {
+            // \frac{\frac{1}{2}}{3}: glyphs [1, 2, 3], rules sorted descending by y: [inner, outer]
+            let dl = engine
+                .layout_to_drawlist(r"\frac{\frac{1}{2}}{3}", &font, style, Color32::BLACK)
+                .expect("layout");
+            let glyphs = extract_glyphs(&dl);
+            let mut rects = extract_rects(&dl);
+            assert_eq!(glyphs.len(), 3);
+            assert_eq!(rects.len(), 2);
+            rects.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let inner_rule = rects[0];
+            let outer_rule = rects[1];
+            assert!(
+                inner_rule.2 > outer_rule.3,
+                "inner numerator rule must sit strictly above outer rule ({style:?})"
+            );
+            assert!(glyphs[0].min_y > inner_rule.3, "1 above inner rule");
+            assert!(
+                glyphs[1].max_y < inner_rule.2 && glyphs[1].min_y > outer_rule.3,
+                "2 between inner and outer rules"
+            );
+            assert!(glyphs[2].max_y < outer_rule.2, "3 below outer rule");
+
+            // \frac{a}{\frac{b}{c}}: glyphs [a, b, c], rules sorted descending by y: [outer, inner]
+            let dl2 = engine
+                .layout_to_drawlist(r"\frac{a}{\frac{b}{c}}", &font, style, Color32::BLACK)
+                .expect("layout");
+            let glyphs2 = extract_glyphs(&dl2);
+            let mut rects2 = extract_rects(&dl2);
+            assert_eq!(glyphs2.len(), 3);
+            assert_eq!(rects2.len(), 2);
+            rects2.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let outer_rule2 = rects2[0];
+            let inner_rule2 = rects2[1];
+            assert!(
+                outer_rule2.2 > inner_rule2.3,
+                "outer rule must sit strictly above inner denominator rule ({style:?})"
+            );
+            assert!(glyphs2[0].min_y > outer_rule2.3, "a above outer rule");
+            assert!(
+                glyphs2[1].max_y < outer_rule2.2 && glyphs2[1].min_y > inner_rule2.3,
+                "b between outer and inner rules"
+            );
+            assert!(glyphs2[2].max_y < inner_rule2.2, "c below inner rule");
+        }
+    }
+
+    #[test]
+    fn scripts_superscript_and_subscript_vertical_positions() {
+        let font = MathFont::stix_two_math().expect("stix");
+        let engine = MathLayoutEngine::new(&font);
+
+        for style in [MathStyle::Display, MathStyle::Text] {
+            let sup = engine
+                .layout_to_drawlist(r"x^2", &font, style, Color32::BLACK)
+                .expect("x^2");
+            let sup_g = extract_glyphs(&sup);
+            assert_eq!(sup_g.len(), 2);
+            assert!(sup_g[0].ty.abs() < 1e-5, "base x sits on baseline");
+            assert!(
+                sup_g[1].ty > 0.3,
+                "superscript 2 baseline {:.4} must be raised above 0 ({style:?})",
+                sup_g[1].ty
+            );
+            assert!(
+                sup_g[1].min_y > 0.25 && sup_g[1].max_y > sup_g[0].max_y,
+                "superscript 2 ink [{:.4}, {:.4}] must sit above x top {:.4}",
+                sup_g[1].min_y,
+                sup_g[1].max_y,
+                sup_g[0].max_y
+            );
+
+            let sub = engine
+                .layout_to_drawlist(r"x_2", &font, style, Color32::BLACK)
+                .expect("x_2");
+            let sub_g = extract_glyphs(&sub);
+            assert_eq!(sub_g.len(), 2);
+            assert!(sub_g[0].ty.abs() < 1e-5, "base x sits on baseline");
+            assert!(
+                sub_g[1].ty < -0.15,
+                "subscript 2 baseline {:.4} must be lowered below 0 ({style:?})",
+                sub_g[1].ty
+            );
+            assert!(
+                sub_g[1].min_y < sub_g[0].min_y && sub_g[1].max_y < sup_g[1].min_y,
+                "subscript 2 ink [{:.4}, {:.4}] must drop below x bottom {:.4}",
+                sub_g[1].min_y,
+                sub_g[1].max_y,
+                sub_g[0].min_y
+            );
+        }
+    }
+
+    #[test]
+    fn integral_limits_and_nested_exponent_vertical_positions() {
+        let font = MathFont::stix_two_math().expect("stix");
+        let engine = MathLayoutEngine::new(&font);
+
+        for style in [MathStyle::Display, MathStyle::Text] {
+            // \int_{-\infty}^{\infty} e^{-x^2}\,dx
+            // glyphs: 0=\int, 1=\infty(upper), 2=-(lower), 3=\infty(lower), 4=e, 5=-, 6=x, 7=2, 8=d, 9=x
+            let dl = engine
+                .layout_to_drawlist(
+                    r"\int_{-\infty}^{\infty} e^{-x^2}\,dx",
+                    &font,
+                    style,
+                    Color32::BLACK,
+                )
+                .expect("integral");
+            let g = extract_glyphs(&dl);
+            assert_eq!(g.len(), 10);
+
+            let int_g = g[0];
+            let upper_inf = g[1];
+            let lower_minus = g[2];
+            let lower_inf = g[3];
+            let base_e = g[4];
+            let exp_minus = g[5];
+            let exp_x = g[6];
+            let exp_2 = g[7];
+            let d_g = g[8];
+            let x_g = g[9];
+
+            assert!(
+                upper_inf.ty > 0.2 && upper_inf.min_y > 0.15,
+                "upper limit \\infty must be raised above baseline ({style:?}), got ty={:.4}",
+                upper_inf.ty
+            );
+            assert!(
+                lower_inf.ty < -0.1 && lower_minus.ty < -0.1 && lower_inf.max_y < upper_inf.min_y,
+                "lower limit -\\infty must be below baseline and upper limit ({style:?}), got lower_inf.ty={:.4}",
+                lower_inf.ty
+            );
+            let int_mid_y = 0.5 * (int_g.min_y + int_g.max_y);
+            assert!(
+                (int_mid_y - 0.25).abs() < 0.15,
+                "integral sign must be centered near math axis (~0.25em), got mid_y={int_mid_y:.4}"
+            );
+            assert!(base_e.ty.abs() < 1e-5);
+            assert!(d_g.ty.abs() < 1e-5);
+            assert!(x_g.ty.abs() < 1e-5);
+            assert!(
+                exp_x.ty > base_e.ty + 0.3 && exp_minus.ty > base_e.ty + 0.3,
+                "exponent -x must be raised above e ({style:?})"
+            );
+            assert!(
+                exp_2.ty > exp_x.ty + 0.15,
+                "double exponent 2 ({:.4}) must be raised above x ({:.4}) ({style:?})",
+                exp_2.ty,
+                exp_x.ty
+            );
+        }
+    }
+
+    #[test]
+    fn lim_and_sum_operator_limits_vertical_positions() {
+        let font = MathFont::stix_two_math().expect("stix");
+        let engine = MathLayoutEngine::new(&font);
+
+        // \lim_{x\to 0}: glyphs 0=l, 1=i, 2=m, 3=x, 4=\to, 5=0
+        // Note: vendored latex-rust uses `as_limits = true` for \lim in both Display and Text styles.
+        for style in [MathStyle::Display, MathStyle::Text] {
+            let lim_dl = engine
+                .layout_to_drawlist(r"\lim_{x\to 0}", &font, style, Color32::BLACK)
+                .expect("lim");
+            let lg = extract_glyphs(&lim_dl);
+            assert_eq!(lg.len(), 6);
+            let lim_min_y = lg[0..3]
+                .iter()
+                .map(|g| g.min_y)
+                .fold(f32::INFINITY, f32::min);
+            let lim_min_x = lg[0..3]
+                .iter()
+                .map(|g| g.min_x)
+                .fold(f32::INFINITY, f32::min);
+            let lim_max_x = lg[0..3]
+                .iter()
+                .map(|g| g.max_x)
+                .fold(f32::NEG_INFINITY, f32::max);
+            for (i, g) in lg[3..6].iter().enumerate() {
+                assert!(
+                    g.ty < -0.2,
+                    "lim ({style:?}) sub[{i}] ty={:.4} must be below baseline",
+                    g.ty
+                );
+                assert!(
+                    g.max_y < lim_min_y,
+                    "lim ({style:?}) sub[{i}] max_y {:.4} must be strictly below lim min_y {lim_min_y:.4}",
+                    g.max_y
+                );
+                assert!(
+                    g.max_x > lim_min_x && g.min_x < lim_max_x,
+                    "lim ({style:?}) sub[{i}] must sit horizontally under lim"
+                );
+            }
+        }
+
+        // \sum_{i=0}^{n} i^2: glyphs 0=\sum, 1=n, 2=i, 3==, 4=0, 5=i, 6=2
+        let sum_disp = engine
+            .layout_to_drawlist(
+                r"\sum_{i=0}^{n} i^2",
+                &font,
+                MathStyle::Display,
+                Color32::BLACK,
+            )
+            .expect("sum display");
+        let sd = extract_glyphs(&sum_disp);
+        assert_eq!(sd.len(), 7);
+        let sum_g = sd[0];
+        let sum_mid_y = 0.5 * (sum_g.min_y + sum_g.max_y);
+        assert!(
+            (sum_mid_y - 0.25).abs() < 0.1,
+            "display \\sum must be centered on math axis (~0.25em), got {sum_mid_y:.4}"
+        );
+        assert!(
+            sd[1].min_y > sum_g.max_y,
+            "display upper limit n min_y {:.4} must sit strictly above \\sum max_y {:.4}",
+            sd[1].min_y,
+            sum_g.max_y
+        );
+        for (i, g) in sd[2..5].iter().enumerate() {
+            assert!(
+                g.max_y < sum_g.min_y,
+                "display lower limit[{i}] max_y {:.4} must sit strictly below \\sum min_y {:.4}",
+                g.max_y,
+                sum_g.min_y
+            );
+        }
+        assert!(sd[5].ty.abs() < 1e-5, "summand i sits on baseline");
+        assert!(sd[6].ty > 0.3, "summand exponent 2 raised above baseline");
+
+        let sum_text = engine
+            .layout_to_drawlist(
+                r"\sum_{i=0}^{n} i^2",
+                &font,
+                MathStyle::Text,
+                Color32::BLACK,
+            )
+            .expect("sum text");
+        let st = extract_glyphs(&sum_text);
+        assert_eq!(st.len(), 7);
+        assert!(
+            st[1].ty > 0.2 && st[1].min_x >= st[0].max_x - 0.05,
+            "text upper limit n must sit above baseline and right of \\sum"
+        );
+        for (i, g) in st[2..5].iter().enumerate() {
+            assert!(
+                g.ty < -0.15 && g.min_x >= st[0].max_x - 0.05,
+                "text lower limit[{i}] must sit below baseline and right of \\sum"
+            );
+        }
+        assert!(st[5].ty.abs() < 1e-5, "text summand i sits on baseline");
+        assert!(
+            st[6].ty > 0.25,
+            "text summand exponent 2 raised above baseline"
         );
     }
 }
