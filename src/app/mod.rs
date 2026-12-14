@@ -7033,6 +7033,113 @@ mod tests {
     }
 
     #[test]
+    fn selection_and_hit_test_math_bounds_follow_script_vertical_extents() {
+        let mut app = make_clean_clipboard_test_app();
+        let layer_idx = app.doc().active_layer;
+
+        let make_math = |app: &mut DraftStudioApp,
+                         tex: &str,
+                         pos: Pos2,
+                         display: crate::model::MathDisplayMode|
+         -> u64 {
+            let id = app.doc_mut().alloc_id();
+            let mut m = crate::model::MathObject::new(id, pos);
+            m.latex = tex.to_string();
+            m.display = display;
+            app.doc_mut().layers[layer_idx].push_math(m);
+            id
+        };
+
+        for display in [
+            crate::model::MathDisplayMode::Display,
+            crate::model::MathDisplayMode::Inline,
+        ] {
+            let origin = Pos2::new(100.0, 200.0);
+            let id_base = make_math(&mut app, "x", origin, display);
+            let id_sup = make_math(&mut app, "x^2", Pos2::new(400.0, 200.0), display);
+            let id_sub = make_math(&mut app, "x_2", Pos2::new(700.0, 200.0), display);
+            let id_expr = make_math(
+                &mut app,
+                r"x^2 + y^2 + a_i",
+                Pos2::new(1000.0, 200.0),
+                display,
+            );
+
+            let get_m = |id: u64| {
+                app.doc().layers[layer_idx]
+                    .maths
+                    .iter()
+                    .find(|m| m.id == id)
+                    .expect("math")
+            };
+            let b_base = math_world_bounds(get_m(id_base));
+            let b_sup = math_world_bounds(get_m(id_sup));
+            let b_sub = math_world_bounds(get_m(id_sub));
+            let b_expr = math_world_bounds(get_m(id_expr));
+
+            // World coordinates are Y-down: smaller min.y is higher up; larger max.y is lower down.
+            assert!(
+                b_sup.min.y < b_base.min.y - 5.0,
+                "({display:?}) x^2 selection top {:.2} must extend above base x top {:.2}",
+                b_sup.min.y,
+                b_base.min.y
+            );
+            assert!(
+                b_sub.max.y > b_base.max.y + 4.0,
+                "({display:?}) x_2 selection bottom {:.2} must extend below base x bottom {:.2}",
+                b_sub.max.y,
+                b_base.max.y
+            );
+            assert!(
+                b_expr.min.y < b_base.min.y - 5.0 && b_expr.max.y > b_base.max.y + 4.0,
+                "({display:?}) x^2 + y^2 + a_i selection bounds {b_expr:?} must enclose both superscripts and subscript relative to {b_base:?}"
+            );
+
+            // Selection world bounds must match math_world_bounds / layout_latex bounds_em.
+            app.selected_objects.clear();
+            app.selected_objects.insert(SceneObjectRef::Math(id_expr));
+            let sel_b = app.selection_world_bounds().expect("selection bounds");
+            assert!(
+                (sel_b.min.x - b_expr.min.x).abs() < 1e-4
+                    && (sel_b.min.y - b_expr.min.y).abs() < 1e-4
+                    && (sel_b.max.x - b_expr.max.x).abs() < 1e-4
+                    && (sel_b.max.y - b_expr.max.y).abs() < 1e-4,
+                "selection_world_bounds {sel_b:?} != math_world_bounds {b_expr:?}"
+            );
+
+            // Hit-testing in world space hits superscript top of x^2 and NOT the inverted below-baseline region.
+            let sup_hit_pt = Pos2::new(b_sup.center().x, 0.5 * (b_sup.min.y + b_base.min.y));
+            assert_eq!(
+                app.hit_test_topmost_object(sup_hit_pt, 0.0),
+                Some(SceneObjectRef::Math(id_sup)),
+                "({display:?}) hit test must hit raised superscript of x^2"
+            );
+            let inverted_sup_miss = Pos2::new(b_sup.center().x, b_sub.max.y);
+            assert_ne!(
+                app.hit_test_topmost_object(inverted_sup_miss, 0.0),
+                Some(SceneObjectRef::Math(id_sup)),
+                "({display:?}) x^2 must not extend into subscript region"
+            );
+
+            // Hit-testing hits subscript bottom of x_2 and NOT the inverted above-baseline region.
+            let sub_hit_pt = Pos2::new(b_sub.center().x, 0.5 * (b_sub.max.y + b_base.max.y));
+            assert_eq!(
+                app.hit_test_topmost_object(sub_hit_pt, 0.0),
+                Some(SceneObjectRef::Math(id_sub)),
+                "({display:?}) hit test must hit lowered subscript of x_2"
+            );
+            let inverted_sub_miss = Pos2::new(b_sub.center().x, b_sup.min.y);
+            assert_ne!(
+                app.hit_test_topmost_object(inverted_sub_miss, 0.0),
+                Some(SceneObjectRef::Math(id_sub)),
+                "({display:?}) x_2 must not extend into superscript region"
+            );
+
+            app.doc_mut().layers[layer_idx].maths.clear();
+        }
+    }
+
+    #[test]
     fn parametric_editing_preserves_ids_undo_coalescing_persistence_and_svg() {
         let mut app = DraftStudioApp::new(
             Some(PathBuf::from("dummy.png")),

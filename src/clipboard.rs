@@ -4390,4 +4390,61 @@ mod tests {
         assert_eq!(p.color, [1, 2, 3, 255]);
         assert!((p.opacity - 0.8).abs() < 1e-6);
     }
+
+    #[test]
+    fn math_clipboard_bounds_follow_script_vertical_extents() {
+        for display in [
+            crate::model::MathDisplayMode::Display,
+            crate::model::MathDisplayMode::Inline,
+        ] {
+            let origin = Pos2::new(50.0, 120.0);
+            let bounds_for = |tex: &str| {
+                let mut doc = Document::new_blank("d", "d");
+                let mut m = crate::model::MathObject::new(10, origin);
+                m.latex = tex.to_string();
+                m.display = display;
+                let direct = math_world_bounds_clipboard(&m);
+                doc.layers[1].push_math(m);
+                let mut sel = HashSet::new();
+                sel.insert(SceneObjectRef::Math(10));
+                let payload = ClipboardPayload::from_selection(&doc, &sel).expect("payload");
+                let pb = payload.bounds_rect();
+                assert!(
+                    (pb.min.x - direct.min.x).abs() < 1e-4
+                        && (pb.min.y - direct.min.y).abs() < 1e-4
+                        && (pb.max.x - direct.max.x).abs() < 1e-4
+                        && (pb.max.y - direct.max.y).abs() < 1e-4,
+                    "{tex} ({display:?}): clipboard payload bounds {pb:?} != {direct:?}"
+                );
+                direct
+            };
+
+            let b_base = bounds_for("x");
+            let b_sup = bounds_for(r"x^2");
+            let b_sub = bounds_for(r"x_2");
+            let b_paired = bounds_for(r"x_2^3");
+            let b_expr = bounds_for(r"x^2 + y^2 + a_i");
+
+            assert!(
+                b_sup.min.y < b_base.min.y - 5.0,
+                "({display:?}) x^2 clipboard top {:.2} must extend above base x {:.2}",
+                b_sup.min.y,
+                b_base.min.y
+            );
+            assert!(
+                b_sub.max.y > b_base.max.y + 4.0,
+                "({display:?}) x_2 clipboard bottom {:.2} must extend below base x {:.2}",
+                b_sub.max.y,
+                b_base.max.y
+            );
+            assert!(
+                b_paired.min.y < b_base.min.y - 5.0 && b_paired.max.y > b_base.max.y + 4.0,
+                "({display:?}) x_2^3 clipboard bounds {b_paired:?} must extend both above and below {b_base:?}"
+            );
+            assert!(
+                b_expr.min.y < b_base.min.y - 5.0 && b_expr.max.y > b_base.max.y + 4.0,
+                "({display:?}) x^2 + y^2 + a_i clipboard bounds {b_expr:?} must extend both above and below {b_base:?}"
+            );
+        }
+    }
 }

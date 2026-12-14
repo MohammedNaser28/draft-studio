@@ -2073,6 +2073,11 @@ mod tests {
             r"\sum_{i=0}^{n} i^2",
             r"x^2",
             r"x_2",
+            r"x_i^2",
+            r"x_2^3",
+            r"x^{i+1}",
+            r"x_{i+1}",
+            r"x^2 + y^2 + a_i",
             // Additional math_validation formulas (matrices, cases, accents, radicals, large delimiters):
             r"x^2 + y^2 = z^2",
             r"\sqrt{x^2+y^2}",
@@ -2410,6 +2415,231 @@ mod tests {
             st[6].ty > 0.25,
             "text summand exponent 2 raised above baseline"
         );
+    }
+
+    #[test]
+    fn paired_and_compound_scripts_vertical_positions() {
+        let font = MathFont::stix_two_math().expect("stix");
+        let engine = MathLayoutEngine::new(&font);
+
+        for style in [MathStyle::Display, MathStyle::Text] {
+            // Paired scripts: x_i^2 -> [x, 2(sup), i(sub)] or [x, sub, sup] (verify via native/geometry)
+            // In latex-rust attach_scripts_to_box: sup is emitted before sub.
+            let dl_xi2 = engine
+                .layout_to_drawlist(r"x_i^2", &font, style, Color32::BLACK)
+                .expect("x_i^2");
+            let g_xi2 = extract_glyphs(&dl_xi2);
+            assert_eq!(g_xi2.len(), 3);
+            let (base, sup, sub) = (g_xi2[0], g_xi2[1], g_xi2[2]);
+            assert!(
+                base.ty.abs() < 1e-5,
+                "x_i^2 ({style:?}): base x on baseline"
+            );
+            assert!(
+                sup.ty > 0.3 && sup.max_y > base.max_y && sup.min_y > 0.25,
+                "x_i^2 ({style:?}): sup 2 must sit above base x (sup={sup:?}, base={base:?})"
+            );
+            assert!(
+                sub.ty < -0.15 && sub.min_y < base.min_y,
+                "x_i^2 ({style:?}): sub i must sit below base x (sub={sub:?}, base={base:?})"
+            );
+            assert!(
+                sup.ty > base.ty && base.ty > sub.ty && sup.min_y > sub.max_y,
+                "x_i^2 ({style:?}): paired scripts must preserve sup > base > sub vertical order"
+            );
+
+            // Paired scripts: x_2^3 -> [x, 3(sup), 2(sub)]
+            let dl_x23 = engine
+                .layout_to_drawlist(r"x_2^3", &font, style, Color32::BLACK)
+                .expect("x_2^3");
+            let g_x23 = extract_glyphs(&dl_x23);
+            assert_eq!(g_x23.len(), 3);
+            let (base, sup, sub) = (g_x23[0], g_x23[1], g_x23[2]);
+            assert!(
+                base.ty.abs() < 1e-5,
+                "x_2^3 ({style:?}): base x on baseline"
+            );
+            assert!(
+                sup.ty > 0.3 && sup.max_y > base.max_y && sup.min_y > 0.25,
+                "x_2^3 ({style:?}): sup 3 must sit above base x"
+            );
+            assert!(
+                sub.ty < -0.15 && sub.min_y < base.min_y,
+                "x_2^3 ({style:?}): sub 2 must sit below base x"
+            );
+            assert!(
+                sup.min_y > sub.max_y,
+                "x_2^3 ({style:?}): sup 3 min_y {:.4} must stay above sub 2 max_y {:.4}",
+                sup.min_y,
+                sub.max_y
+            );
+
+            // Compound superscript row: x^{i+1} -> [x, i, +, 1]
+            let dl_sup_row = engine
+                .layout_to_drawlist(r"x^{i+1}", &font, style, Color32::BLACK)
+                .expect("x^{i+1}");
+            let g_sup = extract_glyphs(&dl_sup_row);
+            assert_eq!(g_sup.len(), 4);
+            assert!(
+                g_sup[0].ty.abs() < 1e-5,
+                "x^{{i+1}} ({style:?}): base x on baseline"
+            );
+            let sup_ty = g_sup[1].ty;
+            assert!(
+                sup_ty > 0.3,
+                "x^{{i+1}} ({style:?}): compound superscript baseline {sup_ty:.4} must be > 0.3"
+            );
+            for (idx, g) in g_sup[1..4].iter().enumerate() {
+                assert!(
+                    (g.ty - sup_ty).abs() < 1e-4,
+                    "x^{{i+1}} ({style:?}): compound sup glyph[{idx}] ty={:.4} != row {sup_ty:.4}",
+                    g.ty
+                );
+                assert!(
+                    g.min_y > 0.2,
+                    "x^{{i+1}} ({style:?}): compound sup glyph[{idx}] min_y={:.4} must sit above baseline",
+                    g.min_y
+                );
+            }
+            assert!(
+                g_sup[1].max_y > g_sup[0].max_y && g_sup[3].max_y > g_sup[0].max_y,
+                "x^{{i+1}} ({style:?}): compound superscript glyphs must extend above base x"
+            );
+
+            // Compound subscript row: x_{i+1} -> [x, i, +, 1]
+            let dl_sub_row = engine
+                .layout_to_drawlist(r"x_{i+1}", &font, style, Color32::BLACK)
+                .expect("x_{i+1}");
+            let g_sub = extract_glyphs(&dl_sub_row);
+            assert_eq!(g_sub.len(), 4);
+            assert!(
+                g_sub[0].ty.abs() < 1e-5,
+                "x_{{i+1}} ({style:?}): base x on baseline"
+            );
+            let sub_ty = g_sub[1].ty;
+            assert!(
+                sub_ty < -0.15,
+                "x_{{i+1}} ({style:?}): compound subscript baseline {sub_ty:.4} must be < -0.15"
+            );
+            for (idx, g) in g_sub[1..4].iter().enumerate() {
+                assert!(
+                    (g.ty - sub_ty).abs() < 1e-4,
+                    "x_{{i+1}} ({style:?}): compound sub glyph[{idx}] ty={:.4} != row {sub_ty:.4}",
+                    g.ty
+                );
+            }
+            assert!(
+                g_sub[1].min_y < g_sub[0].min_y && g_sub[3].min_y < g_sub[0].min_y,
+                "x_{{i+1}} ({style:?}): compound subscript glyphs must extend below base x"
+            );
+
+            // Exact reported expression: x^2 + y^2 + a_i -> [x, 2, +, y, 2, +, a, i]
+            let dl_expr = engine
+                .layout_to_drawlist(r"x^2 + y^2 + a_i", &font, style, Color32::BLACK)
+                .expect("x^2 + y^2 + a_i");
+            let ge = extract_glyphs(&dl_expr);
+            assert_eq!(ge.len(), 8);
+            for (label, idx) in [("x", 0), ("+", 2), ("y", 3), ("+", 5), ("a", 6)] {
+                assert!(
+                    ge[idx].ty.abs() < 1e-5,
+                    "x^2 + y^2 + a_i ({style:?}): base '{label}' ty={:.4} must sit on baseline",
+                    ge[idx].ty
+                );
+            }
+            // Superscripts 2 (indices 1 and 4)
+            assert!(
+                ge[1].ty > 0.3 && ge[1].min_y > 0.25 && ge[1].max_y > ge[0].max_y,
+                "x^2 + y^2 + a_i ({style:?}): first exponent 2 must sit above x"
+            );
+            assert!(
+                ge[4].ty > 0.3 && ge[4].min_y > 0.25 && ge[4].max_y > ge[3].max_y,
+                "x^2 + y^2 + a_i ({style:?}): second exponent 2 must sit above y"
+            );
+            assert!(
+                (ge[1].ty - ge[4].ty).abs() < 0.05,
+                "x^2 + y^2 + a_i ({style:?}): exponents on x and y must have matching vertical shift"
+            );
+            // Subscript i (index 7) on base a (index 6)
+            assert!(
+                ge[7].ty < -0.15 && ge[7].min_y < ge[6].min_y && ge[7].max_y < ge[1].min_y,
+                "x^2 + y^2 + a_i ({style:?}): subscript i must sit below a and well below exponents"
+            );
+        }
+    }
+
+    #[test]
+    fn bounds_em_reflects_superscript_and_subscript_vertical_extents() {
+        let font = MathFont::stix_two_math().expect("stix");
+        let engine = MathLayoutEngine::new(&font);
+
+        for style in [MathStyle::Display, MathStyle::Text] {
+            let base_dl = engine
+                .layout_to_drawlist("x", &font, style, Color32::BLACK)
+                .expect("x");
+            let base_b = base_dl.bounds_em;
+
+            for tex in [r"x^2", r"x^{i+1}"] {
+                let dl = engine
+                    .layout_to_drawlist(tex, &font, style, Color32::BLACK)
+                    .expect(tex);
+                let b = dl.bounds_em;
+                assert!(
+                    b.max_y > base_b.max_y + 0.15 && b.max_y > 0.55,
+                    "{tex} ({style:?}): bounds_em.max_y={:.4} must extend above base x max_y={:.4}",
+                    b.max_y,
+                    base_b.max_y
+                );
+                assert!(
+                    (b.min_y - base_b.min_y).abs() < 1e-4,
+                    "{tex} ({style:?}): superscript-only bounds_em.min_y={:.4} should match base {:.4}",
+                    b.min_y,
+                    base_b.min_y
+                );
+                assert!(
+                    (dl.bounds.min.y + b.max_y).abs() < 1e-5
+                        && (dl.bounds.max.y + b.min_y).abs() < 1e-5,
+                    "{tex} ({style:?}): egui y-down bounds must mirror bounds_em"
+                );
+            }
+
+            for tex in [r"x_2", r"x_{i+1}"] {
+                let dl = engine
+                    .layout_to_drawlist(tex, &font, style, Color32::BLACK)
+                    .expect(tex);
+                let b = dl.bounds_em;
+                assert!(
+                    b.min_y < -0.15 && b.min_y < base_b.min_y - 0.1,
+                    "{tex} ({style:?}): bounds_em.min_y={:.4} must extend below baseline and base x min_y={:.4}",
+                    b.min_y,
+                    base_b.min_y
+                );
+                assert!(
+                    (dl.bounds.min.y + b.max_y).abs() < 1e-5
+                        && (dl.bounds.max.y + b.min_y).abs() < 1e-5,
+                    "{tex} ({style:?}): egui y-down bounds must mirror bounds_em"
+                );
+            }
+
+            for tex in [r"x_i^2", r"x_2^3", r"x^2 + y^2 + a_i"] {
+                let dl = engine
+                    .layout_to_drawlist(tex, &font, style, Color32::BLACK)
+                    .expect(tex);
+                let b = dl.bounds_em;
+                assert!(
+                    b.max_y > base_b.max_y + 0.15 && b.min_y < base_b.min_y - 0.1,
+                    "{tex} ({style:?}): bounds_em [{:.4}, {:.4}] must extend both above and below base x [{:.4}, {:.4}]",
+                    b.min_y,
+                    b.max_y,
+                    base_b.min_y,
+                    base_b.max_y
+                );
+                assert!(
+                    (dl.bounds.min.y + b.max_y).abs() < 1e-5
+                        && (dl.bounds.max.y + b.min_y).abs() < 1e-5,
+                    "{tex} ({style:?}): egui y-down bounds must mirror bounds_em"
+                );
+            }
+        }
     }
 }
 
