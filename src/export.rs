@@ -1494,7 +1494,12 @@ mod tests {
         assert_eq!(svg_canonical, svg_after_lod);
 
         // Clearing render_cache completely -> SVG export must STILL stay bit-for-bit identical!
-        doc.layers[0].strokes.get_mut(0).unwrap().render_cache.clear();
+        doc.layers[0]
+            .strokes
+            .get_mut(0)
+            .unwrap()
+            .render_cache
+            .clear();
         let svg_uncached = render_svg_string(&doc);
         assert_eq!(svg_canonical, svg_uncached);
     }

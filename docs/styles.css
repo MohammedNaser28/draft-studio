@@ -147,6 +147,10 @@ button {
   border: 0;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .container {
   max-width: var(--max-w);
   margin: 0 auto;
@@ -1187,6 +1191,8 @@ button {
 .linux-commands {
   position: relative;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 8px;
   margin-top: auto;
   padding: 12px 48px 12px 12px;
@@ -1292,6 +1298,8 @@ button {
 
 .terminal-pre {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
   background: var(--paper);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -1301,6 +1309,26 @@ button {
   line-height: 1.8;
   color: var(--ink);
   overflow-x: auto;
+}
+
+details.source-box {
+  display: block;
+}
+
+details.source-box > summary {
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+details.source-box[open] > summary {
+  margin-bottom: 12px;
+}
+
+#release-notes-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .terminal-pre .prompt {
@@ -1319,6 +1347,7 @@ button {
   text-align: center;
   font-size: 13.5px;
   color: var(--text-muted);
+  overflow-wrap: anywhere;
 }
 
 /* ── Footer ─────────────────────────────────────────────────────────────── */
@@ -1425,7 +1454,7 @@ button {
     grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
   }
   .source-box {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 16px;
   }
 }
@@ -1433,7 +1462,7 @@ button {
 @media (max-width: 960px) {
   .feature-row,
   .feature-row.reverse {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 24px;
   }
   .feature-row.reverse .feature-text,
@@ -1441,7 +1470,7 @@ button {
     order: initial;
   }
   .split-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .surface-controls {
     flex-direction: column;
@@ -1489,7 +1518,7 @@ button {
     padding: 0 16px;
   }
   .platform-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .platform-card {
     padding: 20px;

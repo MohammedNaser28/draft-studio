@@ -3941,7 +3941,6 @@ mod tests {
         assert!(!cache.vertices.is_empty());
     }
 
-
     #[test]
     fn centripetal_catmull_rom_avoids_overshoot_on_unequal_spacing() {
         // Unequal spacing: short 1.5-unit entry followed by 40-unit fast segment then 1.5-unit turn
@@ -4063,7 +4062,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn incremental_active_mesh_builder_matches_full_on_finish_and_benchmarks_speedup() {
         use crate::brush::refresh_stroke_cache;
@@ -4171,8 +4169,6 @@ mod tests {
 
     #[test]
     fn zoom_lod_negative_coords_and_unit_aa_normals_stay_valid() {
-        
-
         let pts: Vec<StrokePoint> = (0..=20)
             .map(|i| {
                 let a = (i as f32 / 20.0) * TAU * 1.25;
@@ -4234,7 +4230,6 @@ mod tests {
             assert!((idx as usize) < stroke.render_cache.vertices.len());
         }
     }
-
 
     #[test]
     fn active_mesh_builder_handles_all_brushes_sharp_seams_loops_and_midstroke_zoom() {

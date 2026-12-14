@@ -2800,9 +2800,9 @@ impl DraftStudioApp {
                     };
                     let mut style = text_obj.typography.clone();
                     style.font_size_px = (style.font_size_px * cam.zoom).max(1.0);
-                    let layout = self
-                        .text_engine
-                        .layout_text(&text_obj.plain_text(), &style, max_w);
+                    let layout =
+                        self.text_engine
+                            .layout_text(&text_obj.plain_text(), &style, max_w);
                     prepared.insert((layer_idx, text_id), layout);
                 }
             } else {
@@ -2824,9 +2824,9 @@ impl DraftStudioApp {
                     };
                     let mut style = text_obj.typography.clone();
                     style.font_size_px = (style.font_size_px * cam.zoom).max(1.0);
-                    let layout = self
-                        .text_engine
-                        .layout_text(&text_obj.plain_text(), &style, max_w);
+                    let layout =
+                        self.text_engine
+                            .layout_text(&text_obj.plain_text(), &style, max_w);
                     prepared.insert((layer_idx, text_obj.id), layout);
                 }
             }
@@ -6444,11 +6444,11 @@ impl eframe::App for DraftStudioApp {
 mod tests {
     use super::*;
     use crate::export::render_svg_string;
-    use crate::perf::fixtures::build_benchmark_doc;
-    use draft_studio::perf_report::percentile_ms;
     use crate::model::StrokePoint;
+    use crate::perf::fixtures::build_benchmark_doc;
     use crate::shapes::ShapeStyle;
     use crate::ui::SelectionCategory;
+    use draft_studio::perf_report::percentile_ms;
 
     #[test]
     fn all_nine_shapes_can_be_built_persisted_undone_and_exported() {
@@ -6735,9 +6735,15 @@ mod tests {
         assert!(app.selected_objects.contains(&SceneObjectRef::Stroke(s)));
         assert!(app.selected_objects.contains(&SceneObjectRef::Shape(sh)));
         assert!(app.selected_objects.contains(&SceneObjectRef::Image(im)));
-        assert!(!app.selected_objects.contains(&SceneObjectRef::Text(999_999)));
-        assert!(!app.selected_objects.contains(&SceneObjectRef::Math(999_999)));
-        assert!(!app.selected_objects.contains(&SceneObjectRef::Stroke(999_999)));
+        assert!(!app
+            .selected_objects
+            .contains(&SceneObjectRef::Text(999_999)));
+        assert!(!app
+            .selected_objects
+            .contains(&SceneObjectRef::Math(999_999)));
+        assert!(!app
+            .selected_objects
+            .contains(&SceneObjectRef::Stroke(999_999)));
     }
 
     #[test]
@@ -6810,14 +6816,24 @@ mod tests {
             .iter()
             .flat_map(|l| l.texts.iter())
             .find(|x| x.id == t)
-            .map(|x| (x.box_width, x.box_height, x.transform.rotation, x.transform.scale))
+            .map(|x| {
+                (
+                    x.box_width,
+                    x.box_height,
+                    x.transform.rotation,
+                    x.transform.scale,
+                )
+            })
             .expect("text");
 
         app.flip_selection(true);
 
         // Text: drag-resize semantics — anchor mirrored, box/rotation/scale untouched.
         let (tx2, ty2) = text_pos(&app, t);
-        assert!((tx2 - (2.0 * pivot.x - tx)).abs() < 1e-3, "text flip x {tx2}");
+        assert!(
+            (tx2 - (2.0 * pivot.x - tx)).abs() < 1e-3,
+            "text flip x {tx2}"
+        );
         assert!((ty2 - ty).abs() < 1e-3);
         let text_after = app
             .doc()
@@ -6826,12 +6842,18 @@ mod tests {
             .flat_map(|l| l.texts.iter())
             .find(|x| x.id == t)
             .expect("text");
-        assert_eq!((text_after.box_width, text_after.box_height), (text_box.0, text_box.1));
+        assert_eq!(
+            (text_after.box_width, text_after.box_height),
+            (text_box.0, text_box.1)
+        );
         assert_eq!(text_after.transform.rotation, text_box.2);
         assert_eq!(text_after.transform.scale, text_box.3);
         // Math: established transform flip (position mirrored, scale sign flipped).
         let (mx2, _, mrot2, mscale_x2, _) = math_tf(&app, m);
-        assert!((mx2 - (2.0 * pivot.x - mx)).abs() < 1e-3, "math flip x {mx2}");
+        assert!(
+            (mx2 - (2.0 * pivot.x - mx)).abs() < 1e-3,
+            "math flip x {mx2}"
+        );
         assert!((mrot2 + mrot).abs() < 1e-3);
         assert!(mscale_x2 < 0.0 && mscale_x > 0.0);
     }
@@ -6923,7 +6945,10 @@ mod tests {
         app.rotate_selection(0.5);
         app.scale_selection(2.0, 2.0);
         app.nudge_selection_or_vertex(Vec2::new(10.0, 0.0));
-        assert!(app.undo_stack.is_empty(), "locked-layer transform pushed undo");
+        assert!(
+            app.undo_stack.is_empty(),
+            "locked-layer transform pushed undo"
+        );
         assert_eq!(text_pos(&app, t), before);
     }
 
@@ -6948,7 +6973,11 @@ mod tests {
         assert_eq!(text_pos(&app, t), (tx0, ty0));
         let (mx1, my1, _, _, _) = math_tf(&app, m);
         assert!((mx1 - mx0).abs() < 1e-3 && (my1 - my0).abs() < 1e-3);
-        assert_eq!(app.selected_objects.len(), 5, "undo must preserve all-kind selection");
+        assert_eq!(
+            app.selected_objects.len(),
+            5,
+            "undo must preserve all-kind selection"
+        );
     }
 
     #[test]
@@ -8272,7 +8301,9 @@ mod tests {
             .collect();
         let snapshot_first_point = snapshot_layers[0].strokes[0].points[0].pos();
         // Shared backing: snapshot and "before edit" share the same Arc<Vec<...>> allocation.
-        assert!(snapshot_layers[0].strokes.ptr_eq(&baseline_layers[0].strokes));
+        assert!(snapshot_layers[0]
+            .strokes
+            .ptr_eq(&baseline_layers[0].strokes));
 
         // Mutate original: change one stroke point (COW stroke + COW list).
         {
@@ -8282,13 +8313,22 @@ mod tests {
             refresh_stroke_cache(stroke);
         }
         // Mutate original: push a new stroke.
-        let mut extra = build_benchmark_doc(1, 8, false).layers.pop().unwrap().strokes[0].as_ref().clone();
+        let mut extra = build_benchmark_doc(1, 8, false)
+            .layers
+            .pop()
+            .unwrap()
+            .strokes[0]
+            .as_ref()
+            .clone();
         extra.id = 999999;
         app.docs[0].layers[0].strokes.push(extra);
 
         // Snapshot must remain unchanged.
         assert_eq!(snapshot_layers[0].strokes.len(), 32);
-        assert_eq!(snapshot_layers[0].strokes[0].points[0].pos(), snapshot_first_point);
+        assert_eq!(
+            snapshot_layers[0].strokes[0].points[0].pos(),
+            snapshot_first_point
+        );
         let snapshot_ids_after: Vec<Vec<u64>> = snapshot_layers
             .iter()
             .map(|l| l.strokes.iter().map(|s| s.id).collect())
@@ -8296,19 +8336,29 @@ mod tests {
         assert_eq!(snapshot_ids, snapshot_ids_after);
         // Original diverged.
         assert_eq!(app.docs[0].layers[0].strokes.len(), 33);
-        assert!((app.docs[0].layers[0].strokes[0].points[0].x - (snapshot_first_point.x + 99.0)).abs() < 0.001);
+        assert!(
+            (app.docs[0].layers[0].strokes[0].points[0].x - (snapshot_first_point.x + 99.0)).abs()
+                < 0.001
+        );
 
         // Undo should restore the pre-edit baseline.
         app.undo();
-        assert_eq!(app.doc().layers[0].strokes.len(), baseline_layers[0].strokes.len());
-        assert!((app.doc().layers[0].strokes[0].points[0].pos().x - baseline_layers[0].strokes[0].points[0].pos().x).abs() < 0.001);
+        assert_eq!(
+            app.doc().layers[0].strokes.len(),
+            baseline_layers[0].strokes.len()
+        );
+        assert!(
+            (app.doc().layers[0].strokes[0].points[0].pos().x
+                - baseline_layers[0].strokes[0].points[0].pos().x)
+                .abs()
+                < 0.001
+        );
         assert_eq!(app.selected_objects, baseline_selected);
         assert_eq!(app.doc().settings, baseline_settings);
 
         // Redo should restore mutated state.
         app.redo();
         assert_eq!(app.doc().layers[0].strokes.len(), 33);
-
     }
 
     #[test]
@@ -8946,7 +8996,10 @@ mod tests {
         assert!(committed_ok.render_cache.outline_valid);
         assert_eq!(committed_ok.render_cache.tessellation_scale, ok_scale);
         assert_eq!(committed_ok.render_cache.bounds, ok_bounds);
-        assert_eq!(committed_ok.render_cache.outline, ok_outline, "already-valid fragment cache must not be rebuilt");
+        assert_eq!(
+            committed_ok.render_cache.outline, ok_outline,
+            "already-valid fragment cache must not be rebuilt"
+        );
 
         let committed_live = strokes.iter().find(|s| s.id == 101).expect("live frag");
         assert!(committed_live.render_cache.valid);
@@ -10427,8 +10480,8 @@ mod tests {
 
         // Exercise both canonical and custom z-order paths across repeated zoom-in and zoom-out sweeps.
         let zoom_levels = [
-            1.0_f32, 1.5, 2.25, 3.5, 4.5, 2.5, 1.25, 1.0, 0.75, 0.5, 0.35, 0.25, 0.18, 0.12,
-            0.5, 1.0, 3.0, 0.2, 0.12,
+            1.0_f32, 1.5, 2.25, 3.5, 4.5, 2.5, 1.25, 1.0, 0.75, 0.5, 0.35, 0.25, 0.18, 0.12, 0.5,
+            1.0, 3.0, 0.2, 0.12,
         ];
 
         for use_custom_z_order in [false, true] {
@@ -10447,7 +10500,10 @@ mod tests {
                 let pad = 48.0 / z_eff;
                 let world_view = Rect::from_center_size(
                     Pos2::new(cam.center[0], cam.center[1]),
-                    Vec2::new(vp.width() / z_eff + pad * 2.0, vp.height() / z_eff + pad * 2.0),
+                    Vec2::new(
+                        vp.width() / z_eff + pad * 2.0,
+                        vp.height() / z_eff + pad * 2.0,
+                    ),
                 );
 
                 let uploads_before = app.text_engine.glyph_atlas.upload_count();
@@ -10504,12 +10560,10 @@ mod tests {
                             for quad in m.vertices.chunks_exact(4) {
                                 let x0 = (quad[0].uv.x * atlas_w as f32).round() as usize;
                                 let y0 = (quad[0].uv.y * atlas_h as f32).round() as usize;
-                                let x1 = (quad[2].uv.x * atlas_w as f32)
-                                    .round()
-                                    .min(atlas_w as f32) as usize;
-                                let y1 = (quad[2].uv.y * atlas_h as f32)
-                                    .round()
-                                    .min(atlas_h as f32) as usize;
+                                let x1 = (quad[2].uv.x * atlas_w as f32).round().min(atlas_w as f32)
+                                    as usize;
+                                let y1 = (quad[2].uv.y * atlas_h as f32).round().min(atlas_h as f32)
+                                    as usize;
                                 let mut nz = 0usize;
                                 for y in y0..y1 {
                                     for x in x0..x1 {
@@ -10566,7 +10620,10 @@ mod tests {
             vp,
             &ctx,
         );
-        assert_eq!(app.doc().settings.writing_direction(), WritingDirection::Ltr);
+        assert_eq!(
+            app.doc().settings.writing_direction(),
+            WritingDirection::Ltr
+        );
         assert_eq!(
             app.doc().settings.active_notebook_margin_position(),
             NotebookMarginPosition::Auto
@@ -10596,7 +10653,10 @@ mod tests {
         ar_text.typography.direction = crate::text::TextDirection::Rtl;
         ar_text.set_plain_text("مرحبا بكم في الاستوديو");
         app.doc_mut().layers[layer_idx].push_text(ar_text);
-        assert_eq!(app.doc().settings.writing_direction(), WritingDirection::Ltr);
+        assert_eq!(
+            app.doc().settings.writing_direction(),
+            WritingDirection::Ltr
+        );
         assert_eq!(
             app.doc().settings.resolved_notebook_margin_side(),
             Some(ResolvedMarginSide::Left)
@@ -10609,7 +10669,10 @@ mod tests {
             vp,
             &ctx,
         );
-        assert_eq!(app.doc().settings.writing_direction(), WritingDirection::Rtl);
+        assert_eq!(
+            app.doc().settings.writing_direction(),
+            WritingDirection::Rtl
+        );
         assert_eq!(
             app.doc().settings.resolved_notebook_margin_side(),
             Some(ResolvedMarginSide::Right)
@@ -10619,8 +10682,7 @@ mod tests {
             .ensure_surface_mesh(&ctx, vp, &app.docs[active]);
         let _ = app.grid_cache.ensure_mesh(vp, &app.docs[active], 1.0);
         assert_eq!(
-            app.grid_cache.surface_cache.generation_count,
-            surf_gens_before,
+            app.grid_cache.surface_cache.generation_count, surf_gens_before,
             "writing direction change must not regenerate surface texture"
         );
         assert_eq!(app.grid_cache.rebuild_count, pat_rebuilds_before + 1);
@@ -10725,8 +10787,8 @@ mod tests {
 
         // 1. Add an image centered at (0, 0).
         let png = make_test_png(64, 64, &vec![200u8; 64 * 64 * 4]);
-        let (w, h, decoded) = crate::image::decode_image_bytes(ImageFormat::Png, &png)
-            .expect("decode test png");
+        let (w, h, decoded) =
+            crate::image::decode_image_bytes(ImageFormat::Png, &png).expect("decode test png");
         let imported = ImportedImage {
             name: "photo.png".into(),
             format: ImageFormat::Png,
@@ -11119,11 +11181,13 @@ mod tests {
             true,
         );
         assert_eq!(
-            app.doc().camera.center, c_panel,
+            app.doc().camera.center,
+            c_panel,
             "scrolling over floating panel must not pan canvas"
         );
         assert_eq!(
-            app.doc().camera.zoom, z_panel,
+            app.doc().camera.zoom,
+            z_panel,
             "Ctrl+scrolling over floating panel must not zoom canvas"
         );
     }

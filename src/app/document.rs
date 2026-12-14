@@ -215,11 +215,14 @@ impl DraftStudioApp {
             }) || layer.images.iter().any(|im| {
                 self.selected_objects
                     .contains(&SceneObjectRef::Image(im.id))
-            }) || layer.texts.iter().any(|t| {
-                self.selected_objects.contains(&SceneObjectRef::Text(t.id))
-            }) || layer.maths.iter().any(|m| {
-                self.selected_objects.contains(&SceneObjectRef::Math(m.id))
-            });
+            }) || layer
+                .texts
+                .iter()
+                .any(|t| self.selected_objects.contains(&SceneObjectRef::Text(t.id)))
+                || layer
+                    .maths
+                    .iter()
+                    .any(|m| self.selected_objects.contains(&SceneObjectRef::Math(m.id)));
             if has_any {
                 affected.push(li);
             }
@@ -1064,22 +1067,19 @@ impl DraftStudioApp {
             .iter()
             .filter(|layer| !layer.locked)
             .any(|layer| {
-                layer
-                    .strokes
+                layer.strokes.iter().any(|s| {
+                    self.selected_objects
+                        .contains(&SceneObjectRef::Stroke(s.id))
+                }) || layer.shapes.iter().any(|sh| {
+                    self.selected_objects
+                        .contains(&SceneObjectRef::Shape(sh.id))
+                }) || layer.images.iter().any(|im| {
+                    self.selected_objects
+                        .contains(&SceneObjectRef::Image(im.id))
+                }) || layer
+                    .texts
                     .iter()
-                    .any(|s| self.selected_objects.contains(&SceneObjectRef::Stroke(s.id)))
-                    || layer
-                        .shapes
-                        .iter()
-                        .any(|sh| self.selected_objects.contains(&SceneObjectRef::Shape(sh.id)))
-                    || layer
-                        .images
-                        .iter()
-                        .any(|im| self.selected_objects.contains(&SceneObjectRef::Image(im.id)))
-                    || layer
-                        .texts
-                        .iter()
-                        .any(|t| self.selected_objects.contains(&SceneObjectRef::Text(t.id)))
+                    .any(|t| self.selected_objects.contains(&SceneObjectRef::Text(t.id)))
                     || layer
                         .maths
                         .iter()
@@ -1262,10 +1262,8 @@ impl DraftStudioApp {
             // so glyphs are never mirrored or distorted.
             for t in &mut layer.texts {
                 if selected.contains(&SceneObjectRef::Text(t.id)) {
-                    t.transform.position[0] =
-                        pivot.x + (t.transform.position[0] - pivot.x) * sx;
-                    t.transform.position[1] =
-                        pivot.y + (t.transform.position[1] - pivot.y) * sy;
+                    t.transform.position[0] = pivot.x + (t.transform.position[0] - pivot.x) * sx;
+                    t.transform.position[1] = pivot.y + (t.transform.position[1] - pivot.y) * sy;
                     t.box_width = (t.box_width * sx.abs()).max(20.0);
                     t.box_height = (t.box_height * sy.abs()).max(20.0);
                 }

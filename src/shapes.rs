@@ -5,17 +5,13 @@
 //! - `Transform`: world-space position, rotation, and scale (`T * R * S * local`).
 //! - `ShapeStyle`: stroke color, fill color, fill toggle, stroke width, and opacity.
 
-pub use crate::shape_data::{ShapeGeometry, ShapeKind, ShapeStyle, VectorShape};
 use crate::model_egui::*;
+pub use crate::shape_data::{ShapeGeometry, ShapeKind, ShapeStyle, VectorShape};
 pub use crate::transform::Transform;
 use crate::transform::{clean_f32, normalize_angle_rad, sanitize_scale_component, EPS, MIN_SCALE};
 use egui::{Color32, Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
-
-
-
-
 
 // ============================================================================
 // Pure geometric helper functions
