@@ -11565,4 +11565,149 @@ mod tests {
         assert!(app.doc().layers[layer_idx].texts.is_empty());
         assert!(app.doc().layers[layer_idx].maths.is_empty());
     }
+
+    #[test]
+    fn select_hit_testing_non_rotated_text_and_math_respects_bounds_and_tolerance() {
+        let mut app = make_clean_clipboard_test_app();
+        let layer_idx = app.doc().active_layer;
+        app.doc_mut().layers[layer_idx] = Layer::new(1, "SelectNonRotated");
+
+        let text_id = app.doc_mut().alloc_id();
+        let mut text = crate::model::TextObject::new(text_id, Pos2::new(20.0, 30.0));
+        text.set_plain_text("Sample");
+        text.set_measured_bounds(Rect::from_min_size(Pos2::ZERO, Vec2::new(120.0, 24.0)));
+        app.doc_mut().layers[layer_idx].push_text(text);
+
+        let math_id = app.doc_mut().alloc_id();
+        let mut math = crate::model::MathObject::new(math_id, Pos2::new(300.0, 40.0));
+        math.latex = "x^2 + 1".to_string();
+        app.doc_mut().layers[layer_idx].push_math(math);
+
+        let text_wb = app.doc().layers[layer_idx].texts[0].world_bounds();
+        let math_wb = app.doc().layers[layer_idx].maths[0].world_bounds();
+
+        for use_custom_z in [false, true] {
+            if use_custom_z {
+                app.doc_mut().layers[layer_idx].ensure_z_order_populated();
+            }
+
+            // Interior hits.
+            assert_eq!(
+                app.hit_test_topmost_object(text_wb.center(), 2.0),
+                Some(SceneObjectRef::Text(text_id))
+            );
+            assert_eq!(
+                app.hit_test_all_objects(text_wb.center(), 2.0),
+                vec![SceneObjectRef::Text(text_id)]
+            );
+            assert_eq!(
+                app.hit_test_topmost_object(math_wb.center(), 2.0),
+                Some(SceneObjectRef::Math(math_id))
+            );
+            assert_eq!(
+                app.hit_test_all_objects(math_wb.center(), 2.0),
+                vec![SceneObjectRef::Math(math_id)]
+            );
+
+            // Edge tolerance hit just outside bounds, and miss well outside tolerance.
+            let text_near_edge = Pos2::new(text_wb.max.x + 3.0, text_wb.center().y);
+            let math_near_edge = Pos2::new(math_wb.max.x + 3.0, math_wb.center().y);
+            assert_eq!(
+                app.hit_test_topmost_object(text_near_edge, 5.0),
+                Some(SceneObjectRef::Text(text_id))
+            );
+            assert_eq!(
+                app.hit_test_topmost_object(math_near_edge, 5.0),
+                Some(SceneObjectRef::Math(math_id))
+            );
+
+            let text_outside = Pos2::new(text_wb.max.x + 12.0, text_wb.center().y);
+            let math_outside = Pos2::new(math_wb.max.x + 12.0, math_wb.center().y);
+            assert_eq!(app.hit_test_topmost_object(text_outside, 5.0), None);
+            assert!(app.hit_test_all_objects(text_outside, 5.0).is_empty());
+            assert_eq!(app.hit_test_topmost_object(math_outside, 5.0), None);
+            assert!(app.hit_test_all_objects(math_outside, 5.0).is_empty());
+        }
+    }
+
+    #[test]
+    fn select_hit_testing_rotated_text_and_math_avoids_aabb_corner_false_positives() {
+        let mut app = make_clean_clipboard_test_app();
+        let layer_idx = app.doc().active_layer;
+        app.doc_mut().layers[layer_idx] = Layer::new(1, "SelectRotated");
+
+        // Long narrow rotated TextObject at 45 degrees (large empty AABB corners).
+        let text_id = app.doc_mut().alloc_id();
+        let mut text = crate::model::TextObject::new(text_id, Pos2::new(0.0, 0.0));
+        text.set_plain_text("Long horizontal text line");
+        text.set_measured_bounds(Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 20.0)));
+        text.transform.rotation = std::f32::consts::FRAC_PI_4;
+        let text_aabb = text.world_bounds();
+        let text_empty_corner = Pos2::new(text_aabb.max.x - 6.0, text_aabb.min.y + 6.0);
+        let text_hit = text.transform.local_to_world(Pos2::new(120.0, 10.0));
+
+        // Underlying filled shape positioned inside the empty AABB corner of the rotated TextObject.
+        let under_shape_id = app.doc_mut().alloc_id();
+        let mut under_style = ShapeStyle::default();
+        under_style.fill_enabled = true;
+        let under_shape = VectorShape::new(
+            under_shape_id,
+            ShapeGeometry::Rectangle {
+                width: 24.0,
+                height: 24.0,
+            },
+            Transform::from_position(text_empty_corner),
+            under_style,
+        );
+        app.doc_mut().layers[layer_idx].push_shape(under_shape);
+        app.doc_mut().layers[layer_idx].push_text(text);
+
+        // Long narrow rotated MathObject at 45 degrees.
+        let math_id = app.doc_mut().alloc_id();
+        let mut math = crate::model::MathObject::new(math_id, Pos2::new(500.0, 0.0));
+        math.latex = "a + b + c + d + e + f + g".to_string();
+        math.transform.rotation = std::f32::consts::FRAC_PI_4;
+        let math_local = math.local_bounds();
+        let math_aabb = math.world_bounds();
+        let math_empty_corner = Pos2::new(math_aabb.max.x - 6.0, math_aabb.min.y + 6.0);
+        let math_hit = math.transform.local_to_world(math_local.center());
+        app.doc_mut().layers[layer_idx].push_math(math);
+
+        for use_custom_z in [false, true] {
+            if use_custom_z {
+                app.doc_mut().layers[layer_idx].ensure_z_order_populated();
+            }
+
+            // Empty AABB corners must not hit the rotated Text or Math objects;
+            // clicking the Text AABB corner hits the underlying shape instead.
+            assert_eq!(
+                app.hit_test_topmost_object(text_empty_corner, 2.0),
+                Some(SceneObjectRef::Shape(under_shape_id))
+            );
+            assert_eq!(
+                app.hit_test_all_objects(text_empty_corner, 2.0),
+                vec![SceneObjectRef::Shape(under_shape_id)]
+            );
+            assert_eq!(app.hit_test_topmost_object(math_empty_corner, 2.0), None);
+            assert!(app.hit_test_all_objects(math_empty_corner, 2.0).is_empty());
+
+            // Points on the actual rotated rectangles hit accurately.
+            assert_eq!(
+                app.hit_test_topmost_object(text_hit, 2.0),
+                Some(SceneObjectRef::Text(text_id))
+            );
+            assert_eq!(
+                app.hit_test_all_objects(text_hit, 2.0),
+                vec![SceneObjectRef::Text(text_id)]
+            );
+            assert_eq!(
+                app.hit_test_topmost_object(math_hit, 2.0),
+                Some(SceneObjectRef::Math(math_id))
+            );
+            assert_eq!(
+                app.hit_test_all_objects(math_hit, 2.0),
+                vec![SceneObjectRef::Math(math_id)]
+            );
+        }
+    }
 }

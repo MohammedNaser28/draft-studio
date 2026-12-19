@@ -1358,14 +1358,14 @@ impl DraftStudioApp {
                         }
                         SceneObjectRef::Text(id) => {
                             if let Some(t) = layer.texts.iter().find(|t| t.id == id) {
-                                if t.world_bounds().expand(tol).contains(wp) {
+                                if t.hit_test(wp, tol) {
                                     return Some(obj);
                                 }
                             }
                         }
                         SceneObjectRef::Math(id) => {
                             if let Some(m) = layer.maths.iter().find(|m| m.id == id) {
-                                if math_world_bounds(m).expand(tol).contains(wp) {
+                                if m.hit_test(wp, tol) {
                                     return Some(obj);
                                 }
                             }
@@ -1374,12 +1374,12 @@ impl DraftStudioApp {
                 }
             } else {
                 for m in layer.maths.iter().rev() {
-                    if math_world_bounds(m).expand(tol).contains(wp) {
+                    if m.hit_test(wp, tol) {
                         return Some(SceneObjectRef::Math(m.id));
                     }
                 }
                 for t in layer.texts.iter().rev() {
-                    if t.world_bounds().expand(tol).contains(wp) {
+                    if t.hit_test(wp, tol) {
                         return Some(SceneObjectRef::Text(t.id));
                     }
                 }
@@ -1439,13 +1439,13 @@ impl DraftStudioApp {
                             .texts
                             .iter()
                             .find(|t| t.id == id)
-                            .map(|t| t.world_bounds().expand(tol).contains(wp))
+                            .map(|t| t.hit_test(wp, tol))
                             .unwrap_or(false),
                         SceneObjectRef::Math(id) => layer
                             .maths
                             .iter()
                             .find(|m| m.id == id)
-                            .map(|m| math_world_bounds(m).expand(tol).contains(wp))
+                            .map(|m| m.hit_test(wp, tol))
                             .unwrap_or(false),
                     };
                     if hit {
@@ -1454,12 +1454,12 @@ impl DraftStudioApp {
                 }
             } else {
                 for m in layer.maths.iter().rev() {
-                    if math_world_bounds(m).expand(tol).contains(wp) {
+                    if m.hit_test(wp, tol) {
                         hits.push(SceneObjectRef::Math(m.id));
                     }
                 }
                 for t in layer.texts.iter().rev() {
-                    if t.world_bounds().expand(tol).contains(wp) {
+                    if t.hit_test(wp, tol) {
                         hits.push(SceneObjectRef::Text(t.id));
                     }
                 }

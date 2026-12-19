@@ -148,6 +148,7 @@ pub trait MathObjectEguiExt {
     fn new(id: u64, position: Pos2) -> Self;
     fn local_bounds(&self) -> Rect;
     fn world_bounds(&self) -> Rect;
+    fn hit_test(&self, world_pos: Pos2, tol: f32) -> bool;
     fn intersects_capsule(&self, from_world: Pos2, to_world: Pos2, radius: f32) -> bool;
     fn translate(&mut self, delta: Vec2);
 }
@@ -190,6 +191,9 @@ impl MathObjectEguiExt for MathObject {
     }
     fn world_bounds(&self) -> Rect {
         transformed_rect_bounds(&self.transform, self.local_bounds())
+    }
+    fn hit_test(&self, world_pos: Pos2, tol: f32) -> bool {
+        hit_test_transformed_rect(&self.transform, self.local_bounds(), world_pos, tol)
     }
     fn intersects_capsule(&self, from_world: Pos2, to_world: Pos2, radius: f32) -> bool {
         capsule_hits_transformed_rect(
@@ -285,6 +289,7 @@ pub trait TextObjectEguiExt {
     fn local_bounds(&self) -> Rect;
     fn cull_bounds(&self) -> Rect;
     fn world_bounds(&self) -> Rect;
+    fn hit_test(&self, world_pos: Pos2, tol: f32) -> bool;
     fn intersects_capsule(&self, from_world: Pos2, to_world: Pos2, radius: f32) -> bool;
     fn translate(&mut self, delta: Vec2);
 }
@@ -368,6 +373,9 @@ impl TextObjectEguiExt for TextObject {
     }
     fn world_bounds(&self) -> Rect {
         transformed_rect_bounds(&self.transform, self.local_bounds())
+    }
+    fn hit_test(&self, world_pos: Pos2, tol: f32) -> bool {
+        hit_test_transformed_rect(&self.transform, self.local_bounds(), world_pos, tol)
     }
     fn intersects_capsule(&self, from_world: Pos2, to_world: Pos2, radius: f32) -> bool {
         capsule_hits_transformed_rect(
