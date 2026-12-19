@@ -3214,12 +3214,41 @@ pub fn draw_layers_drawer(
                                     EguiStroke::NONE
                                 };
 
-                                let frame_resp = Frame::new()
-                                    .fill(row_bg)
-                                    .stroke(row_border)
-                                    .corner_radius(CornerRadius::same(radius::MD))
-                                    .inner_margin(padding::ROW)
-                                    .show(ui, |ui| {
+                                let row_w = ui.available_width();
+                                let row_h =
+                                    ui.spacing().interact_size.y.max(metrics::SMALL_ICON_BTN.y)
+                                        + padding::ROW.top as f32
+                                        + padding::ROW.bottom as f32;
+                                let (row_rect, row_resp) =
+                                    ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+                                if row_bg != Color32::TRANSPARENT {
+                                    ui.painter()
+                                        .rect_filled(row_rect, radius::MD as f32, row_bg);
+                                }
+                                if row_border != EguiStroke::NONE {
+                                    ui.painter().rect_stroke(
+                                        row_rect,
+                                        radius::MD as f32,
+                                        row_border,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+
+                                let inner_rect = Rect::from_min_max(
+                                    row_rect.min
+                                        + Vec2::new(
+                                            padding::ROW.left as f32,
+                                            padding::ROW.top as f32,
+                                        ),
+                                    row_rect.max
+                                        - Vec2::new(
+                                            padding::ROW.right as f32,
+                                            padding::ROW.bottom as f32,
+                                        ),
+                                );
+                                ui.allocate_new_ui(
+                                    egui::UiBuilder::new().max_rect(inner_rect),
+                                    |ui| {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x =
                                                 metrics::ICON_LABEL_GAP;
@@ -3262,14 +3291,11 @@ pub fn draw_layers_drawer(
                                             if is_active {
                                                 label_rt = label_rt.strong();
                                             }
-                                            let name_resp = ui.add(
+                                            ui.add(
                                                 egui::Label::new(label_rt)
                                                     .truncate()
-                                                    .sense(Sense::click()),
+                                                    .selectable(false),
                                             );
-                                            if name_resp.clicked() {
-                                                actions.push(UiAction::SelectLayer(idx));
-                                            }
 
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
@@ -3298,20 +3324,27 @@ pub fn draw_layers_drawer(
                                                         layer.locked = !layer.locked;
                                                     }
 
-                                                    ui.label(theme.rich(
-                                                        TypeRole::BadgeNumeric,
-                                                        format!("{:>3}", layer.object_count()),
-                                                    ));
+                                                    ui.add(
+                                                        egui::Label::new(theme.rich(
+                                                            TypeRole::BadgeNumeric,
+                                                            format!("{:>3}", layer.object_count()),
+                                                        ))
+                                                        .selectable(false),
+                                                    );
                                                 },
                                             );
                                         });
-                                    });
+                                    },
+                                );
+
+                                if row_resp.clicked() {
+                                    actions.push(UiAction::SelectLayer(idx));
+                                }
 
                                 if is_active {
-                                    let r = frame_resp.response.rect;
                                     let bar = Rect::from_min_max(
-                                        Pos2::new(r.min.x + 2.0, r.min.y + 6.0),
-                                        Pos2::new(r.min.x + 4.5, r.max.y - 6.0),
+                                        Pos2::new(row_rect.min.x + 2.0, row_rect.min.y + 6.0),
+                                        Pos2::new(row_rect.min.x + 4.5, row_rect.max.y - 6.0),
                                     );
                                     ui.painter().rect_filled(bar, 1.5, theme.accent);
                                 }
@@ -7393,5 +7426,183 @@ mod tests {
                 assert!(actions.is_empty());
             }
         }
+    }
+
+    fn find_text_rect_in_shape(
+        shape: &Shape,
+        exact_trimmed: &str,
+        near_y: Option<f32>,
+    ) -> Option<Rect> {
+        match shape {
+            Shape::Text(ts) if ts.galley.text().trim() == exact_trimmed => {
+                let r = Rect::from_min_size(ts.pos, ts.galley.size());
+                if near_y.is_none_or(|y| (r.center().y - y).abs() < 12.0) {
+                    Some(r)
+                } else {
+                    None
+                }
+            }
+            Shape::Vec(shapes) => shapes
+                .iter()
+                .find_map(|s| find_text_rect_in_shape(s, exact_trimmed, near_y)),
+            _ => None,
+        }
+    }
+
+    fn find_text_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        exact_trimmed: &str,
+        near_y: Option<f32>,
+    ) -> Option<Rect> {
+        shapes
+            .iter()
+            .find_map(|cs| find_text_rect_in_shape(&cs.shape, exact_trimmed, near_y))
+    }
+
+    fn two_layer_test_doc() -> Document {
+        let mut doc = Document::new_blank("layers-test", "Layers Test");
+        doc.layers = vec![Layer::new(1, "Layer 1"), Layer::new(2, "Layer 2")];
+        doc.active_layer = 0;
+        doc.next_id = 3;
+        doc
+    }
+
+    fn click_layers_drawer(
+        doc: &mut Document,
+        pick_pos: impl FnOnce(&[egui::epaint::ClippedShape]) -> Pos2,
+    ) -> Vec<UiAction> {
+        let ctx = Context::default();
+        let theme = Theme::for_mode(UiTheme::Light);
+        theme.apply_to_context(&ctx);
+        let mut actions = Vec::new();
+
+        // Warm up the newly shown Area/ScrollArea (egui discards sizing-pass shapes on frame 1).
+        for _ in 0..2 {
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(screen()),
+                ..Default::default()
+            });
+            draw_layers_drawer(&ctx, &theme, doc, &mut actions);
+            let out = ctx.end_pass();
+            actions.clear();
+            if out.shapes.iter().any(|cs| !matches!(cs.shape, Shape::Noop)) {
+                let pos = pick_pos(&out.shapes);
+
+                // Prime hover so egui's hit-test resolves which widget is under the pointer.
+                ctx.begin_pass(egui::RawInput {
+                    screen_rect: Some(screen()),
+                    events: vec![egui::Event::PointerMoved(pos)],
+                    time: Some(0.1),
+                    ..Default::default()
+                });
+                draw_layers_drawer(&ctx, &theme, doc, &mut actions);
+                let _ = ctx.end_pass();
+                actions.clear();
+
+                // Press and release at the target point.
+                ctx.begin_pass(egui::RawInput {
+                    screen_rect: Some(screen()),
+                    events: vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    }],
+                    time: Some(0.12),
+                    ..Default::default()
+                });
+                draw_layers_drawer(&ctx, &theme, doc, &mut actions);
+                let _ = ctx.end_pass();
+                actions.clear();
+
+                ctx.begin_pass(egui::RawInput {
+                    screen_rect: Some(screen()),
+                    events: vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    }],
+                    time: Some(0.14),
+                    ..Default::default()
+                });
+                draw_layers_drawer(&ctx, &theme, doc, &mut actions);
+                let _ = ctx.end_pass();
+                return actions;
+            }
+        }
+        panic!("layers drawer did not produce painted shapes");
+    }
+
+    #[test]
+    fn layer_row_empty_space_click_selects_layer() {
+        let mut doc = two_layer_test_doc();
+        let actions = click_layers_drawer(&mut doc, |shapes| {
+            let name_rect = find_text_rect(shapes, "Layer 2", None).expect("Layer 2 label");
+            let badge_rect =
+                find_text_rect(shapes, "0", Some(name_rect.center().y)).expect("Layer 2 badge");
+            Pos2::new(
+                (name_rect.max.x + badge_rect.min.x) * 0.5,
+                name_rect.center().y,
+            )
+        });
+        assert!(matches!(actions.as_slice(), [UiAction::SelectLayer(1)]));
+    }
+
+    #[test]
+    fn layer_row_name_click_selects_layer() {
+        let mut doc = two_layer_test_doc();
+        let actions = click_layers_drawer(&mut doc, |shapes| {
+            find_text_rect(shapes, "Layer 2", None)
+                .expect("Layer 2 label")
+                .center()
+        });
+        assert!(matches!(actions.as_slice(), [UiAction::SelectLayer(1)]));
+    }
+
+    #[test]
+    fn layer_row_badge_click_selects_layer() {
+        let mut doc = two_layer_test_doc();
+        let actions = click_layers_drawer(&mut doc, |shapes| {
+            let name_rect = find_text_rect(shapes, "Layer 2", None).expect("Layer 2 label");
+            find_text_rect(shapes, "0", Some(name_rect.center().y))
+                .expect("Layer 2 badge")
+                .center()
+        });
+        assert!(matches!(actions.as_slice(), [UiAction::SelectLayer(1)]));
+    }
+
+    #[test]
+    fn layer_row_eye_button_toggles_visibility_without_selecting() {
+        let mut doc = two_layer_test_doc();
+        assert!(doc.layers[1].visible);
+        let actions = click_layers_drawer(&mut doc, |shapes| {
+            let name_rect = find_text_rect(shapes, "Layer 2", None).expect("Layer 2 label");
+            Pos2::new(
+                name_rect.min.x - metrics::ICON_LABEL_GAP - metrics::SMALL_ICON_BTN.x * 0.5,
+                name_rect.center().y,
+            )
+        });
+        assert!(!doc.layers[1].visible);
+        assert!(actions.is_empty());
+        assert_eq!(doc.active_layer, 0);
+    }
+
+    #[test]
+    fn layer_row_lock_button_toggles_lock_without_selecting() {
+        let mut doc = two_layer_test_doc();
+        assert!(!doc.layers[1].locked);
+        let actions = click_layers_drawer(&mut doc, |shapes| {
+            let name_rect = find_text_rect(shapes, "Layer 2", None).expect("Layer 2 label");
+            let badge_rect =
+                find_text_rect(shapes, "0", Some(name_rect.center().y)).expect("Layer 2 badge");
+            Pos2::new(
+                badge_rect.max.x + space::SM + metrics::SMALL_ICON_BTN.x * 0.5,
+                name_rect.center().y,
+            )
+        });
+        assert!(doc.layers[1].locked);
+        assert!(actions.is_empty());
+        assert_eq!(doc.active_layer, 0);
     }
 }
