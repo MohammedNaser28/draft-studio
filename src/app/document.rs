@@ -1683,13 +1683,40 @@ impl DraftStudioApp {
     }
     pub(super) fn apply_clear_active_layer(&mut self) {
         self.commit_eraser_session();
-        self.push_undo();
         let idx = self.doc().active_layer;
+        let Some(layer) = self.doc().layers.get(idx) else {
+            return;
+        };
+        if !layer.is_editable() {
+            self.set_toast("Active layer is locked or hidden");
+            return;
+        }
+        if layer.object_count() == 0 {
+            return;
+        }
+        self.push_undo();
         if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
             layer.strokes.clear();
             layer.shapes.clear();
+            layer.images.clear();
+            layer.texts.clear();
+            layer.maths.clear();
+            layer.z_order.clear();
         }
-        self.selected_objects.clear();
+        if self.text_edit.as_ref().is_some_and(|s| s.layer_idx == idx) {
+            self.text_edit = None;
+        }
+        if self.math_edit.as_ref().is_some_and(|s| s.layer_idx == idx) {
+            self.math_edit = None;
+        }
+        if let Some(image_id) = self.crop_edit.as_ref().map(|c| c.image_id) {
+            if self.find_image(image_id).is_none() {
+                self.crop_edit = None;
+            }
+        }
+        self.active_polyline.clear();
+        self.active_shape_drag = None;
+        self.prune_invalid_selection();
         self.mark_scene_dirty();
     }
     pub(super) fn apply_move_layer_up(&mut self, idx: usize) {

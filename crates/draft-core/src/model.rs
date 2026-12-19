@@ -1629,12 +1629,12 @@ impl Layer {
         }
     }
 
-    /// Replace erased/split stroke IDs in `z_order` in-place so fragments keep the exact
-    /// interleaved z-position of their parent stroke relative to shapes and images.
+    /// Replace erased/split stroke IDs and drop removed non-stroke objects in `z_order`
+    /// in-place so surviving fragments and objects keep their exact interleaved z-position.
     pub fn replace_strokes_in_z_order(
         &mut self,
         tombstoned_stroke_ids: &std::collections::HashMap<u64, Vec<u64>>,
-        tombstoned_shape_ids: &std::collections::HashSet<u64>,
+        removed_objects: &std::collections::HashSet<SceneObjectRef>,
     ) {
         if self.z_order.is_empty() {
             return;
@@ -1652,13 +1652,13 @@ impl Layer {
                         next.push(item);
                     }
                 }
-                SceneObjectRef::Shape(id) => {
-                    if !tombstoned_shape_ids.contains(&id) {
+                SceneObjectRef::Shape(_)
+                | SceneObjectRef::Image(_)
+                | SceneObjectRef::Text(_)
+                | SceneObjectRef::Math(_) => {
+                    if !removed_objects.contains(&item) {
                         next.push(item);
                     }
-                }
-                SceneObjectRef::Image(_) | SceneObjectRef::Text(_) | SceneObjectRef::Math(_) => {
-                    next.push(item)
                 }
             }
         }

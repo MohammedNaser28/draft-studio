@@ -227,11 +227,15 @@ struct LiveEraserSession {
     spatial_index: LayerSpatialIndex,
     tombstoned_strokes: Vec<bool>,
     tombstoned_shapes: Vec<bool>,
+    tombstoned_texts: Vec<bool>,
+    tombstoned_maths: Vec<bool>,
     live_fragments: Vec<Stroke>,
     live_fragment_sources: Vec<usize>,
     next_id: u64,
     candidate_strokes: Vec<usize>,
     candidate_shapes: Vec<usize>,
+    candidate_texts: Vec<usize>,
+    candidate_maths: Vec<usize>,
     modified: bool,
 }
 
@@ -446,27 +450,7 @@ pub struct DraftStudioApp {
 }
 
 fn math_world_bounds(m: &crate::model::MathObject) -> Rect {
-    let display = matches!(m.display, crate::model::MathDisplayMode::Display);
-    let color = Color32::from_rgba_unmultiplied(m.color[0], m.color[1], m.color[2], 255);
-    match crate::math_poc::layout_latex(&m.latex, display, color) {
-        Ok(dl) => {
-            let b = dl.bounds_em;
-            let p0 = m
-                .transform
-                .local_to_world(Pos2::new(b.min_x * 48.0, -b.max_y * 48.0));
-            let p1 = m
-                .transform
-                .local_to_world(Pos2::new(b.max_x * 48.0, -b.min_y * 48.0));
-            Rect::from_min_max(
-                Pos2::new(p0.x.min(p1.x), p0.y.min(p1.y)),
-                Pos2::new(p0.x.max(p1.x), p0.y.max(p1.y)),
-            )
-        }
-        Err(_) => {
-            let p = m.transform.pos();
-            Rect::from_min_size(p, egui::vec2(80.0, 24.0))
-        }
-    }
+    m.world_bounds()
 }
 
 impl DraftStudioApp {
@@ -5382,6 +5366,16 @@ impl eframe::App for DraftStudioApp {
                                         i += 1;
                                         continue;
                                     };
+                                    let is_tombstoned = eraser_on_layer
+                                        && self
+                                            .eraser_session
+                                            .as_ref()
+                                            .and_then(|s| s.tombstoned_texts.get(text_idx).copied())
+                                            .unwrap_or(false);
+                                    if is_tombstoned {
+                                        i += 1;
+                                        continue;
+                                    }
                                     let Some(layout) = prepared_text_layouts.get(&(layer_idx, text_id)) else {
                                         i += 1;
                                         continue;
@@ -5416,6 +5410,16 @@ impl eframe::App for DraftStudioApp {
                                         i += 1;
                                         continue;
                                     };
+                                    let is_tombstoned = eraser_on_layer
+                                        && self
+                                            .eraser_session
+                                            .as_ref()
+                                            .and_then(|s| s.tombstoned_maths.get(math_idx).copied())
+                                            .unwrap_or(false);
+                                    if is_tombstoned {
+                                        i += 1;
+                                        continue;
+                                    }
                                     let math_obj = layer.maths[math_idx].clone();
                                     let is_sel = self.selected_objects.contains(&SceneObjectRef::Math(math_id));
                                     let base_col = Color32::from_rgba_unmultiplied(
@@ -5749,7 +5753,16 @@ impl eframe::App for DraftStudioApp {
                         }
 
                         // Render text objects in canonical order (after images).
-                        for text_obj in &layer.texts {
+                        for (text_idx, text_obj) in layer.texts.iter().enumerate() {
+                            let is_tombstoned = eraser_on_layer
+                                && self
+                                    .eraser_session
+                                    .as_ref()
+                                    .and_then(|s| s.tombstoned_texts.get(text_idx).copied())
+                                    .unwrap_or(false);
+                            if is_tombstoned {
+                                continue;
+                            }
                             let Some(layout) = prepared_text_layouts.get(&(layer_idx, text_obj.id)) else {
                                 continue;
                             };
@@ -5778,7 +5791,16 @@ impl eframe::App for DraftStudioApp {
                         }
 
                         // Render math objects in canonical order (after texts).
-                        for math_obj in &layer.maths {
+                        for (math_idx, math_obj) in layer.maths.iter().enumerate() {
+                            let is_tombstoned = eraser_on_layer
+                                && self
+                                    .eraser_session
+                                    .as_ref()
+                                    .and_then(|s| s.tombstoned_maths.get(math_idx).copied())
+                                    .unwrap_or(false);
+                            if is_tombstoned {
+                                continue;
+                            }
                             let is_sel = self.selected_objects.contains(&SceneObjectRef::Math(math_obj.id));
                             let base_col = Color32::from_rgba_unmultiplied(math_obj.color[0], math_obj.color[1], math_obj.color[2], ((math_obj.opacity * layer.opacity).clamp(0.0, 1.0) * 255.0) as u8);
                             let display = matches!(math_obj.display, crate::model::MathDisplayMode::Display);
@@ -8979,11 +9001,15 @@ mod tests {
             spatial_index: LayerSpatialIndex::build(&app.doc().layers[layer_idx]),
             tombstoned_strokes: vec![true],
             tombstoned_shapes: Vec::new(),
+            tombstoned_texts: Vec::new(),
+            tombstoned_maths: Vec::new(),
             live_fragments: vec![frag_ok, frag_live],
             live_fragment_sources: vec![0, 0],
             next_id: 200,
             candidate_strokes: Vec::new(),
             candidate_shapes: Vec::new(),
+            candidate_texts: Vec::new(),
+            candidate_maths: Vec::new(),
             modified: true,
         });
 
@@ -11190,5 +11216,353 @@ mod tests {
             z_panel,
             "Ctrl+scrolling over floating panel must not zoom canvas"
         );
+    }
+
+    #[test]
+    fn clear_active_layer_removes_all_object_types_and_z_order_with_single_undo() {
+        let (mut app, layer_idx, stroke_id, shape_id, image_id, text_id, math_id) =
+            selection_consistency_app();
+        // Put another text on a different layer to verify only the active layer is cleared.
+        let other_layer = (layer_idx + 1) % app.doc().layers.len();
+        let other_id = app.doc_mut().alloc_id();
+        let mut other_text = crate::model::TextObject::new(other_id, Pos2::new(10.0, 10.0));
+        other_text.set_plain_text("Keep me");
+        app.doc_mut().layers[other_layer].push_text(other_text);
+
+        // Populate custom interleaved z_order and select objects on the active layer.
+        app.doc_mut().layers[layer_idx].ensure_z_order_populated();
+        app.selected_objects
+            .insert(SceneObjectRef::Stroke(stroke_id));
+        app.selected_objects.insert(SceneObjectRef::Shape(shape_id));
+        app.selected_objects.insert(SceneObjectRef::Image(image_id));
+        app.selected_objects.insert(SceneObjectRef::Text(text_id));
+        app.selected_objects.insert(SceneObjectRef::Math(math_id));
+
+        let orig_z_order = app.doc().layers[layer_idx].z_order.clone();
+        assert_eq!(orig_z_order.len(), 5);
+
+        app.apply_clear_active_layer();
+
+        let layer = &app.doc().layers[layer_idx];
+        assert!(layer.strokes.is_empty());
+        assert!(layer.shapes.is_empty());
+        assert!(layer.images.is_empty());
+        assert!(layer.texts.is_empty());
+        assert!(layer.maths.is_empty());
+        assert!(layer.z_order.is_empty());
+        assert_eq!(layer.object_count(), 0);
+        assert!(app.selected_objects.is_empty());
+        assert_eq!(app.doc().layers[other_layer].texts.len(), 1);
+        assert_eq!(
+            app.undo_stack.len(),
+            1,
+            "clear must create exactly one undo step"
+        );
+
+        // Undo restores all 5 object types, z_order, and selection.
+        app.undo();
+        let layer = &app.doc().layers[layer_idx];
+        assert_eq!(layer.strokes.len(), 1);
+        assert_eq!(layer.shapes.len(), 1);
+        assert_eq!(layer.images.len(), 1);
+        assert_eq!(layer.texts.len(), 1);
+        assert_eq!(layer.maths.len(), 1);
+        assert_eq!(layer.z_order, orig_z_order);
+        assert_eq!(app.selected_objects.len(), 5);
+
+        // Redo clears all 5 object types and z_order again.
+        app.redo();
+        let layer = &app.doc().layers[layer_idx];
+        assert_eq!(layer.object_count(), 0);
+        assert!(layer.z_order.is_empty());
+        assert!(app.selected_objects.is_empty());
+    }
+
+    #[test]
+    fn clear_active_layer_noop_on_empty_locked_or_hidden_and_cleans_editors() {
+        let (mut app, layer_idx, _, _, _, text_id, math_id) = selection_consistency_app();
+
+        // Locked layer: clear is a no-op and creates no undo entry.
+        app.doc_mut().layers[layer_idx].locked = true;
+        app.apply_clear_active_layer();
+        assert_eq!(app.doc().layers[layer_idx].object_count(), 5);
+        assert!(app.undo_stack.is_empty());
+        app.doc_mut().layers[layer_idx].locked = false;
+
+        // Hidden layer: clear is a no-op and creates no undo entry.
+        app.doc_mut().layers[layer_idx].visible = false;
+        app.apply_clear_active_layer();
+        assert_eq!(app.doc().layers[layer_idx].object_count(), 5);
+        assert!(app.undo_stack.is_empty());
+        app.doc_mut().layers[layer_idx].visible = true;
+
+        // Active text and math editors with uncommitted changes are discarded cleanly in 1 undo step.
+        app.enter_text_edit_for_object(layer_idx, text_id, TextEditMode::EditExisting);
+        if let Some(state) = app.text_edit.as_mut() {
+            state.editor.insert_string(" uncommitted", None);
+        }
+        app.enter_math_edit_for_object(layer_idx, math_id, false);
+        app.apply_math_edit_set_latex("y^3".to_string());
+        assert!(app.text_edit.is_some());
+        assert!(app.math_edit.is_some());
+
+        app.apply_clear_active_layer();
+        assert!(app.text_edit.is_none(), "active text_edit must be cleared");
+        assert!(app.math_edit.is_none(), "active math_edit must be cleared");
+        assert_eq!(app.doc().layers[layer_idx].object_count(), 0);
+        assert_eq!(
+            app.undo_stack.len(),
+            1,
+            "clear with active editors must push exactly one undo step"
+        );
+
+        // Clearing an already-empty layer pushes no undo entry.
+        app.apply_clear_active_layer();
+        assert_eq!(app.undo_stack.len(), 1);
+
+        // Undo restores original pre-clear committed text and math without uncommitted buffer edits.
+        app.undo();
+        assert_eq!(text_edit_object_text(&app, text_id), "Hello");
+        let math_latex = app.doc().layers[layer_idx]
+            .maths
+            .iter()
+            .find(|m| m.id == math_id)
+            .expect("restored math")
+            .latex
+            .clone();
+        assert_eq!(math_latex, "x+1");
+    }
+
+    #[test]
+    fn live_eraser_erases_text_math_and_mixed_objects_preserving_z_order_and_undo() {
+        let (mut app, layer_idx, stroke_id, shape_id, image_id, text_id, math_id) =
+            selection_consistency_app();
+        {
+            let stroke = app.doc_mut().layers[layer_idx]
+                .strokes
+                .get_mut(0)
+                .expect("stroke");
+            stroke.points = (0..=10)
+                .map(|i| StrokePoint::from_mouse(i as f32 * 10.0, 0.0, i * 8))
+                .collect();
+            refresh_stroke_cache(stroke);
+        }
+        app.doc_mut().layers[layer_idx].ensure_z_order_populated();
+        app.selected_objects.insert(SceneObjectRef::Text(text_id));
+        app.selected_objects.insert(SceneObjectRef::Math(math_id));
+        app.enter_math_edit_for_object(layer_idx, math_id, false);
+
+        let text_center = app.doc().layers[layer_idx]
+            .texts
+            .iter()
+            .find(|t| t.id == text_id)
+            .unwrap()
+            .world_bounds()
+            .center();
+        let math_center = math_world_bounds(
+            app.doc().layers[layer_idx]
+                .maths
+                .iter()
+                .find(|m| m.id == math_id)
+                .unwrap(),
+        )
+        .center();
+
+        let rev_before = app.scene_revision;
+        assert!(app.begin_eraser_session());
+        // Single segment crossing both Text and Math centers.
+        assert!(app.erase_live_segment(text_center, math_center, 8.0));
+        assert_eq!(
+            app.scene_revision, rev_before,
+            "live eraser must not rebuild scene before commit"
+        );
+        {
+            let session = app.eraser_session.as_ref().expect("active session");
+            assert_eq!(session.tombstoned_texts, vec![true]);
+            assert_eq!(session.tombstoned_maths, vec![true]);
+            assert!(session.modified);
+        }
+        // Objects stay in document until commit, but render tombstones hide them during live preview.
+        assert_eq!(app.doc().layers[layer_idx].texts.len(), 1);
+        assert_eq!(app.doc().layers[layer_idx].maths.len(), 1);
+
+        // Also erase the stroke in the same gesture (above the shape at y=20..80).
+        assert!(app.erase_live_segment(Pos2::new(50.0, -15.0), Pos2::new(50.0, 8.0), 8.0));
+        assert!(app.commit_eraser_session());
+        assert_eq!(
+            app.undo_stack.len(),
+            1,
+            "entire gesture must push one undo step"
+        );
+        assert!(app.doc().layers[layer_idx].texts.is_empty());
+        assert!(app.doc().layers[layer_idx].maths.is_empty());
+        assert!(app.selected_objects.is_empty());
+        assert!(app.math_edit.is_none());
+
+        // Remaining interleaved z_order: split stroke fragments, shape, image (no stale Text/Math).
+        let layer = &app.doc().layers[layer_idx];
+        assert_eq!(layer.strokes.len(), 2);
+        assert_eq!(layer.shapes.len(), 1);
+        assert_eq!(layer.images.len(), 1);
+        assert!(!layer.z_order.contains(&SceneObjectRef::Text(text_id)));
+        assert!(!layer.z_order.contains(&SceneObjectRef::Math(math_id)));
+        let shape_pos = layer
+            .z_order
+            .iter()
+            .position(|r| *r == SceneObjectRef::Shape(shape_id))
+            .expect("shape in z_order");
+        let image_pos = layer
+            .z_order
+            .iter()
+            .position(|r| *r == SceneObjectRef::Image(image_id))
+            .expect("image in z_order");
+        assert_eq!(shape_pos, 2);
+        assert!(shape_pos < image_pos);
+        assert!(layer.z_order[..shape_pos]
+            .iter()
+            .all(|r| matches!(r, SceneObjectRef::Stroke(_))));
+
+        // Undo restores original stroke, shape, image, text, math, and z_order.
+        app.undo();
+        let layer = &app.doc().layers[layer_idx];
+        assert_eq!(layer.strokes.len(), 1);
+        assert_eq!(layer.strokes[0].id, stroke_id);
+        assert_eq!(layer.texts.len(), 1);
+        assert_eq!(layer.maths.len(), 1);
+        assert_eq!(layer.z_order.len(), 5);
+
+        app.redo();
+        assert!(app.doc().layers[layer_idx].texts.is_empty());
+        assert!(app.doc().layers[layer_idx].maths.is_empty());
+    }
+
+    #[test]
+    fn erase_at_segment_and_locked_hidden_guards_for_text_and_math() {
+        let (mut app, layer_idx, _, _, _, text_id, math_id) = selection_consistency_app();
+        app.doc_mut().layers[layer_idx].ensure_z_order_populated();
+
+        let text_center = app.doc().layers[layer_idx]
+            .texts
+            .iter()
+            .find(|t| t.id == text_id)
+            .unwrap()
+            .world_bounds()
+            .center();
+        let math_center = math_world_bounds(
+            app.doc().layers[layer_idx]
+                .maths
+                .iter()
+                .find(|m| m.id == math_id)
+                .unwrap(),
+        )
+        .center();
+
+        // Locked layer blocks live eraser and erase_at_segment.
+        app.doc_mut().layers[layer_idx].locked = true;
+        assert!(!app.erase_live_segment(text_center, math_center, 10.0));
+        assert!(!app.erase_at_segment(text_center, math_center, 10.0));
+        assert_eq!(app.doc().layers[layer_idx].texts.len(), 1);
+        assert_eq!(app.doc().layers[layer_idx].maths.len(), 1);
+        app.doc_mut().layers[layer_idx].locked = false;
+
+        // Hidden layer blocks live eraser and erase_at_segment.
+        app.doc_mut().layers[layer_idx].visible = false;
+        assert!(!app.erase_live_segment(text_center, math_center, 10.0));
+        assert!(!app.erase_at_segment(text_center, math_center, 10.0));
+        assert_eq!(app.doc().layers[layer_idx].texts.len(), 1);
+        assert_eq!(app.doc().layers[layer_idx].maths.len(), 1);
+        app.doc_mut().layers[layer_idx].visible = true;
+
+        // erase_at_segment erases both Text and Math in one undo step.
+        assert!(app.erase_at_segment(text_center, math_center, 10.0));
+        assert!(app.doc().layers[layer_idx].texts.is_empty());
+        assert!(app.doc().layers[layer_idx].maths.is_empty());
+        assert!(!app.doc().layers[layer_idx]
+            .z_order
+            .contains(&SceneObjectRef::Text(text_id)));
+        assert!(!app.doc().layers[layer_idx]
+            .z_order
+            .contains(&SceneObjectRef::Math(math_id)));
+        assert_eq!(app.undo_stack.len(), 1);
+
+        app.undo();
+        assert_eq!(app.doc().layers[layer_idx].texts.len(), 1);
+        assert_eq!(app.doc().layers[layer_idx].maths.len(), 1);
+    }
+
+    #[test]
+    fn rotated_text_math_and_fallback_math_bounds_hit_test_accurately() {
+        let mut app = make_clean_clipboard_test_app();
+        let layer_idx = app.doc().active_layer;
+        app.doc_mut().layers[layer_idx] = Layer::new(1, "RotLayer");
+
+        // Long narrow rotated TextObject at 45 degrees: large empty AABB corners!
+        let text_id = app.doc_mut().alloc_id();
+        let mut text = crate::model::TextObject::new(text_id, Pos2::new(0.0, 0.0));
+        text.set_plain_text("Long horizontal text line");
+        text.set_measured_bounds(Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 20.0)));
+        text.transform.rotation = std::f32::consts::FRAC_PI_4;
+        app.doc_mut().layers[layer_idx].push_text(text);
+
+        // Long narrow rotated MathObject at 45 degrees.
+        let math_id = app.doc_mut().alloc_id();
+        let mut math = crate::model::MathObject::new(math_id, Pos2::new(400.0, 0.0));
+        math.latex = "a + b + c + d + e + f + g".to_string();
+        math.transform.rotation = std::f32::consts::FRAC_PI_4;
+        app.doc_mut().layers[layer_idx].push_math(math);
+
+        // Empty and invalid MathObjects (must use 80x24 local fallback bounds).
+        let empty_math_id = app.doc_mut().alloc_id();
+        let empty_math = crate::model::MathObject::new(empty_math_id, Pos2::new(-300.0, 0.0));
+        app.doc_mut().layers[layer_idx].push_math(empty_math);
+
+        let invalid_math_id = app.doc_mut().alloc_id();
+        let mut invalid_math =
+            crate::model::MathObject::new(invalid_math_id, Pos2::new(-300.0, 100.0));
+        invalid_math.latex = "\\not_a_valid_command_xyz{".to_string();
+        app.doc_mut().layers[layer_idx].push_math(invalid_math);
+
+        // Verify 4-corner math_world_bounds encloses all 4 rotated corners (e.g. rotated top-right corner).
+        let rotated_math = &app.doc().layers[layer_idx].maths[0];
+        let mb = math_world_bounds(rotated_math);
+        let ml = rotated_math.local_bounds();
+        for c in [
+            Pos2::new(ml.min.x, ml.min.y),
+            Pos2::new(ml.max.x, ml.min.y),
+            Pos2::new(ml.max.x, ml.max.y),
+            Pos2::new(ml.min.x, ml.max.y),
+        ] {
+            let wc = rotated_math.transform.local_to_world(c);
+            assert!(
+                mb.expand(1e-3).contains(wc),
+                "4-corner math_world_bounds {mb:?} must enclose rotated corner {wc:?}"
+            );
+        }
+
+        // Empty AABB corners for both rotated Text and rotated Math must NOT trigger false hits!
+        let text_aabb = app.doc().layers[layer_idx].texts[0].world_bounds();
+        let empty_text_corner = Pos2::new(text_aabb.max.x - 4.0, text_aabb.min.y + 4.0);
+        let empty_math_corner = Pos2::new(mb.max.x - 4.0, mb.min.y + 4.0);
+        assert!(app.begin_eraser_session());
+        assert!(!app.erase_live_segment(empty_text_corner, empty_text_corner, 2.0));
+        assert!(!app.erase_live_segment(empty_math_corner, empty_math_corner, 2.0));
+        assert!(!app.commit_eraser_session());
+
+        // Sweeping through the actual rotated centers erases both, plus empty & invalid 80x24 fallbacks.
+        let text_hit = app.doc().layers[layer_idx].texts[0]
+            .transform
+            .local_to_world(Pos2::new(120.0, 10.0));
+        let math_hit = app.doc().layers[layer_idx].maths[0]
+            .transform
+            .local_to_world(ml.center());
+        assert!(app.begin_eraser_session());
+        assert!(app.erase_live_segment(text_hit, text_hit, 4.0));
+        assert!(app.erase_live_segment(math_hit, math_hit, 4.0));
+        assert!(app.erase_live_segment(Pos2::new(-260.0, 12.0), Pos2::new(-260.0, 12.0), 4.0));
+        assert!(app.erase_live_segment(Pos2::new(-260.0, 112.0), Pos2::new(-260.0, 112.0), 4.0));
+        assert!(app.commit_eraser_session());
+
+        assert!(app.doc().layers[layer_idx].texts.is_empty());
+        assert!(app.doc().layers[layer_idx].maths.is_empty());
     }
 }
