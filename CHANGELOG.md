@@ -3,6 +3,15 @@
 All notable changes to Draft Studio are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.3] - 2026-12-19
+
+### Fixed
+- **Text and math selection:** Text and LaTeX math objects can now be selected with drag/marquee selection and moved, rotated, scaled, or flipped alongside strokes, shapes, and images. Hit-testing now uses transformed bounds so rotated or scaled text and math objects can be clicked accurately.
+- **Erasing and clearing text and math:** The eraser tool now erases text and LaTeX math objects (including transformed ones) and closes any active editor for an erased object. Clearing the active layer now removes images, text, and math objects as well as strokes and shapes, while skipping locked or hidden layers.
+- **LaTeX vertical alignment:** Fixed an inverted vertical shift sign in LaTeX layout so superscripts, subscripts, and other vertically shifted elements render in the right position.
+- **Layer selection hit area:** Clicking anywhere on a layer row (including empty space and the object count badge) now selects the layer, while the visibility and lock icons continue to toggle without switching the active layer.
+- **Undo on locked layers:** Selection transforms and style actions no longer add empty undo entries when all selected objects are on locked layers.
+
 ## [0.2.0] - Unreleased
 
 ### Added

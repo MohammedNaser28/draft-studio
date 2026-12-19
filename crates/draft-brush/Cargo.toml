@@ -1,6 +1,6 @@
 [package]
 name = "draft-brush"
-version = "0.2.0"
+version = "0.2.3"
 edition = "2021"
 license = "Apache-2.0"
 description = "Brush engine for Draft Studio: pressure response, stroke tessellation, eraser (headless mesh generation)"
