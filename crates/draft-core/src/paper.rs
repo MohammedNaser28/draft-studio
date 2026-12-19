@@ -968,8 +968,6 @@ mod tests {
     use crate::model::{Document, DrawingSettings, MeasureUnit};
     use std::collections::HashSet;
 
-
-
     #[test]
     fn legacy_grid_type_conversion_roundtrips_cleanly() {
         let expected = [
@@ -991,7 +989,6 @@ mod tests {
             GridType::None
         );
     }
-
 
     #[test]
     fn customizing_paper_config_does_not_mutate_built_in_preset() {
@@ -1069,8 +1066,6 @@ mod tests {
         assert!(parsed.show_measurements);
         assert_eq!(parsed.unit, MeasureUnit::Millimeters);
     }
-
-
 
     #[test]
     fn round_trip_serialization_for_all_presets_and_migrated_docs() {
@@ -1152,7 +1147,6 @@ mod tests {
         assert_eq!(margin.line_width, MAX_PATTERN_LINE_WIDTH);
         assert!(margin.double_line);
     }
-
 }
 
 /// Phase 1.1 regression tests for the review findings in `docs/paper_system_phase1_review.md`.
@@ -1192,7 +1186,6 @@ mod phase1_1_tests {
         s.set_grid_spacing(10_000.0);
         assert_spacing_synced(&s, MAX_PAPER_SPACING);
     }
-
 
     #[test]
     fn f1_set_grid_spacing_preserves_provenance_and_other_fields() {
@@ -1245,7 +1238,6 @@ mod phase1_1_tests {
         assert_eq!(s.grid_spacing, 34.0);
         assert!(s.legacy_mirrors_consistent());
     }
-
 
     #[test]
     fn f2_v1_invalid_legacy_value_still_errors() {
@@ -1390,8 +1382,6 @@ mod phase1_1_tests {
 
     // ---------------- Finding 3: preset -> legacy contract ----------------
 
-
-
     #[test]
     fn f3_settings_and_config_apply_preset_agree() {
         for id in PaperPresetId::ALL {
@@ -1406,8 +1396,6 @@ mod phase1_1_tests {
     }
 
     // ---------------- Finding 4: non-destructive legacy paper updates ----------------
-
-
 
     #[test]
     fn f4_modified_preset_is_detectable_and_resettable() {

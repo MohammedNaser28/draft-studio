@@ -215,11 +215,14 @@ impl DraftStudioApp {
             }) || layer.images.iter().any(|im| {
                 self.selected_objects
                     .contains(&SceneObjectRef::Image(im.id))
-            }) || layer.texts.iter().any(|t| {
-                self.selected_objects.contains(&SceneObjectRef::Text(t.id))
-            }) || layer.maths.iter().any(|m| {
-                self.selected_objects.contains(&SceneObjectRef::Math(m.id))
-            });
+            }) || layer
+                .texts
+                .iter()
+                .any(|t| self.selected_objects.contains(&SceneObjectRef::Text(t.id)))
+                || layer
+                    .maths
+                    .iter()
+                    .any(|m| self.selected_objects.contains(&SceneObjectRef::Math(m.id)));
             if has_any {
                 affected.push(li);
             }
@@ -1064,22 +1067,19 @@ impl DraftStudioApp {
             .iter()
             .filter(|layer| !layer.locked)
             .any(|layer| {
-                layer
-                    .strokes
+                layer.strokes.iter().any(|s| {
+                    self.selected_objects
+                        .contains(&SceneObjectRef::Stroke(s.id))
+                }) || layer.shapes.iter().any(|sh| {
+                    self.selected_objects
+                        .contains(&SceneObjectRef::Shape(sh.id))
+                }) || layer.images.iter().any(|im| {
+                    self.selected_objects
+                        .contains(&SceneObjectRef::Image(im.id))
+                }) || layer
+                    .texts
                     .iter()
-                    .any(|s| self.selected_objects.contains(&SceneObjectRef::Stroke(s.id)))
-                    || layer
-                        .shapes
-                        .iter()
-                        .any(|sh| self.selected_objects.contains(&SceneObjectRef::Shape(sh.id)))
-                    || layer
-                        .images
-                        .iter()
-                        .any(|im| self.selected_objects.contains(&SceneObjectRef::Image(im.id)))
-                    || layer
-                        .texts
-                        .iter()
-                        .any(|t| self.selected_objects.contains(&SceneObjectRef::Text(t.id)))
+                    .any(|t| self.selected_objects.contains(&SceneObjectRef::Text(t.id)))
                     || layer
                         .maths
                         .iter()
@@ -1262,10 +1262,8 @@ impl DraftStudioApp {
             // so glyphs are never mirrored or distorted.
             for t in &mut layer.texts {
                 if selected.contains(&SceneObjectRef::Text(t.id)) {
-                    t.transform.position[0] =
-                        pivot.x + (t.transform.position[0] - pivot.x) * sx;
-                    t.transform.position[1] =
-                        pivot.y + (t.transform.position[1] - pivot.y) * sy;
+                    t.transform.position[0] = pivot.x + (t.transform.position[0] - pivot.x) * sx;
+                    t.transform.position[1] = pivot.y + (t.transform.position[1] - pivot.y) * sy;
                     t.box_width = (t.box_width * sx.abs()).max(20.0);
                     t.box_height = (t.box_height * sy.abs()).max(20.0);
                 }
@@ -1360,14 +1358,14 @@ impl DraftStudioApp {
                         }
                         SceneObjectRef::Text(id) => {
                             if let Some(t) = layer.texts.iter().find(|t| t.id == id) {
-                                if t.world_bounds().expand(tol).contains(wp) {
+                                if t.hit_test(wp, tol) {
                                     return Some(obj);
                                 }
                             }
                         }
                         SceneObjectRef::Math(id) => {
                             if let Some(m) = layer.maths.iter().find(|m| m.id == id) {
-                                if math_world_bounds(m).expand(tol).contains(wp) {
+                                if m.hit_test(wp, tol) {
                                     return Some(obj);
                                 }
                             }
@@ -1376,12 +1374,12 @@ impl DraftStudioApp {
                 }
             } else {
                 for m in layer.maths.iter().rev() {
-                    if math_world_bounds(m).expand(tol).contains(wp) {
+                    if m.hit_test(wp, tol) {
                         return Some(SceneObjectRef::Math(m.id));
                     }
                 }
                 for t in layer.texts.iter().rev() {
-                    if t.world_bounds().expand(tol).contains(wp) {
+                    if t.hit_test(wp, tol) {
                         return Some(SceneObjectRef::Text(t.id));
                     }
                 }
@@ -1441,13 +1439,13 @@ impl DraftStudioApp {
                             .texts
                             .iter()
                             .find(|t| t.id == id)
-                            .map(|t| t.world_bounds().expand(tol).contains(wp))
+                            .map(|t| t.hit_test(wp, tol))
                             .unwrap_or(false),
                         SceneObjectRef::Math(id) => layer
                             .maths
                             .iter()
                             .find(|m| m.id == id)
-                            .map(|m| math_world_bounds(m).expand(tol).contains(wp))
+                            .map(|m| m.hit_test(wp, tol))
                             .unwrap_or(false),
                     };
                     if hit {
@@ -1456,12 +1454,12 @@ impl DraftStudioApp {
                 }
             } else {
                 for m in layer.maths.iter().rev() {
-                    if math_world_bounds(m).expand(tol).contains(wp) {
+                    if m.hit_test(wp, tol) {
                         hits.push(SceneObjectRef::Math(m.id));
                     }
                 }
                 for t in layer.texts.iter().rev() {
-                    if t.world_bounds().expand(tol).contains(wp) {
+                    if t.hit_test(wp, tol) {
                         hits.push(SceneObjectRef::Text(t.id));
                     }
                 }
@@ -1685,13 +1683,40 @@ impl DraftStudioApp {
     }
     pub(super) fn apply_clear_active_layer(&mut self) {
         self.commit_eraser_session();
-        self.push_undo();
         let idx = self.doc().active_layer;
+        let Some(layer) = self.doc().layers.get(idx) else {
+            return;
+        };
+        if !layer.is_editable() {
+            self.set_toast("Active layer is locked or hidden");
+            return;
+        }
+        if layer.object_count() == 0 {
+            return;
+        }
+        self.push_undo();
         if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
             layer.strokes.clear();
             layer.shapes.clear();
+            layer.images.clear();
+            layer.texts.clear();
+            layer.maths.clear();
+            layer.z_order.clear();
         }
-        self.selected_objects.clear();
+        if self.text_edit.as_ref().is_some_and(|s| s.layer_idx == idx) {
+            self.text_edit = None;
+        }
+        if self.math_edit.as_ref().is_some_and(|s| s.layer_idx == idx) {
+            self.math_edit = None;
+        }
+        if let Some(image_id) = self.crop_edit.as_ref().map(|c| c.image_id) {
+            if self.find_image(image_id).is_none() {
+                self.crop_edit = None;
+            }
+        }
+        self.active_polyline.clear();
+        self.active_shape_drag = None;
+        self.prune_invalid_selection();
         self.mark_scene_dirty();
     }
     pub(super) fn apply_move_layer_up(&mut self, idx: usize) {

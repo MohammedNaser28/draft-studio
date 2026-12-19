@@ -1228,7 +1228,11 @@ mod tests {
         let ctx = egui::Context::default();
         let objects = [
             ("IBM Plex Sans", 48.0_f32, "DRAFT STUDIO ARCHITECTURE"),
-            ("IBM Plex Sans", 32.0_f32, "Floor Plan Level 01 — Structural Grid"),
+            (
+                "IBM Plex Sans",
+                32.0_f32,
+                "Floor Plan Level 01 — Structural Grid",
+            ),
             (
                 "IBM Plex Sans",
                 24.0_f32,
@@ -1320,9 +1324,10 @@ mod tests {
                 let mut obj_visible = 0usize;
                 for line in &layout.lines {
                     for g in &line.glyphs {
-                        let p = engine.glyph_atlas.get(g.cache_key).unwrap_or_else(|| {
-                            panic!("object {idx} missing glyph at zoom={zoom}")
-                        });
+                        let p = engine
+                            .glyph_atlas
+                            .get(g.cache_key)
+                            .unwrap_or_else(|| panic!("object {idx} missing glyph at zoom={zoom}"));
                         if p.width > 0 && p.height > 0 {
                             assert!(
                                 sampled_alpha_nonzero_count(&engine.glyph_atlas, &p) > 0,

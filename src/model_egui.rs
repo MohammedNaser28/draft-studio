@@ -146,6 +146,10 @@ impl StrokeRenderCacheEguiExt for StrokeRenderCache {
 
 pub trait MathObjectEguiExt {
     fn new(id: u64, position: Pos2) -> Self;
+    fn local_bounds(&self) -> Rect;
+    fn world_bounds(&self) -> Rect;
+    fn hit_test(&self, world_pos: Pos2, tol: f32) -> bool;
+    fn intersects_capsule(&self, from_world: Pos2, to_world: Pos2, radius: f32) -> bool;
     fn translate(&mut self, delta: Vec2);
 }
 impl MathObjectEguiExt for MathObject {
@@ -161,10 +165,121 @@ impl MathObjectEguiExt for MathObject {
             locked: false,
         }
     }
+    /// Local-space bounds for layout/hit-testing, falling back to 80×24 for empty or invalid LaTeX.
+    fn local_bounds(&self) -> Rect {
+        if !self.latex.trim().is_empty() {
+            let display = matches!(self.display, MathDisplayMode::Display);
+            let color =
+                Color32::from_rgba_unmultiplied(self.color[0], self.color[1], self.color[2], 255);
+            if let Ok(dl) = crate::math_poc::layout_latex(&self.latex, display, color) {
+                let b = dl.bounds_em;
+                let min = Pos2::new(b.min_x * 48.0, -b.max_y * 48.0);
+                let max = Pos2::new(b.max_x * 48.0, -b.min_y * 48.0);
+                if min.x.is_finite() && min.y.is_finite() && max.x.is_finite() && max.y.is_finite()
+                {
+                    let r = Rect::from_min_max(
+                        Pos2::new(min.x.min(max.x), min.y.min(max.y)),
+                        Pos2::new(min.x.max(max.x), min.y.max(max.y)),
+                    );
+                    if r.width() > 0.0 || r.height() > 0.0 {
+                        return r;
+                    }
+                }
+            }
+        }
+        Rect::from_min_size(Pos2::ZERO, egui::vec2(80.0, 24.0))
+    }
+    fn world_bounds(&self) -> Rect {
+        transformed_rect_bounds(&self.transform, self.local_bounds())
+    }
+    fn hit_test(&self, world_pos: Pos2, tol: f32) -> bool {
+        hit_test_transformed_rect(&self.transform, self.local_bounds(), world_pos, tol)
+    }
+    fn intersects_capsule(&self, from_world: Pos2, to_world: Pos2, radius: f32) -> bool {
+        capsule_hits_transformed_rect(
+            &self.transform,
+            self.local_bounds(),
+            from_world,
+            to_world,
+            radius,
+        )
+    }
     fn translate(&mut self, delta: Vec2) {
         self.transform.position[0] += delta.x;
         self.transform.position[1] += delta.y;
     }
+}
+
+pub(crate) fn transformed_rect_bounds(transform: &Transform, local: Rect) -> Rect {
+    let corners = [
+        Pos2::new(local.min.x, local.min.y),
+        Pos2::new(local.max.x, local.min.y),
+        Pos2::new(local.max.x, local.max.y),
+        Pos2::new(local.min.x, local.max.y),
+    ];
+    let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
+    let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for c in corners {
+        let p = transform.local_to_world(c);
+        min.x = min.x.min(p.x);
+        min.y = min.y.min(p.y);
+        max.x = max.x.max(p.x);
+        max.y = max.y.max(p.y);
+    }
+    Rect::from_min_max(min, max)
+}
+
+pub(crate) fn hit_test_transformed_rect(
+    transform: &Transform,
+    local: Rect,
+    world_pos: Pos2,
+    tol: f32,
+) -> bool {
+    let safe_tol = tol.max(0.0);
+    let Some(local_pt) = transform.world_to_local(world_pos) else {
+        return transformed_rect_bounds(transform, local)
+            .expand(safe_tol)
+            .contains(world_pos);
+    };
+    let closest_local = Pos2::new(
+        local_pt.x.clamp(local.min.x, local.max.x),
+        local_pt.y.clamp(local.min.y, local.max.y),
+    );
+    transform.local_to_world(closest_local).distance(world_pos) <= safe_tol
+}
+
+pub(crate) fn capsule_hits_transformed_rect(
+    transform: &Transform,
+    local: Rect,
+    from_world: Pos2,
+    to_world: Pos2,
+    radius: f32,
+) -> bool {
+    let safe_r = radius.max(0.0);
+    if hit_test_transformed_rect(transform, local, from_world, safe_r)
+        || hit_test_transformed_rect(transform, local, to_world, safe_r)
+    {
+        return true;
+    }
+    let corners = [
+        transform.local_to_world(Pos2::new(local.min.x, local.min.y)),
+        transform.local_to_world(Pos2::new(local.max.x, local.min.y)),
+        transform.local_to_world(Pos2::new(local.max.x, local.max.y)),
+        transform.local_to_world(Pos2::new(local.min.x, local.max.y)),
+    ];
+    for (i, j) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+        let a = corners[i];
+        let b = corners[j];
+        if segments_intersect(from_world, to_world, a, b)
+            || dist_point_to_segment(from_world, a, b) <= safe_r
+            || dist_point_to_segment(to_world, a, b) <= safe_r
+            || dist_point_to_segment(a, from_world, to_world) <= safe_r
+            || dist_point_to_segment(b, from_world, to_world) <= safe_r
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub trait TextObjectEguiExt {
@@ -174,6 +289,8 @@ pub trait TextObjectEguiExt {
     fn local_bounds(&self) -> Rect;
     fn cull_bounds(&self) -> Rect;
     fn world_bounds(&self) -> Rect;
+    fn hit_test(&self, world_pos: Pos2, tol: f32) -> bool;
+    fn intersects_capsule(&self, from_world: Pos2, to_world: Pos2, radius: f32) -> bool;
     fn translate(&mut self, delta: Vec2);
 }
 impl TextObjectEguiExt for TextObject {
@@ -252,42 +369,22 @@ impl TextObjectEguiExt for TextObject {
     /// Bounded text uses its declared width and grows the height to cover wrapped lines.
     /// The estimate is deliberately generous: culling must never drop visible glyphs.
     fn cull_bounds(&self) -> Rect {
-        let local = self.estimated_local_bounds();
-        let corners = [
-            Pos2::new(local.min.x, local.min.y),
-            Pos2::new(local.max.x, local.min.y),
-            Pos2::new(local.max.x, local.max.y),
-            Pos2::new(local.min.x, local.max.y),
-        ];
-        let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
-        let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for c in corners {
-            let p = self.transform.local_to_world(c);
-            min.x = min.x.min(p.x);
-            min.y = min.y.min(p.y);
-            max.x = max.x.max(p.x);
-            max.y = max.y.max(p.y);
-        }
-        Rect::from_min_max(min, max)
+        transformed_rect_bounds(&self.transform, self.estimated_local_bounds())
     }
     fn world_bounds(&self) -> Rect {
-        let local = self.local_bounds();
-        let corners = [
-            Pos2::new(local.min.x, local.min.y),
-            Pos2::new(local.max.x, local.min.y),
-            Pos2::new(local.max.x, local.max.y),
-            Pos2::new(local.min.x, local.max.y),
-        ];
-        let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
-        let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for c in corners {
-            let p = self.transform.local_to_world(c);
-            min.x = min.x.min(p.x);
-            min.y = min.y.min(p.y);
-            max.x = max.x.max(p.x);
-            max.y = max.y.max(p.y);
-        }
-        Rect::from_min_max(min, max)
+        transformed_rect_bounds(&self.transform, self.local_bounds())
+    }
+    fn hit_test(&self, world_pos: Pos2, tol: f32) -> bool {
+        hit_test_transformed_rect(&self.transform, self.local_bounds(), world_pos, tol)
+    }
+    fn intersects_capsule(&self, from_world: Pos2, to_world: Pos2, radius: f32) -> bool {
+        capsule_hits_transformed_rect(
+            &self.transform,
+            self.local_bounds(),
+            from_world,
+            to_world,
+            radius,
+        )
     }
     fn translate(&mut self, delta: Vec2) {
         self.transform.position[0] += delta.x;

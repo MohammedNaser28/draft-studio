@@ -1,10 +1,10 @@
 use crate::brush::refresh_stroke_cache;
-use crate::model_egui::*;
 use crate::image::{ImageAsset, ImageCrop, ImageFormat, ImageObject};
 use crate::model::{
     BrushParams, Camera, Document, DrawingSettings, GridType, Layer, PaperType, PressureMapping,
     PressureProvenance, Stroke, StrokePoint, StrokeRenderCache, ToolKind,
 };
+use crate::model_egui::*;
 use crate::shapes::Transform;
 
 fn make_line(

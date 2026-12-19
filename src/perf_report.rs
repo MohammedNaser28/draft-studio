@@ -149,7 +149,11 @@ pub fn artifact_dir_name(date_yyyy_mm_dd: &str, short_commit: &str) -> String {
     format!("{}_{}", date_yyyy_mm_dd, short_commit)
 }
 
-pub fn default_artifact_dir(base: impl AsRef<Path>, date_yyyy_mm_dd: &str, short_commit: &str) -> PathBuf {
+pub fn default_artifact_dir(
+    base: impl AsRef<Path>,
+    date_yyyy_mm_dd: &str,
+    short_commit: &str,
+) -> PathBuf {
     base.as_ref()
         .join("docs")
         .join("baselines")
@@ -162,30 +166,64 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 pub fn detect_commit_hash() -> Option<String> {
     command_output("git", &["rev-parse", "--short", "HEAD"])
 }
 
-pub fn capture_environment_metadata(build_profile: &str, benchmark_config: serde_json::Value) -> EnvironmentMetadata {
+pub fn capture_environment_metadata(
+    build_profile: &str,
+    benchmark_config: serde_json::Value,
+) -> EnvironmentMetadata {
     let mut unavailable = Vec::new();
     let commit_hash = detect_commit_hash();
-    let rustc_version = command_output("rustc", &["--version"]).or_else(|| { unavailable.push("rustc_version".into()); None });
-    let cargo_version = command_output("cargo", &["--version"]).or_else(|| { unavailable.push("cargo_version".into()); None });
-    let kernel = command_output("uname", &["-srmo"]).or_else(|| { unavailable.push("kernel".into()); None });
+    let rustc_version = command_output("rustc", &["--version"]).or_else(|| {
+        unavailable.push("rustc_version".into());
+        None
+    });
+    let cargo_version = command_output("cargo", &["--version"]).or_else(|| {
+        unavailable.push("cargo_version".into());
+        None
+    });
+    let kernel = command_output("uname", &["-srmo"]).or_else(|| {
+        unavailable.push("kernel".into());
+        None
+    });
     let cpu = command_output("sh", &["-lc", "LC_ALL=C lscpu 2>/dev/null | grep -m1 'Model name' | sed 's/Model name:[[:space:]]*//' "])
         .or_else(|| command_output("sh", &["-lc", "cat /proc/cpuinfo | grep -m1 'model name' | cut -d: -f2- | sed 's/^ //' "]))
         .or_else(|| { unavailable.push("cpu".into()); None });
-    let ram_bytes = command_output("sh", &["-lc", "cat /proc/meminfo | grep -m1 MemTotal | awk '{print $2*1024}' "])
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .or_else(|| { unavailable.push("ram_bytes".into()); None });
+    let ram_bytes = command_output(
+        "sh",
+        &[
+            "-lc",
+            "cat /proc/meminfo | grep -m1 MemTotal | awk '{print $2*1024}' ",
+        ],
+    )
+    .and_then(|s| s.trim().parse::<u64>().ok())
+    .or_else(|| {
+        unavailable.push("ram_bytes".into());
+        None
+    });
     let gpu = command_output("sh", &["-lc", "nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -n1"])
         .or_else(|| command_output("sh", &["-lc", "lspci 2>/dev/null | grep -Ei 'vga|3d|display' | head -n1 | sed 's/^.*: //' "]))
         .or_else(|| { unavailable.push("gpu".into()); None });
-    let gpu_driver = command_output("sh", &["-lc", "nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1"])
-        .or_else(|| { unavailable.push("gpu_driver".into()); None });
+    let gpu_driver = command_output(
+        "sh",
+        &[
+            "-lc",
+            "nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1",
+        ],
+    )
+    .or_else(|| {
+        unavailable.push("gpu_driver".into());
+        None
+    });
 
     EnvironmentMetadata {
         schema_version: PERF_SCHEMA_VERSION,
@@ -210,7 +248,8 @@ pub fn write_json_pretty<T: Serialize>(path: impl AsRef<Path>, value: &T) -> std
     if let Some(parent) = path.as_ref().parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(value).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     std::fs::write(path, json)
 }
 
@@ -241,7 +280,10 @@ mod tests {
 
     #[test]
     fn artifact_dir_name_is_stable() {
-        assert_eq!(artifact_dir_name("2026-12-12", "abcd123"), "2026-12-12_abcd123");
+        assert_eq!(
+            artifact_dir_name("2026-12-12", "abcd123"),
+            "2026-12-12_abcd123"
+        );
         let p = default_artifact_dir("/tmp/opencode/x", "2026-12-12", "abcd123");
         assert!(p.ends_with("docs/baselines/2026-12-12_abcd123"));
     }

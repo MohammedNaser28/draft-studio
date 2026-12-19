@@ -34,8 +34,8 @@ mod update;
 mod update_install;
 
 // Core domain types live in `draft-core`; re-exported to preserve `crate::model` etc. paths.
-pub use draft_core::{image_data, model, paper, shape_data, transform, typography};
 pub use draft_brush::{brush, pressure};
+pub use draft_core::{image_data, model, paper, shape_data, transform, typography};
 
 use app::{DraftStudioApp, ShowcasePreset};
 use std::path::PathBuf;

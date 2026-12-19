@@ -41,7 +41,11 @@ impl DraftStudioApp {
         self.refresh_selected_text_bounds();
         self.mark_visual_dirty();
     }
-    pub(super) fn apply_edit_selected_text_line_height(&mut self, line_height: f32, continuous: bool) {
+    pub(super) fn apply_edit_selected_text_line_height(
+        &mut self,
+        line_height: f32,
+        continuous: bool,
+    ) {
         self.ensure_param_undo(continuous);
         for li in 0..self.docs[self.active_doc].layers.len() {
             for t in &mut self.docs[self.active_doc].layers[li].texts {
@@ -53,7 +57,11 @@ impl DraftStudioApp {
         self.refresh_selected_text_bounds();
         self.mark_visual_dirty();
     }
-    pub(super) fn apply_edit_selected_text_letter_spacing(&mut self, spacing: f32, continuous: bool) {
+    pub(super) fn apply_edit_selected_text_letter_spacing(
+        &mut self,
+        spacing: f32,
+        continuous: bool,
+    ) {
         self.ensure_param_undo(continuous);
         for li in 0..self.docs[self.active_doc].layers.len() {
             for t in &mut self.docs[self.active_doc].layers[li].texts {
@@ -76,7 +84,10 @@ impl DraftStudioApp {
         self.refresh_selected_text_bounds();
         self.mark_visual_dirty();
     }
-    pub(super) fn apply_edit_selected_text_direction(&mut self, direction: crate::text::TextDirection) {
+    pub(super) fn apply_edit_selected_text_direction(
+        &mut self,
+        direction: crate::text::TextDirection,
+    ) {
         for li in 0..self.docs[self.active_doc].layers.len() {
             for t in &mut self.docs[self.active_doc].layers[li].texts {
                 if self.selected_objects.contains(&SceneObjectRef::Text(t.id)) {
@@ -137,13 +148,8 @@ impl DraftStudioApp {
         if let Some(state) = self.math_edit.take() {
             if state.is_new {
                 self.push_undo();
-                let Some(layer) =
-                    self.docs[self.active_doc].layers.get_mut(state.layer_idx)
-                else {
-                    crate::ui::clear_panel_resolved_pos(
-                        ctx,
-                        egui::Id::new("math_editor_popover"),
-                    );
+                let Some(layer) = self.docs[self.active_doc].layers.get_mut(state.layer_idx) else {
+                    crate::ui::clear_panel_resolved_pos(ctx, egui::Id::new("math_editor_popover"));
                     return;
                 };
                 layer.maths.retain(|m| m.id != state.math_id);
@@ -153,18 +159,11 @@ impl DraftStudioApp {
                 self.mark_structure_dirty();
             } else {
                 // restore original
-                let Some(layer) =
-                    self.docs[self.active_doc].layers.get_mut(state.layer_idx)
-                else {
-                    crate::ui::clear_panel_resolved_pos(
-                        ctx,
-                        egui::Id::new("math_editor_popover"),
-                    );
+                let Some(layer) = self.docs[self.active_doc].layers.get_mut(state.layer_idx) else {
+                    crate::ui::clear_panel_resolved_pos(ctx, egui::Id::new("math_editor_popover"));
                     return;
                 };
-                if let Some(obj) =
-                    layer.maths.iter_mut().find(|m| m.id == state.math_id)
-                {
+                if let Some(obj) = layer.maths.iter_mut().find(|m| m.id == state.math_id) {
                     obj.latex = state.original_latex;
                 }
                 self.mark_visual_dirty();

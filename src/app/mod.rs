@@ -227,11 +227,15 @@ struct LiveEraserSession {
     spatial_index: LayerSpatialIndex,
     tombstoned_strokes: Vec<bool>,
     tombstoned_shapes: Vec<bool>,
+    tombstoned_texts: Vec<bool>,
+    tombstoned_maths: Vec<bool>,
     live_fragments: Vec<Stroke>,
     live_fragment_sources: Vec<usize>,
     next_id: u64,
     candidate_strokes: Vec<usize>,
     candidate_shapes: Vec<usize>,
+    candidate_texts: Vec<usize>,
+    candidate_maths: Vec<usize>,
     modified: bool,
 }
 
@@ -446,27 +450,7 @@ pub struct DraftStudioApp {
 }
 
 fn math_world_bounds(m: &crate::model::MathObject) -> Rect {
-    let display = matches!(m.display, crate::model::MathDisplayMode::Display);
-    let color = Color32::from_rgba_unmultiplied(m.color[0], m.color[1], m.color[2], 255);
-    match crate::math_poc::layout_latex(&m.latex, display, color) {
-        Ok(dl) => {
-            let b = dl.bounds_em;
-            let p0 = m
-                .transform
-                .local_to_world(Pos2::new(b.min_x * 48.0, -b.max_y * 48.0));
-            let p1 = m
-                .transform
-                .local_to_world(Pos2::new(b.max_x * 48.0, -b.min_y * 48.0));
-            Rect::from_min_max(
-                Pos2::new(p0.x.min(p1.x), p0.y.min(p1.y)),
-                Pos2::new(p0.x.max(p1.x), p0.y.max(p1.y)),
-            )
-        }
-        Err(_) => {
-            let p = m.transform.pos();
-            Rect::from_min_size(p, egui::vec2(80.0, 24.0))
-        }
-    }
+    m.world_bounds()
 }
 
 impl DraftStudioApp {
@@ -2800,9 +2784,9 @@ impl DraftStudioApp {
                     };
                     let mut style = text_obj.typography.clone();
                     style.font_size_px = (style.font_size_px * cam.zoom).max(1.0);
-                    let layout = self
-                        .text_engine
-                        .layout_text(&text_obj.plain_text(), &style, max_w);
+                    let layout =
+                        self.text_engine
+                            .layout_text(&text_obj.plain_text(), &style, max_w);
                     prepared.insert((layer_idx, text_id), layout);
                 }
             } else {
@@ -2824,9 +2808,9 @@ impl DraftStudioApp {
                     };
                     let mut style = text_obj.typography.clone();
                     style.font_size_px = (style.font_size_px * cam.zoom).max(1.0);
-                    let layout = self
-                        .text_engine
-                        .layout_text(&text_obj.plain_text(), &style, max_w);
+                    let layout =
+                        self.text_engine
+                            .layout_text(&text_obj.plain_text(), &style, max_w);
                     prepared.insert((layer_idx, text_obj.id), layout);
                 }
             }
@@ -5382,6 +5366,16 @@ impl eframe::App for DraftStudioApp {
                                         i += 1;
                                         continue;
                                     };
+                                    let is_tombstoned = eraser_on_layer
+                                        && self
+                                            .eraser_session
+                                            .as_ref()
+                                            .and_then(|s| s.tombstoned_texts.get(text_idx).copied())
+                                            .unwrap_or(false);
+                                    if is_tombstoned {
+                                        i += 1;
+                                        continue;
+                                    }
                                     let Some(layout) = prepared_text_layouts.get(&(layer_idx, text_id)) else {
                                         i += 1;
                                         continue;
@@ -5416,6 +5410,16 @@ impl eframe::App for DraftStudioApp {
                                         i += 1;
                                         continue;
                                     };
+                                    let is_tombstoned = eraser_on_layer
+                                        && self
+                                            .eraser_session
+                                            .as_ref()
+                                            .and_then(|s| s.tombstoned_maths.get(math_idx).copied())
+                                            .unwrap_or(false);
+                                    if is_tombstoned {
+                                        i += 1;
+                                        continue;
+                                    }
                                     let math_obj = layer.maths[math_idx].clone();
                                     let is_sel = self.selected_objects.contains(&SceneObjectRef::Math(math_id));
                                     let base_col = Color32::from_rgba_unmultiplied(
@@ -5749,7 +5753,16 @@ impl eframe::App for DraftStudioApp {
                         }
 
                         // Render text objects in canonical order (after images).
-                        for text_obj in &layer.texts {
+                        for (text_idx, text_obj) in layer.texts.iter().enumerate() {
+                            let is_tombstoned = eraser_on_layer
+                                && self
+                                    .eraser_session
+                                    .as_ref()
+                                    .and_then(|s| s.tombstoned_texts.get(text_idx).copied())
+                                    .unwrap_or(false);
+                            if is_tombstoned {
+                                continue;
+                            }
                             let Some(layout) = prepared_text_layouts.get(&(layer_idx, text_obj.id)) else {
                                 continue;
                             };
@@ -5778,7 +5791,16 @@ impl eframe::App for DraftStudioApp {
                         }
 
                         // Render math objects in canonical order (after texts).
-                        for math_obj in &layer.maths {
+                        for (math_idx, math_obj) in layer.maths.iter().enumerate() {
+                            let is_tombstoned = eraser_on_layer
+                                && self
+                                    .eraser_session
+                                    .as_ref()
+                                    .and_then(|s| s.tombstoned_maths.get(math_idx).copied())
+                                    .unwrap_or(false);
+                            if is_tombstoned {
+                                continue;
+                            }
                             let is_sel = self.selected_objects.contains(&SceneObjectRef::Math(math_obj.id));
                             let base_col = Color32::from_rgba_unmultiplied(math_obj.color[0], math_obj.color[1], math_obj.color[2], ((math_obj.opacity * layer.opacity).clamp(0.0, 1.0) * 255.0) as u8);
                             let display = matches!(math_obj.display, crate::model::MathDisplayMode::Display);
@@ -6444,11 +6466,11 @@ impl eframe::App for DraftStudioApp {
 mod tests {
     use super::*;
     use crate::export::render_svg_string;
-    use crate::perf::fixtures::build_benchmark_doc;
-    use draft_studio::perf_report::percentile_ms;
     use crate::model::StrokePoint;
+    use crate::perf::fixtures::build_benchmark_doc;
     use crate::shapes::ShapeStyle;
     use crate::ui::SelectionCategory;
+    use draft_studio::perf_report::percentile_ms;
 
     #[test]
     fn all_nine_shapes_can_be_built_persisted_undone_and_exported() {
@@ -6735,9 +6757,15 @@ mod tests {
         assert!(app.selected_objects.contains(&SceneObjectRef::Stroke(s)));
         assert!(app.selected_objects.contains(&SceneObjectRef::Shape(sh)));
         assert!(app.selected_objects.contains(&SceneObjectRef::Image(im)));
-        assert!(!app.selected_objects.contains(&SceneObjectRef::Text(999_999)));
-        assert!(!app.selected_objects.contains(&SceneObjectRef::Math(999_999)));
-        assert!(!app.selected_objects.contains(&SceneObjectRef::Stroke(999_999)));
+        assert!(!app
+            .selected_objects
+            .contains(&SceneObjectRef::Text(999_999)));
+        assert!(!app
+            .selected_objects
+            .contains(&SceneObjectRef::Math(999_999)));
+        assert!(!app
+            .selected_objects
+            .contains(&SceneObjectRef::Stroke(999_999)));
     }
 
     #[test]
@@ -6810,14 +6838,24 @@ mod tests {
             .iter()
             .flat_map(|l| l.texts.iter())
             .find(|x| x.id == t)
-            .map(|x| (x.box_width, x.box_height, x.transform.rotation, x.transform.scale))
+            .map(|x| {
+                (
+                    x.box_width,
+                    x.box_height,
+                    x.transform.rotation,
+                    x.transform.scale,
+                )
+            })
             .expect("text");
 
         app.flip_selection(true);
 
         // Text: drag-resize semantics — anchor mirrored, box/rotation/scale untouched.
         let (tx2, ty2) = text_pos(&app, t);
-        assert!((tx2 - (2.0 * pivot.x - tx)).abs() < 1e-3, "text flip x {tx2}");
+        assert!(
+            (tx2 - (2.0 * pivot.x - tx)).abs() < 1e-3,
+            "text flip x {tx2}"
+        );
         assert!((ty2 - ty).abs() < 1e-3);
         let text_after = app
             .doc()
@@ -6826,12 +6864,18 @@ mod tests {
             .flat_map(|l| l.texts.iter())
             .find(|x| x.id == t)
             .expect("text");
-        assert_eq!((text_after.box_width, text_after.box_height), (text_box.0, text_box.1));
+        assert_eq!(
+            (text_after.box_width, text_after.box_height),
+            (text_box.0, text_box.1)
+        );
         assert_eq!(text_after.transform.rotation, text_box.2);
         assert_eq!(text_after.transform.scale, text_box.3);
         // Math: established transform flip (position mirrored, scale sign flipped).
         let (mx2, _, mrot2, mscale_x2, _) = math_tf(&app, m);
-        assert!((mx2 - (2.0 * pivot.x - mx)).abs() < 1e-3, "math flip x {mx2}");
+        assert!(
+            (mx2 - (2.0 * pivot.x - mx)).abs() < 1e-3,
+            "math flip x {mx2}"
+        );
         assert!((mrot2 + mrot).abs() < 1e-3);
         assert!(mscale_x2 < 0.0 && mscale_x > 0.0);
     }
@@ -6923,7 +6967,10 @@ mod tests {
         app.rotate_selection(0.5);
         app.scale_selection(2.0, 2.0);
         app.nudge_selection_or_vertex(Vec2::new(10.0, 0.0));
-        assert!(app.undo_stack.is_empty(), "locked-layer transform pushed undo");
+        assert!(
+            app.undo_stack.is_empty(),
+            "locked-layer transform pushed undo"
+        );
         assert_eq!(text_pos(&app, t), before);
     }
 
@@ -6948,7 +6995,11 @@ mod tests {
         assert_eq!(text_pos(&app, t), (tx0, ty0));
         let (mx1, my1, _, _, _) = math_tf(&app, m);
         assert!((mx1 - mx0).abs() < 1e-3 && (my1 - my0).abs() < 1e-3);
-        assert_eq!(app.selected_objects.len(), 5, "undo must preserve all-kind selection");
+        assert_eq!(
+            app.selected_objects.len(),
+            5,
+            "undo must preserve all-kind selection"
+        );
     }
 
     #[test]
@@ -7029,6 +7080,113 @@ mod tests {
             SceneObjectRef::Math(m),
         ] {
             assert!(app.selected_objects.contains(&r), "marquee missed {r:?}");
+        }
+    }
+
+    #[test]
+    fn selection_and_hit_test_math_bounds_follow_script_vertical_extents() {
+        let mut app = make_clean_clipboard_test_app();
+        let layer_idx = app.doc().active_layer;
+
+        let make_math = |app: &mut DraftStudioApp,
+                         tex: &str,
+                         pos: Pos2,
+                         display: crate::model::MathDisplayMode|
+         -> u64 {
+            let id = app.doc_mut().alloc_id();
+            let mut m = crate::model::MathObject::new(id, pos);
+            m.latex = tex.to_string();
+            m.display = display;
+            app.doc_mut().layers[layer_idx].push_math(m);
+            id
+        };
+
+        for display in [
+            crate::model::MathDisplayMode::Display,
+            crate::model::MathDisplayMode::Inline,
+        ] {
+            let origin = Pos2::new(100.0, 200.0);
+            let id_base = make_math(&mut app, "x", origin, display);
+            let id_sup = make_math(&mut app, "x^2", Pos2::new(400.0, 200.0), display);
+            let id_sub = make_math(&mut app, "x_2", Pos2::new(700.0, 200.0), display);
+            let id_expr = make_math(
+                &mut app,
+                r"x^2 + y^2 + a_i",
+                Pos2::new(1000.0, 200.0),
+                display,
+            );
+
+            let get_m = |id: u64| {
+                app.doc().layers[layer_idx]
+                    .maths
+                    .iter()
+                    .find(|m| m.id == id)
+                    .expect("math")
+            };
+            let b_base = math_world_bounds(get_m(id_base));
+            let b_sup = math_world_bounds(get_m(id_sup));
+            let b_sub = math_world_bounds(get_m(id_sub));
+            let b_expr = math_world_bounds(get_m(id_expr));
+
+            // World coordinates are Y-down: smaller min.y is higher up; larger max.y is lower down.
+            assert!(
+                b_sup.min.y < b_base.min.y - 5.0,
+                "({display:?}) x^2 selection top {:.2} must extend above base x top {:.2}",
+                b_sup.min.y,
+                b_base.min.y
+            );
+            assert!(
+                b_sub.max.y > b_base.max.y + 4.0,
+                "({display:?}) x_2 selection bottom {:.2} must extend below base x bottom {:.2}",
+                b_sub.max.y,
+                b_base.max.y
+            );
+            assert!(
+                b_expr.min.y < b_base.min.y - 5.0 && b_expr.max.y > b_base.max.y + 4.0,
+                "({display:?}) x^2 + y^2 + a_i selection bounds {b_expr:?} must enclose both superscripts and subscript relative to {b_base:?}"
+            );
+
+            // Selection world bounds must match math_world_bounds / layout_latex bounds_em.
+            app.selected_objects.clear();
+            app.selected_objects.insert(SceneObjectRef::Math(id_expr));
+            let sel_b = app.selection_world_bounds().expect("selection bounds");
+            assert!(
+                (sel_b.min.x - b_expr.min.x).abs() < 1e-4
+                    && (sel_b.min.y - b_expr.min.y).abs() < 1e-4
+                    && (sel_b.max.x - b_expr.max.x).abs() < 1e-4
+                    && (sel_b.max.y - b_expr.max.y).abs() < 1e-4,
+                "selection_world_bounds {sel_b:?} != math_world_bounds {b_expr:?}"
+            );
+
+            // Hit-testing in world space hits superscript top of x^2 and NOT the inverted below-baseline region.
+            let sup_hit_pt = Pos2::new(b_sup.center().x, 0.5 * (b_sup.min.y + b_base.min.y));
+            assert_eq!(
+                app.hit_test_topmost_object(sup_hit_pt, 0.0),
+                Some(SceneObjectRef::Math(id_sup)),
+                "({display:?}) hit test must hit raised superscript of x^2"
+            );
+            let inverted_sup_miss = Pos2::new(b_sup.center().x, b_sub.max.y);
+            assert_ne!(
+                app.hit_test_topmost_object(inverted_sup_miss, 0.0),
+                Some(SceneObjectRef::Math(id_sup)),
+                "({display:?}) x^2 must not extend into subscript region"
+            );
+
+            // Hit-testing hits subscript bottom of x_2 and NOT the inverted above-baseline region.
+            let sub_hit_pt = Pos2::new(b_sub.center().x, 0.5 * (b_sub.max.y + b_base.max.y));
+            assert_eq!(
+                app.hit_test_topmost_object(sub_hit_pt, 0.0),
+                Some(SceneObjectRef::Math(id_sub)),
+                "({display:?}) hit test must hit lowered subscript of x_2"
+            );
+            let inverted_sub_miss = Pos2::new(b_sub.center().x, b_sup.min.y);
+            assert_ne!(
+                app.hit_test_topmost_object(inverted_sub_miss, 0.0),
+                Some(SceneObjectRef::Math(id_sub)),
+                "({display:?}) x_2 must not extend into superscript region"
+            );
+
+            app.doc_mut().layers[layer_idx].maths.clear();
         }
     }
 
@@ -8165,7 +8323,9 @@ mod tests {
             .collect();
         let snapshot_first_point = snapshot_layers[0].strokes[0].points[0].pos();
         // Shared backing: snapshot and "before edit" share the same Arc<Vec<...>> allocation.
-        assert!(snapshot_layers[0].strokes.ptr_eq(&baseline_layers[0].strokes));
+        assert!(snapshot_layers[0]
+            .strokes
+            .ptr_eq(&baseline_layers[0].strokes));
 
         // Mutate original: change one stroke point (COW stroke + COW list).
         {
@@ -8175,13 +8335,22 @@ mod tests {
             refresh_stroke_cache(stroke);
         }
         // Mutate original: push a new stroke.
-        let mut extra = build_benchmark_doc(1, 8, false).layers.pop().unwrap().strokes[0].as_ref().clone();
+        let mut extra = build_benchmark_doc(1, 8, false)
+            .layers
+            .pop()
+            .unwrap()
+            .strokes[0]
+            .as_ref()
+            .clone();
         extra.id = 999999;
         app.docs[0].layers[0].strokes.push(extra);
 
         // Snapshot must remain unchanged.
         assert_eq!(snapshot_layers[0].strokes.len(), 32);
-        assert_eq!(snapshot_layers[0].strokes[0].points[0].pos(), snapshot_first_point);
+        assert_eq!(
+            snapshot_layers[0].strokes[0].points[0].pos(),
+            snapshot_first_point
+        );
         let snapshot_ids_after: Vec<Vec<u64>> = snapshot_layers
             .iter()
             .map(|l| l.strokes.iter().map(|s| s.id).collect())
@@ -8189,19 +8358,29 @@ mod tests {
         assert_eq!(snapshot_ids, snapshot_ids_after);
         // Original diverged.
         assert_eq!(app.docs[0].layers[0].strokes.len(), 33);
-        assert!((app.docs[0].layers[0].strokes[0].points[0].x - (snapshot_first_point.x + 99.0)).abs() < 0.001);
+        assert!(
+            (app.docs[0].layers[0].strokes[0].points[0].x - (snapshot_first_point.x + 99.0)).abs()
+                < 0.001
+        );
 
         // Undo should restore the pre-edit baseline.
         app.undo();
-        assert_eq!(app.doc().layers[0].strokes.len(), baseline_layers[0].strokes.len());
-        assert!((app.doc().layers[0].strokes[0].points[0].pos().x - baseline_layers[0].strokes[0].points[0].pos().x).abs() < 0.001);
+        assert_eq!(
+            app.doc().layers[0].strokes.len(),
+            baseline_layers[0].strokes.len()
+        );
+        assert!(
+            (app.doc().layers[0].strokes[0].points[0].pos().x
+                - baseline_layers[0].strokes[0].points[0].pos().x)
+                .abs()
+                < 0.001
+        );
         assert_eq!(app.selected_objects, baseline_selected);
         assert_eq!(app.doc().settings, baseline_settings);
 
         // Redo should restore mutated state.
         app.redo();
         assert_eq!(app.doc().layers[0].strokes.len(), 33);
-
     }
 
     #[test]
@@ -8822,11 +9001,15 @@ mod tests {
             spatial_index: LayerSpatialIndex::build(&app.doc().layers[layer_idx]),
             tombstoned_strokes: vec![true],
             tombstoned_shapes: Vec::new(),
+            tombstoned_texts: Vec::new(),
+            tombstoned_maths: Vec::new(),
             live_fragments: vec![frag_ok, frag_live],
             live_fragment_sources: vec![0, 0],
             next_id: 200,
             candidate_strokes: Vec::new(),
             candidate_shapes: Vec::new(),
+            candidate_texts: Vec::new(),
+            candidate_maths: Vec::new(),
             modified: true,
         });
 
@@ -8839,7 +9022,10 @@ mod tests {
         assert!(committed_ok.render_cache.outline_valid);
         assert_eq!(committed_ok.render_cache.tessellation_scale, ok_scale);
         assert_eq!(committed_ok.render_cache.bounds, ok_bounds);
-        assert_eq!(committed_ok.render_cache.outline, ok_outline, "already-valid fragment cache must not be rebuilt");
+        assert_eq!(
+            committed_ok.render_cache.outline, ok_outline,
+            "already-valid fragment cache must not be rebuilt"
+        );
 
         let committed_live = strokes.iter().find(|s| s.id == 101).expect("live frag");
         assert!(committed_live.render_cache.valid);
@@ -10320,8 +10506,8 @@ mod tests {
 
         // Exercise both canonical and custom z-order paths across repeated zoom-in and zoom-out sweeps.
         let zoom_levels = [
-            1.0_f32, 1.5, 2.25, 3.5, 4.5, 2.5, 1.25, 1.0, 0.75, 0.5, 0.35, 0.25, 0.18, 0.12,
-            0.5, 1.0, 3.0, 0.2, 0.12,
+            1.0_f32, 1.5, 2.25, 3.5, 4.5, 2.5, 1.25, 1.0, 0.75, 0.5, 0.35, 0.25, 0.18, 0.12, 0.5,
+            1.0, 3.0, 0.2, 0.12,
         ];
 
         for use_custom_z_order in [false, true] {
@@ -10340,7 +10526,10 @@ mod tests {
                 let pad = 48.0 / z_eff;
                 let world_view = Rect::from_center_size(
                     Pos2::new(cam.center[0], cam.center[1]),
-                    Vec2::new(vp.width() / z_eff + pad * 2.0, vp.height() / z_eff + pad * 2.0),
+                    Vec2::new(
+                        vp.width() / z_eff + pad * 2.0,
+                        vp.height() / z_eff + pad * 2.0,
+                    ),
                 );
 
                 let uploads_before = app.text_engine.glyph_atlas.upload_count();
@@ -10397,12 +10586,10 @@ mod tests {
                             for quad in m.vertices.chunks_exact(4) {
                                 let x0 = (quad[0].uv.x * atlas_w as f32).round() as usize;
                                 let y0 = (quad[0].uv.y * atlas_h as f32).round() as usize;
-                                let x1 = (quad[2].uv.x * atlas_w as f32)
-                                    .round()
-                                    .min(atlas_w as f32) as usize;
-                                let y1 = (quad[2].uv.y * atlas_h as f32)
-                                    .round()
-                                    .min(atlas_h as f32) as usize;
+                                let x1 = (quad[2].uv.x * atlas_w as f32).round().min(atlas_w as f32)
+                                    as usize;
+                                let y1 = (quad[2].uv.y * atlas_h as f32).round().min(atlas_h as f32)
+                                    as usize;
                                 let mut nz = 0usize;
                                 for y in y0..y1 {
                                     for x in x0..x1 {
@@ -10459,7 +10646,10 @@ mod tests {
             vp,
             &ctx,
         );
-        assert_eq!(app.doc().settings.writing_direction(), WritingDirection::Ltr);
+        assert_eq!(
+            app.doc().settings.writing_direction(),
+            WritingDirection::Ltr
+        );
         assert_eq!(
             app.doc().settings.active_notebook_margin_position(),
             NotebookMarginPosition::Auto
@@ -10489,7 +10679,10 @@ mod tests {
         ar_text.typography.direction = crate::text::TextDirection::Rtl;
         ar_text.set_plain_text("مرحبا بكم في الاستوديو");
         app.doc_mut().layers[layer_idx].push_text(ar_text);
-        assert_eq!(app.doc().settings.writing_direction(), WritingDirection::Ltr);
+        assert_eq!(
+            app.doc().settings.writing_direction(),
+            WritingDirection::Ltr
+        );
         assert_eq!(
             app.doc().settings.resolved_notebook_margin_side(),
             Some(ResolvedMarginSide::Left)
@@ -10502,7 +10695,10 @@ mod tests {
             vp,
             &ctx,
         );
-        assert_eq!(app.doc().settings.writing_direction(), WritingDirection::Rtl);
+        assert_eq!(
+            app.doc().settings.writing_direction(),
+            WritingDirection::Rtl
+        );
         assert_eq!(
             app.doc().settings.resolved_notebook_margin_side(),
             Some(ResolvedMarginSide::Right)
@@ -10512,8 +10708,7 @@ mod tests {
             .ensure_surface_mesh(&ctx, vp, &app.docs[active]);
         let _ = app.grid_cache.ensure_mesh(vp, &app.docs[active], 1.0);
         assert_eq!(
-            app.grid_cache.surface_cache.generation_count,
-            surf_gens_before,
+            app.grid_cache.surface_cache.generation_count, surf_gens_before,
             "writing direction change must not regenerate surface texture"
         );
         assert_eq!(app.grid_cache.rebuild_count, pat_rebuilds_before + 1);
@@ -10618,8 +10813,8 @@ mod tests {
 
         // 1. Add an image centered at (0, 0).
         let png = make_test_png(64, 64, &vec![200u8; 64 * 64 * 4]);
-        let (w, h, decoded) = crate::image::decode_image_bytes(ImageFormat::Png, &png)
-            .expect("decode test png");
+        let (w, h, decoded) =
+            crate::image::decode_image_bytes(ImageFormat::Png, &png).expect("decode test png");
         let imported = ImportedImage {
             name: "photo.png".into(),
             format: ImageFormat::Png,
@@ -11012,12 +11207,507 @@ mod tests {
             true,
         );
         assert_eq!(
-            app.doc().camera.center, c_panel,
+            app.doc().camera.center,
+            c_panel,
             "scrolling over floating panel must not pan canvas"
         );
         assert_eq!(
-            app.doc().camera.zoom, z_panel,
+            app.doc().camera.zoom,
+            z_panel,
             "Ctrl+scrolling over floating panel must not zoom canvas"
         );
+    }
+
+    #[test]
+    fn clear_active_layer_removes_all_object_types_and_z_order_with_single_undo() {
+        let (mut app, layer_idx, stroke_id, shape_id, image_id, text_id, math_id) =
+            selection_consistency_app();
+        // Put another text on a different layer to verify only the active layer is cleared.
+        let other_layer = (layer_idx + 1) % app.doc().layers.len();
+        let other_id = app.doc_mut().alloc_id();
+        let mut other_text = crate::model::TextObject::new(other_id, Pos2::new(10.0, 10.0));
+        other_text.set_plain_text("Keep me");
+        app.doc_mut().layers[other_layer].push_text(other_text);
+
+        // Populate custom interleaved z_order and select objects on the active layer.
+        app.doc_mut().layers[layer_idx].ensure_z_order_populated();
+        app.selected_objects
+            .insert(SceneObjectRef::Stroke(stroke_id));
+        app.selected_objects.insert(SceneObjectRef::Shape(shape_id));
+        app.selected_objects.insert(SceneObjectRef::Image(image_id));
+        app.selected_objects.insert(SceneObjectRef::Text(text_id));
+        app.selected_objects.insert(SceneObjectRef::Math(math_id));
+
+        let orig_z_order = app.doc().layers[layer_idx].z_order.clone();
+        assert_eq!(orig_z_order.len(), 5);
+
+        app.apply_clear_active_layer();
+
+        let layer = &app.doc().layers[layer_idx];
+        assert!(layer.strokes.is_empty());
+        assert!(layer.shapes.is_empty());
+        assert!(layer.images.is_empty());
+        assert!(layer.texts.is_empty());
+        assert!(layer.maths.is_empty());
+        assert!(layer.z_order.is_empty());
+        assert_eq!(layer.object_count(), 0);
+        assert!(app.selected_objects.is_empty());
+        assert_eq!(app.doc().layers[other_layer].texts.len(), 1);
+        assert_eq!(
+            app.undo_stack.len(),
+            1,
+            "clear must create exactly one undo step"
+        );
+
+        // Undo restores all 5 object types, z_order, and selection.
+        app.undo();
+        let layer = &app.doc().layers[layer_idx];
+        assert_eq!(layer.strokes.len(), 1);
+        assert_eq!(layer.shapes.len(), 1);
+        assert_eq!(layer.images.len(), 1);
+        assert_eq!(layer.texts.len(), 1);
+        assert_eq!(layer.maths.len(), 1);
+        assert_eq!(layer.z_order, orig_z_order);
+        assert_eq!(app.selected_objects.len(), 5);
+
+        // Redo clears all 5 object types and z_order again.
+        app.redo();
+        let layer = &app.doc().layers[layer_idx];
+        assert_eq!(layer.object_count(), 0);
+        assert!(layer.z_order.is_empty());
+        assert!(app.selected_objects.is_empty());
+    }
+
+    #[test]
+    fn clear_active_layer_noop_on_empty_locked_or_hidden_and_cleans_editors() {
+        let (mut app, layer_idx, _, _, _, text_id, math_id) = selection_consistency_app();
+
+        // Locked layer: clear is a no-op and creates no undo entry.
+        app.doc_mut().layers[layer_idx].locked = true;
+        app.apply_clear_active_layer();
+        assert_eq!(app.doc().layers[layer_idx].object_count(), 5);
+        assert!(app.undo_stack.is_empty());
+        app.doc_mut().layers[layer_idx].locked = false;
+
+        // Hidden layer: clear is a no-op and creates no undo entry.
+        app.doc_mut().layers[layer_idx].visible = false;
+        app.apply_clear_active_layer();
+        assert_eq!(app.doc().layers[layer_idx].object_count(), 5);
+        assert!(app.undo_stack.is_empty());
+        app.doc_mut().layers[layer_idx].visible = true;
+
+        // Active text and math editors with uncommitted changes are discarded cleanly in 1 undo step.
+        app.enter_text_edit_for_object(layer_idx, text_id, TextEditMode::EditExisting);
+        if let Some(state) = app.text_edit.as_mut() {
+            state.editor.insert_string(" uncommitted", None);
+        }
+        app.enter_math_edit_for_object(layer_idx, math_id, false);
+        app.apply_math_edit_set_latex("y^3".to_string());
+        assert!(app.text_edit.is_some());
+        assert!(app.math_edit.is_some());
+
+        app.apply_clear_active_layer();
+        assert!(app.text_edit.is_none(), "active text_edit must be cleared");
+        assert!(app.math_edit.is_none(), "active math_edit must be cleared");
+        assert_eq!(app.doc().layers[layer_idx].object_count(), 0);
+        assert_eq!(
+            app.undo_stack.len(),
+            1,
+            "clear with active editors must push exactly one undo step"
+        );
+
+        // Clearing an already-empty layer pushes no undo entry.
+        app.apply_clear_active_layer();
+        assert_eq!(app.undo_stack.len(), 1);
+
+        // Undo restores original pre-clear committed text and math without uncommitted buffer edits.
+        app.undo();
+        assert_eq!(text_edit_object_text(&app, text_id), "Hello");
+        let math_latex = app.doc().layers[layer_idx]
+            .maths
+            .iter()
+            .find(|m| m.id == math_id)
+            .expect("restored math")
+            .latex
+            .clone();
+        assert_eq!(math_latex, "x+1");
+    }
+
+    #[test]
+    fn live_eraser_erases_text_math_and_mixed_objects_preserving_z_order_and_undo() {
+        let (mut app, layer_idx, stroke_id, shape_id, image_id, text_id, math_id) =
+            selection_consistency_app();
+        {
+            let stroke = app.doc_mut().layers[layer_idx]
+                .strokes
+                .get_mut(0)
+                .expect("stroke");
+            stroke.points = (0..=10)
+                .map(|i| StrokePoint::from_mouse(i as f32 * 10.0, 0.0, i * 8))
+                .collect();
+            refresh_stroke_cache(stroke);
+        }
+        app.doc_mut().layers[layer_idx].ensure_z_order_populated();
+        app.selected_objects.insert(SceneObjectRef::Text(text_id));
+        app.selected_objects.insert(SceneObjectRef::Math(math_id));
+        app.enter_math_edit_for_object(layer_idx, math_id, false);
+
+        let text_center = app.doc().layers[layer_idx]
+            .texts
+            .iter()
+            .find(|t| t.id == text_id)
+            .unwrap()
+            .world_bounds()
+            .center();
+        let math_center = math_world_bounds(
+            app.doc().layers[layer_idx]
+                .maths
+                .iter()
+                .find(|m| m.id == math_id)
+                .unwrap(),
+        )
+        .center();
+
+        let rev_before = app.scene_revision;
+        assert!(app.begin_eraser_session());
+        // Single segment crossing both Text and Math centers.
+        assert!(app.erase_live_segment(text_center, math_center, 8.0));
+        assert_eq!(
+            app.scene_revision, rev_before,
+            "live eraser must not rebuild scene before commit"
+        );
+        {
+            let session = app.eraser_session.as_ref().expect("active session");
+            assert_eq!(session.tombstoned_texts, vec![true]);
+            assert_eq!(session.tombstoned_maths, vec![true]);
+            assert!(session.modified);
+        }
+        // Objects stay in document until commit, but render tombstones hide them during live preview.
+        assert_eq!(app.doc().layers[layer_idx].texts.len(), 1);
+        assert_eq!(app.doc().layers[layer_idx].maths.len(), 1);
+
+        // Also erase the stroke in the same gesture (above the shape at y=20..80).
+        assert!(app.erase_live_segment(Pos2::new(50.0, -15.0), Pos2::new(50.0, 8.0), 8.0));
+        assert!(app.commit_eraser_session());
+        assert_eq!(
+            app.undo_stack.len(),
+            1,
+            "entire gesture must push one undo step"
+        );
+        assert!(app.doc().layers[layer_idx].texts.is_empty());
+        assert!(app.doc().layers[layer_idx].maths.is_empty());
+        assert!(app.selected_objects.is_empty());
+        assert!(app.math_edit.is_none());
+
+        // Remaining interleaved z_order: split stroke fragments, shape, image (no stale Text/Math).
+        let layer = &app.doc().layers[layer_idx];
+        assert_eq!(layer.strokes.len(), 2);
+        assert_eq!(layer.shapes.len(), 1);
+        assert_eq!(layer.images.len(), 1);
+        assert!(!layer.z_order.contains(&SceneObjectRef::Text(text_id)));
+        assert!(!layer.z_order.contains(&SceneObjectRef::Math(math_id)));
+        let shape_pos = layer
+            .z_order
+            .iter()
+            .position(|r| *r == SceneObjectRef::Shape(shape_id))
+            .expect("shape in z_order");
+        let image_pos = layer
+            .z_order
+            .iter()
+            .position(|r| *r == SceneObjectRef::Image(image_id))
+            .expect("image in z_order");
+        assert_eq!(shape_pos, 2);
+        assert!(shape_pos < image_pos);
+        assert!(layer.z_order[..shape_pos]
+            .iter()
+            .all(|r| matches!(r, SceneObjectRef::Stroke(_))));
+
+        // Undo restores original stroke, shape, image, text, math, and z_order.
+        app.undo();
+        let layer = &app.doc().layers[layer_idx];
+        assert_eq!(layer.strokes.len(), 1);
+        assert_eq!(layer.strokes[0].id, stroke_id);
+        assert_eq!(layer.texts.len(), 1);
+        assert_eq!(layer.maths.len(), 1);
+        assert_eq!(layer.z_order.len(), 5);
+
+        app.redo();
+        assert!(app.doc().layers[layer_idx].texts.is_empty());
+        assert!(app.doc().layers[layer_idx].maths.is_empty());
+    }
+
+    #[test]
+    fn erase_at_segment_and_locked_hidden_guards_for_text_and_math() {
+        let (mut app, layer_idx, _, _, _, text_id, math_id) = selection_consistency_app();
+        app.doc_mut().layers[layer_idx].ensure_z_order_populated();
+
+        let text_center = app.doc().layers[layer_idx]
+            .texts
+            .iter()
+            .find(|t| t.id == text_id)
+            .unwrap()
+            .world_bounds()
+            .center();
+        let math_center = math_world_bounds(
+            app.doc().layers[layer_idx]
+                .maths
+                .iter()
+                .find(|m| m.id == math_id)
+                .unwrap(),
+        )
+        .center();
+
+        // Locked layer blocks live eraser and erase_at_segment.
+        app.doc_mut().layers[layer_idx].locked = true;
+        assert!(!app.erase_live_segment(text_center, math_center, 10.0));
+        assert!(!app.erase_at_segment(text_center, math_center, 10.0));
+        assert_eq!(app.doc().layers[layer_idx].texts.len(), 1);
+        assert_eq!(app.doc().layers[layer_idx].maths.len(), 1);
+        app.doc_mut().layers[layer_idx].locked = false;
+
+        // Hidden layer blocks live eraser and erase_at_segment.
+        app.doc_mut().layers[layer_idx].visible = false;
+        assert!(!app.erase_live_segment(text_center, math_center, 10.0));
+        assert!(!app.erase_at_segment(text_center, math_center, 10.0));
+        assert_eq!(app.doc().layers[layer_idx].texts.len(), 1);
+        assert_eq!(app.doc().layers[layer_idx].maths.len(), 1);
+        app.doc_mut().layers[layer_idx].visible = true;
+
+        // erase_at_segment erases both Text and Math in one undo step.
+        assert!(app.erase_at_segment(text_center, math_center, 10.0));
+        assert!(app.doc().layers[layer_idx].texts.is_empty());
+        assert!(app.doc().layers[layer_idx].maths.is_empty());
+        assert!(!app.doc().layers[layer_idx]
+            .z_order
+            .contains(&SceneObjectRef::Text(text_id)));
+        assert!(!app.doc().layers[layer_idx]
+            .z_order
+            .contains(&SceneObjectRef::Math(math_id)));
+        assert_eq!(app.undo_stack.len(), 1);
+
+        app.undo();
+        assert_eq!(app.doc().layers[layer_idx].texts.len(), 1);
+        assert_eq!(app.doc().layers[layer_idx].maths.len(), 1);
+    }
+
+    #[test]
+    fn rotated_text_math_and_fallback_math_bounds_hit_test_accurately() {
+        let mut app = make_clean_clipboard_test_app();
+        let layer_idx = app.doc().active_layer;
+        app.doc_mut().layers[layer_idx] = Layer::new(1, "RotLayer");
+
+        // Long narrow rotated TextObject at 45 degrees: large empty AABB corners!
+        let text_id = app.doc_mut().alloc_id();
+        let mut text = crate::model::TextObject::new(text_id, Pos2::new(0.0, 0.0));
+        text.set_plain_text("Long horizontal text line");
+        text.set_measured_bounds(Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 20.0)));
+        text.transform.rotation = std::f32::consts::FRAC_PI_4;
+        app.doc_mut().layers[layer_idx].push_text(text);
+
+        // Long narrow rotated MathObject at 45 degrees.
+        let math_id = app.doc_mut().alloc_id();
+        let mut math = crate::model::MathObject::new(math_id, Pos2::new(400.0, 0.0));
+        math.latex = "a + b + c + d + e + f + g".to_string();
+        math.transform.rotation = std::f32::consts::FRAC_PI_4;
+        app.doc_mut().layers[layer_idx].push_math(math);
+
+        // Empty and invalid MathObjects (must use 80x24 local fallback bounds).
+        let empty_math_id = app.doc_mut().alloc_id();
+        let empty_math = crate::model::MathObject::new(empty_math_id, Pos2::new(-300.0, 0.0));
+        app.doc_mut().layers[layer_idx].push_math(empty_math);
+
+        let invalid_math_id = app.doc_mut().alloc_id();
+        let mut invalid_math =
+            crate::model::MathObject::new(invalid_math_id, Pos2::new(-300.0, 100.0));
+        invalid_math.latex = "\\not_a_valid_command_xyz{".to_string();
+        app.doc_mut().layers[layer_idx].push_math(invalid_math);
+
+        // Verify 4-corner math_world_bounds encloses all 4 rotated corners (e.g. rotated top-right corner).
+        let rotated_math = &app.doc().layers[layer_idx].maths[0];
+        let mb = math_world_bounds(rotated_math);
+        let ml = rotated_math.local_bounds();
+        for c in [
+            Pos2::new(ml.min.x, ml.min.y),
+            Pos2::new(ml.max.x, ml.min.y),
+            Pos2::new(ml.max.x, ml.max.y),
+            Pos2::new(ml.min.x, ml.max.y),
+        ] {
+            let wc = rotated_math.transform.local_to_world(c);
+            assert!(
+                mb.expand(1e-3).contains(wc),
+                "4-corner math_world_bounds {mb:?} must enclose rotated corner {wc:?}"
+            );
+        }
+
+        // Empty AABB corners for both rotated Text and rotated Math must NOT trigger false hits!
+        let text_aabb = app.doc().layers[layer_idx].texts[0].world_bounds();
+        let empty_text_corner = Pos2::new(text_aabb.max.x - 4.0, text_aabb.min.y + 4.0);
+        let empty_math_corner = Pos2::new(mb.max.x - 4.0, mb.min.y + 4.0);
+        assert!(app.begin_eraser_session());
+        assert!(!app.erase_live_segment(empty_text_corner, empty_text_corner, 2.0));
+        assert!(!app.erase_live_segment(empty_math_corner, empty_math_corner, 2.0));
+        assert!(!app.commit_eraser_session());
+
+        // Sweeping through the actual rotated centers erases both, plus empty & invalid 80x24 fallbacks.
+        let text_hit = app.doc().layers[layer_idx].texts[0]
+            .transform
+            .local_to_world(Pos2::new(120.0, 10.0));
+        let math_hit = app.doc().layers[layer_idx].maths[0]
+            .transform
+            .local_to_world(ml.center());
+        assert!(app.begin_eraser_session());
+        assert!(app.erase_live_segment(text_hit, text_hit, 4.0));
+        assert!(app.erase_live_segment(math_hit, math_hit, 4.0));
+        assert!(app.erase_live_segment(Pos2::new(-260.0, 12.0), Pos2::new(-260.0, 12.0), 4.0));
+        assert!(app.erase_live_segment(Pos2::new(-260.0, 112.0), Pos2::new(-260.0, 112.0), 4.0));
+        assert!(app.commit_eraser_session());
+
+        assert!(app.doc().layers[layer_idx].texts.is_empty());
+        assert!(app.doc().layers[layer_idx].maths.is_empty());
+    }
+
+    #[test]
+    fn select_hit_testing_non_rotated_text_and_math_respects_bounds_and_tolerance() {
+        let mut app = make_clean_clipboard_test_app();
+        let layer_idx = app.doc().active_layer;
+        app.doc_mut().layers[layer_idx] = Layer::new(1, "SelectNonRotated");
+
+        let text_id = app.doc_mut().alloc_id();
+        let mut text = crate::model::TextObject::new(text_id, Pos2::new(20.0, 30.0));
+        text.set_plain_text("Sample");
+        text.set_measured_bounds(Rect::from_min_size(Pos2::ZERO, Vec2::new(120.0, 24.0)));
+        app.doc_mut().layers[layer_idx].push_text(text);
+
+        let math_id = app.doc_mut().alloc_id();
+        let mut math = crate::model::MathObject::new(math_id, Pos2::new(300.0, 40.0));
+        math.latex = "x^2 + 1".to_string();
+        app.doc_mut().layers[layer_idx].push_math(math);
+
+        let text_wb = app.doc().layers[layer_idx].texts[0].world_bounds();
+        let math_wb = app.doc().layers[layer_idx].maths[0].world_bounds();
+
+        for use_custom_z in [false, true] {
+            if use_custom_z {
+                app.doc_mut().layers[layer_idx].ensure_z_order_populated();
+            }
+
+            // Interior hits.
+            assert_eq!(
+                app.hit_test_topmost_object(text_wb.center(), 2.0),
+                Some(SceneObjectRef::Text(text_id))
+            );
+            assert_eq!(
+                app.hit_test_all_objects(text_wb.center(), 2.0),
+                vec![SceneObjectRef::Text(text_id)]
+            );
+            assert_eq!(
+                app.hit_test_topmost_object(math_wb.center(), 2.0),
+                Some(SceneObjectRef::Math(math_id))
+            );
+            assert_eq!(
+                app.hit_test_all_objects(math_wb.center(), 2.0),
+                vec![SceneObjectRef::Math(math_id)]
+            );
+
+            // Edge tolerance hit just outside bounds, and miss well outside tolerance.
+            let text_near_edge = Pos2::new(text_wb.max.x + 3.0, text_wb.center().y);
+            let math_near_edge = Pos2::new(math_wb.max.x + 3.0, math_wb.center().y);
+            assert_eq!(
+                app.hit_test_topmost_object(text_near_edge, 5.0),
+                Some(SceneObjectRef::Text(text_id))
+            );
+            assert_eq!(
+                app.hit_test_topmost_object(math_near_edge, 5.0),
+                Some(SceneObjectRef::Math(math_id))
+            );
+
+            let text_outside = Pos2::new(text_wb.max.x + 12.0, text_wb.center().y);
+            let math_outside = Pos2::new(math_wb.max.x + 12.0, math_wb.center().y);
+            assert_eq!(app.hit_test_topmost_object(text_outside, 5.0), None);
+            assert!(app.hit_test_all_objects(text_outside, 5.0).is_empty());
+            assert_eq!(app.hit_test_topmost_object(math_outside, 5.0), None);
+            assert!(app.hit_test_all_objects(math_outside, 5.0).is_empty());
+        }
+    }
+
+    #[test]
+    fn select_hit_testing_rotated_text_and_math_avoids_aabb_corner_false_positives() {
+        let mut app = make_clean_clipboard_test_app();
+        let layer_idx = app.doc().active_layer;
+        app.doc_mut().layers[layer_idx] = Layer::new(1, "SelectRotated");
+
+        // Long narrow rotated TextObject at 45 degrees (large empty AABB corners).
+        let text_id = app.doc_mut().alloc_id();
+        let mut text = crate::model::TextObject::new(text_id, Pos2::new(0.0, 0.0));
+        text.set_plain_text("Long horizontal text line");
+        text.set_measured_bounds(Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 20.0)));
+        text.transform.rotation = std::f32::consts::FRAC_PI_4;
+        let text_aabb = text.world_bounds();
+        let text_empty_corner = Pos2::new(text_aabb.max.x - 6.0, text_aabb.min.y + 6.0);
+        let text_hit = text.transform.local_to_world(Pos2::new(120.0, 10.0));
+
+        // Underlying filled shape positioned inside the empty AABB corner of the rotated TextObject.
+        let under_shape_id = app.doc_mut().alloc_id();
+        let mut under_style = ShapeStyle::default();
+        under_style.fill_enabled = true;
+        let under_shape = VectorShape::new(
+            under_shape_id,
+            ShapeGeometry::Rectangle {
+                width: 24.0,
+                height: 24.0,
+            },
+            Transform::from_position(text_empty_corner),
+            under_style,
+        );
+        app.doc_mut().layers[layer_idx].push_shape(under_shape);
+        app.doc_mut().layers[layer_idx].push_text(text);
+
+        // Long narrow rotated MathObject at 45 degrees.
+        let math_id = app.doc_mut().alloc_id();
+        let mut math = crate::model::MathObject::new(math_id, Pos2::new(500.0, 0.0));
+        math.latex = "a + b + c + d + e + f + g".to_string();
+        math.transform.rotation = std::f32::consts::FRAC_PI_4;
+        let math_local = math.local_bounds();
+        let math_aabb = math.world_bounds();
+        let math_empty_corner = Pos2::new(math_aabb.max.x - 6.0, math_aabb.min.y + 6.0);
+        let math_hit = math.transform.local_to_world(math_local.center());
+        app.doc_mut().layers[layer_idx].push_math(math);
+
+        for use_custom_z in [false, true] {
+            if use_custom_z {
+                app.doc_mut().layers[layer_idx].ensure_z_order_populated();
+            }
+
+            // Empty AABB corners must not hit the rotated Text or Math objects;
+            // clicking the Text AABB corner hits the underlying shape instead.
+            assert_eq!(
+                app.hit_test_topmost_object(text_empty_corner, 2.0),
+                Some(SceneObjectRef::Shape(under_shape_id))
+            );
+            assert_eq!(
+                app.hit_test_all_objects(text_empty_corner, 2.0),
+                vec![SceneObjectRef::Shape(under_shape_id)]
+            );
+            assert_eq!(app.hit_test_topmost_object(math_empty_corner, 2.0), None);
+            assert!(app.hit_test_all_objects(math_empty_corner, 2.0).is_empty());
+
+            // Points on the actual rotated rectangles hit accurately.
+            assert_eq!(
+                app.hit_test_topmost_object(text_hit, 2.0),
+                Some(SceneObjectRef::Text(text_id))
+            );
+            assert_eq!(
+                app.hit_test_all_objects(text_hit, 2.0),
+                vec![SceneObjectRef::Text(text_id)]
+            );
+            assert_eq!(
+                app.hit_test_topmost_object(math_hit, 2.0),
+                Some(SceneObjectRef::Math(math_id))
+            );
+            assert_eq!(
+                app.hit_test_all_objects(math_hit, 2.0),
+                vec![SceneObjectRef::Math(math_id)]
+            );
+        }
     }
 }

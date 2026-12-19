@@ -171,36 +171,21 @@ pub(crate) fn point_in_polygon(pt: Pos2, poly: &[StrokePoint]) -> bool {
     draft_core::geometry::point_in_polygon([pt.x, pt.y], poly)
 }
 
-/// Uniform 2D spatial hash grid accelerating eraser hit-testing from O(N) full-layer scans
-/// down to O(k) local cell lookups (typically 2–15 strokes out of 3,000+).
 #[derive(Debug, Default)]
-pub struct LayerSpatialIndex {
-    cell_size: f32,
-    stroke_cells: HashMap<(i32, i32), Vec<usize>>,
-    shape_cells: HashMap<(i32, i32), Vec<usize>>,
-    stroke_bounds_cache: Vec<Option<Rect>>,
-    shape_bounds_cache: Vec<Rect>,
-    visit_gen: u32,
-    stroke_visit: Vec<u32>,
-    shape_visit: Vec<u32>,
+struct SpatialGridBuckets {
+    cells: HashMap<(i32, i32), Vec<usize>>,
+    bounds: Vec<Option<Rect>>,
+    visit: Vec<u32>,
 }
 
-impl LayerSpatialIndex {
-    const DEFAULT_CELL_SIZE: f32 = 128.0;
-
-    pub fn build(layer: &Layer) -> Self {
-        let cell_size = Self::DEFAULT_CELL_SIZE;
-        let mut stroke_cells: HashMap<(i32, i32), Vec<usize>> =
-            HashMap::with_capacity(layer.strokes.len().min(4096));
-        let mut shape_cells: HashMap<(i32, i32), Vec<usize>> =
-            HashMap::with_capacity(layer.shapes.len().min(1024));
-        let mut stroke_bounds_cache = Vec::with_capacity(layer.strokes.len());
-        let mut shape_bounds_cache = Vec::with_capacity(layer.shapes.len());
-
+impl SpatialGridBuckets {
+    fn build(cell_size: f32, bounds: impl Iterator<Item = Option<Rect>>, len_hint: usize) -> Self {
+        let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(len_hint);
+        let mut bounds_cache = Vec::with_capacity(len_hint);
         let inv = 1.0 / cell_size;
-        for (idx, s) in layer.strokes.iter().enumerate() {
-            let b = stroke_bounds(s);
-            stroke_bounds_cache.push(b);
+
+        for (idx, b) in bounds.enumerate() {
+            bounds_cache.push(b);
             if let Some(r) = b {
                 let cx0 = (r.min.x * inv).floor() as i32;
                 let cy0 = (r.min.y * inv).floor() as i32;
@@ -211,79 +196,39 @@ impl LayerSpatialIndex {
                 if span <= 4096 {
                     for cy in cy0..=cy1 {
                         for cx in cx0..=cx1 {
-                            stroke_cells.entry((cx, cy)).or_default().push(idx);
+                            cells.entry((cx, cy)).or_default().push(idx);
                         }
                     }
                 } else {
-                    stroke_cells
-                        .entry((i32::MIN, i32::MIN))
-                        .or_default()
-                        .push(idx);
+                    cells.entry((i32::MIN, i32::MIN)).or_default().push(idx);
                 }
-            }
-        }
-        for (idx, sh) in layer.shapes.iter().enumerate() {
-            let r = sh.world_bounds();
-            shape_bounds_cache.push(r);
-            let cx0 = (r.min.x * inv).floor() as i32;
-            let cy0 = (r.min.y * inv).floor() as i32;
-            let cx1 = (r.max.x * inv).floor() as i32;
-            let cy1 = (r.max.y * inv).floor() as i32;
-            let span = (cx1 as i64 - cx0 as i64 + 1).max(1) * (cy1 as i64 - cy0 as i64 + 1).max(1);
-            if span <= 4096 {
-                for cy in cy0..=cy1 {
-                    for cx in cx0..=cx1 {
-                        shape_cells.entry((cx, cy)).or_default().push(idx);
-                    }
-                }
-            } else {
-                shape_cells
-                    .entry((i32::MIN, i32::MIN))
-                    .or_default()
-                    .push(idx);
             }
         }
 
+        let count = bounds_cache.len();
         Self {
-            cell_size,
-            stroke_cells,
-            shape_cells,
-            stroke_bounds_cache,
-            shape_bounds_cache,
-            visit_gen: 0,
-            stroke_visit: vec![0; layer.strokes.len()],
-            shape_visit: vec![0; layer.shapes.len()],
+            cells,
+            bounds: bounds_cache,
+            visit: vec![0; count],
         }
     }
 
-    fn next_gen(&mut self) -> u32 {
-        self.visit_gen = self.visit_gen.wrapping_add(1);
-        if self.visit_gen == 0 {
-            self.stroke_visit.fill(0);
-            self.shape_visit.fill(0);
-            self.visit_gen = 1;
-        }
-        self.visit_gen
-    }
-
-    /// Query deduplicated candidate stroke indices whose world AABBs intersect `query_rect`.
-    pub fn query_strokes(&mut self, query_rect: Rect, out: &mut Vec<usize>) {
+    fn query(&mut self, cell_size: f32, gen: u32, query_rect: Rect, out: &mut Vec<usize>) {
         out.clear();
-        if self.stroke_bounds_cache.is_empty() {
+        if self.bounds.is_empty() {
             return;
         }
-        let gen = self.next_gen();
-        let inv = 1.0 / self.cell_size;
+        let inv = 1.0 / cell_size;
         let cx0 = (query_rect.min.x * inv).floor() as i32;
         let cy0 = (query_rect.min.y * inv).floor() as i32;
         let cx1 = (query_rect.max.x * inv).floor() as i32;
         let cy1 = (query_rect.max.y * inv).floor() as i32;
 
-        if let Some(huge) = self.stroke_cells.get(&(i32::MIN, i32::MIN)) {
+        if let Some(huge) = self.cells.get(&(i32::MIN, i32::MIN)) {
             for &idx in huge {
-                if self.stroke_visit[idx] != gen {
-                    self.stroke_visit[idx] = gen;
-                    if self.stroke_bounds_cache[idx]
+                if self.visit[idx] != gen {
+                    self.visit[idx] = gen;
+                    if self.bounds[idx]
                         .map(|b| b.intersects(query_rect))
                         .unwrap_or(false)
                     {
@@ -294,11 +239,11 @@ impl LayerSpatialIndex {
         }
         for cy in cy0..=cy1 {
             for cx in cx0..=cx1 {
-                if let Some(bucket) = self.stroke_cells.get(&(cx, cy)) {
+                if let Some(bucket) = self.cells.get(&(cx, cy)) {
                     for &idx in bucket {
-                        if self.stroke_visit[idx] != gen {
-                            self.stroke_visit[idx] = gen;
-                            if self.stroke_bounds_cache[idx]
+                        if self.visit[idx] != gen {
+                            self.visit[idx] = gen;
+                            if self.bounds[idx]
                                 .map(|b| b.intersects(query_rect))
                                 .unwrap_or(false)
                             {
@@ -310,44 +255,90 @@ impl LayerSpatialIndex {
             }
         }
     }
+}
+
+/// Uniform 2D spatial hash grid accelerating eraser hit-testing from O(N) full-layer scans
+/// down to O(k) local cell lookups (typically 2–15 strokes out of 3,000+).
+#[derive(Debug, Default)]
+pub struct LayerSpatialIndex {
+    cell_size: f32,
+    strokes: SpatialGridBuckets,
+    shapes: SpatialGridBuckets,
+    texts: SpatialGridBuckets,
+    maths: SpatialGridBuckets,
+    visit_gen: u32,
+}
+
+impl LayerSpatialIndex {
+    const DEFAULT_CELL_SIZE: f32 = 128.0;
+
+    pub fn build(layer: &Layer) -> Self {
+        let cell_size = Self::DEFAULT_CELL_SIZE;
+        let strokes = SpatialGridBuckets::build(
+            cell_size,
+            layer.strokes.iter().map(|s| stroke_bounds(s)),
+            layer.strokes.len().min(4096),
+        );
+        let shapes = SpatialGridBuckets::build(
+            cell_size,
+            layer.shapes.iter().map(|sh| Some(sh.world_bounds())),
+            layer.shapes.len().min(1024),
+        );
+        let texts = SpatialGridBuckets::build(
+            cell_size,
+            layer.texts.iter().map(|t| Some(t.world_bounds())),
+            layer.texts.len().min(1024),
+        );
+        let maths = SpatialGridBuckets::build(
+            cell_size,
+            layer.maths.iter().map(|m| Some(m.world_bounds())),
+            layer.maths.len().min(1024),
+        );
+
+        Self {
+            cell_size,
+            strokes,
+            shapes,
+            texts,
+            maths,
+            visit_gen: 0,
+        }
+    }
+
+    fn next_gen(&mut self) -> u32 {
+        self.visit_gen = self.visit_gen.wrapping_add(1);
+        if self.visit_gen == 0 {
+            self.strokes.visit.fill(0);
+            self.shapes.visit.fill(0);
+            self.texts.visit.fill(0);
+            self.maths.visit.fill(0);
+            self.visit_gen = 1;
+        }
+        self.visit_gen
+    }
+
+    /// Query deduplicated candidate stroke indices whose world AABBs intersect `query_rect`.
+    pub fn query_strokes(&mut self, query_rect: Rect, out: &mut Vec<usize>) {
+        let gen = self.next_gen();
+        self.strokes.query(self.cell_size, gen, query_rect, out);
+    }
 
     /// Query deduplicated candidate shape indices whose world AABBs intersect `query_rect`.
     pub fn query_shapes(&mut self, query_rect: Rect, out: &mut Vec<usize>) {
-        out.clear();
-        if self.shape_bounds_cache.is_empty() {
-            return;
-        }
         let gen = self.next_gen();
-        let inv = 1.0 / self.cell_size;
-        let cx0 = (query_rect.min.x * inv).floor() as i32;
-        let cy0 = (query_rect.min.y * inv).floor() as i32;
-        let cx1 = (query_rect.max.x * inv).floor() as i32;
-        let cy1 = (query_rect.max.y * inv).floor() as i32;
+        self.shapes.query(self.cell_size, gen, query_rect, out);
+    }
 
-        if let Some(huge) = self.shape_cells.get(&(i32::MIN, i32::MIN)) {
-            for &idx in huge {
-                if self.shape_visit[idx] != gen {
-                    self.shape_visit[idx] = gen;
-                    if self.shape_bounds_cache[idx].intersects(query_rect) {
-                        out.push(idx);
-                    }
-                }
-            }
-        }
-        for cy in cy0..=cy1 {
-            for cx in cx0..=cx1 {
-                if let Some(bucket) = self.shape_cells.get(&(cx, cy)) {
-                    for &idx in bucket {
-                        if self.shape_visit[idx] != gen {
-                            self.shape_visit[idx] = gen;
-                            if self.shape_bounds_cache[idx].intersects(query_rect) {
-                                out.push(idx);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    /// Query deduplicated candidate text indices whose world AABBs intersect `query_rect`.
+    pub fn query_texts(&mut self, query_rect: Rect, out: &mut Vec<usize>) {
+        let gen = self.next_gen();
+        self.texts.query(self.cell_size, gen, query_rect, out);
+    }
+
+    /// Query deduplicated candidate math indices whose world AABBs intersect `query_rect`.
+    pub fn query_maths(&mut self, query_rect: Rect, out: &mut Vec<usize>) {
+        let gen = self.next_gen();
+        self.maths.query(self.cell_size, gen, query_rect, out);
     }
 }
 
@@ -667,6 +658,36 @@ mod tests {
             expected.sort_unstable();
             assert_eq!(got, expected, "spatial query mismatch for rect {q:?}");
         }
+    }
+
+    #[test]
+    fn layer_spatial_index_queries_texts_and_maths() {
+        let mut layer = Layer::new(1, "TextMath");
+        let mut t = crate::model::TextObject::new(10, Pos2::new(100.0, 100.0));
+        t.set_plain_text("Hello");
+        layer.push_text(t);
+
+        let mut m = crate::model::MathObject::new(11, Pos2::new(400.0, 300.0));
+        m.latex = "x^2".to_string();
+        layer.push_math(m);
+
+        let m_empty = crate::model::MathObject::new(12, Pos2::new(-250.0, -180.0));
+        layer.push_math(m_empty);
+
+        let mut index = LayerSpatialIndex::build(&layer);
+        let mut text_hits = Vec::new();
+        index.query_texts(
+            Rect::from_center_size(Pos2::new(120.0, 110.0), egui::vec2(30.0, 30.0)),
+            &mut text_hits,
+        );
+        assert_eq!(text_hits, vec![0]);
+
+        let mut math_hits = Vec::new();
+        index.query_maths(
+            Rect::from_center_size(Pos2::new(-210.0, -168.0), egui::vec2(20.0, 20.0)),
+            &mut math_hits,
+        );
+        assert_eq!(math_hits, vec![1]);
     }
 
     #[test]

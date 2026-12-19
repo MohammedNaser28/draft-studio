@@ -9,7 +9,45 @@
 
 use super::*;
 
+fn retain_non_tombstoned<T>(
+    items: &mut Vec<T>,
+    tombstoned: &[bool],
+    mut ref_fn: impl FnMut(&T) -> SceneObjectRef,
+    removed_refs: &mut std::collections::HashSet<SceneObjectRef>,
+) {
+    if !tombstoned.iter().any(|&t| t) {
+        return;
+    }
+    let old = std::mem::take(items);
+    let mut next = Vec::with_capacity(old.len());
+    for (orig_idx, item) in old.into_iter().enumerate() {
+        if tombstoned.get(orig_idx).copied().unwrap_or(false) {
+            removed_refs.insert(ref_fn(&item));
+        } else {
+            next.push(item);
+        }
+    }
+    *items = next;
+}
+
 impl DraftStudioApp {
+    fn clear_editors_for_removed(
+        &mut self,
+        layer_idx: usize,
+        removed: &std::collections::HashSet<SceneObjectRef>,
+    ) {
+        if self.text_edit.as_ref().is_some_and(|s| {
+            s.layer_idx == layer_idx && removed.contains(&SceneObjectRef::Text(s.text_id))
+        }) {
+            self.text_edit = None;
+        }
+        if self.math_edit.as_ref().is_some_and(|s| {
+            s.layer_idx == layer_idx && removed.contains(&SceneObjectRef::Math(s.math_id))
+        }) {
+            self.math_edit = None;
+        }
+    }
+
     pub(super) fn begin_eraser_session(&mut self) -> bool {
         let idx = self.doc().active_layer;
         if let Some(ref session) = self.eraser_session {
@@ -27,17 +65,23 @@ impl DraftStudioApp {
         let spatial_index = LayerSpatialIndex::build(layer);
         let n_strokes = layer.strokes.len();
         let n_shapes = layer.shapes.len();
+        let n_texts = layer.texts.len();
+        let n_maths = layer.maths.len();
         let next_id = self.doc().next_id;
         self.eraser_session = Some(LiveEraserSession {
             layer_idx: idx,
             spatial_index,
             tombstoned_strokes: vec![false; n_strokes],
             tombstoned_shapes: vec![false; n_shapes],
+            tombstoned_texts: vec![false; n_texts],
+            tombstoned_maths: vec![false; n_maths],
             live_fragments: Vec::new(),
             live_fragment_sources: Vec::new(),
             next_id,
             candidate_strokes: Vec::with_capacity(32),
             candidate_shapes: Vec::with_capacity(8),
+            candidate_texts: Vec::with_capacity(8),
+            candidate_maths: Vec::with_capacity(8),
             modified: false,
         });
         true
@@ -100,13 +144,19 @@ impl DraftStudioApp {
             }
         }
 
-        // 2) Query local static strokes & shapes via the uniform 2D spatial hash grid
+        // 2) Query local static objects via the uniform 2D spatial hash grid
         session
             .spatial_index
             .query_strokes(capsule_rect, &mut session.candidate_strokes);
         session
             .spatial_index
             .query_shapes(capsule_rect, &mut session.candidate_shapes);
+        session
+            .spatial_index
+            .query_texts(capsule_rect, &mut session.candidate_texts);
+        session
+            .spatial_index
+            .query_maths(capsule_rect, &mut session.candidate_maths);
 
         let mut newly_hidden_strokes: Vec<usize> = Vec::new();
         let active_doc = self.active_doc;
@@ -159,6 +209,26 @@ impl DraftStudioApp {
                     }
                 }
             }
+
+            for &t_idx in &session.candidate_texts {
+                if t_idx >= session.tombstoned_texts.len() || session.tombstoned_texts[t_idx] {
+                    continue;
+                }
+                if layer.texts[t_idx].intersects_capsule(from_world, to_world, safe_r) {
+                    session.tombstoned_texts[t_idx] = true;
+                    any_hit = true;
+                }
+            }
+
+            for &m_idx in &session.candidate_maths {
+                if m_idx >= session.tombstoned_maths.len() || session.tombstoned_maths[m_idx] {
+                    continue;
+                }
+                if layer.maths[m_idx].intersects_capsule(from_world, to_world, safe_r) {
+                    session.tombstoned_maths[m_idx] = true;
+                    any_hit = true;
+                }
+            }
         }
 
         // Append newly created fragments AFTER testing so they are never re-tested against the same capsule
@@ -200,8 +270,8 @@ impl DraftStudioApp {
         if !session.modified {
             return false;
         }
-        // Any tombstoned stroke or split fragment changes stroke geometry. A shape-only erase
-        // session only changes object identity/z-order and must keep the static VBO resident.
+        // Any tombstoned stroke or split fragment changes stroke geometry. Non-stroke erasure
+        // only changes object identity/z-order and must keep the static VBO resident.
         let touched_strokes =
             session.tombstoned_strokes.iter().any(|&t| t) || !session.live_fragments.is_empty();
 
@@ -227,6 +297,8 @@ impl DraftStudioApp {
         self.doc_mut().next_id = session.next_id;
 
         let layer_idx = session.layer_idx;
+        let mut removed_refs: std::collections::HashSet<SceneObjectRef> =
+            std::collections::HashSet::new();
         if let Some(layer) = self.doc_mut().layers.get_mut(layer_idx) {
             // Pair each surviving fragment with its original stroke index and preserve z-order
             let mut frag_pairs: Vec<(usize, Stroke)> = session
@@ -236,11 +308,9 @@ impl DraftStudioApp {
                 .collect();
             frag_pairs.sort_by_key(|(src_idx, _)| *src_idx);
 
-            // Build z-order replacement maps before consuming strokes/shapes.
+            // Build z-order replacement maps before consuming strokes/shapes/texts/maths.
             let mut tombstoned_stroke_ids: std::collections::HashMap<u64, Vec<u64>> =
                 std::collections::HashMap::new();
-            let mut tombstoned_shape_ids: std::collections::HashSet<u64> =
-                std::collections::HashSet::new();
             for (src_idx, frag) in &frag_pairs {
                 if let Some(orig) = layer.strokes.get(*src_idx) {
                     tombstoned_stroke_ids
@@ -254,13 +324,6 @@ impl DraftStudioApp {
                 if *tomb {
                     if let Some(orig) = layer.strokes.get(orig_idx) {
                         tombstoned_stroke_ids.entry(orig.id).or_default();
-                    }
-                }
-            }
-            for (orig_idx, tomb) in session.tombstoned_shapes.iter().enumerate() {
-                if *tomb {
-                    if let Some(sh) = layer.shapes.get(orig_idx) {
-                        tombstoned_shape_ids.insert(sh.id);
                     }
                 }
             }
@@ -296,27 +359,31 @@ impl DraftStudioApp {
             }
             layer.strokes.replace_vec(new_strokes);
 
-            if session.tombstoned_shapes.iter().any(|&t| t) {
-                let old_shapes = std::mem::take(&mut layer.shapes);
-                let mut new_shapes = Vec::with_capacity(old_shapes.len());
-                for (orig_idx, sh) in old_shapes.into_iter().enumerate() {
-                    if !session
-                        .tombstoned_shapes
-                        .get(orig_idx)
-                        .copied()
-                        .unwrap_or(false)
-                    {
-                        new_shapes.push(sh);
-                    }
-                }
-                layer.shapes = new_shapes;
-            }
+            retain_non_tombstoned(
+                &mut layer.shapes,
+                &session.tombstoned_shapes,
+                |sh| SceneObjectRef::Shape(sh.id),
+                &mut removed_refs,
+            );
+            retain_non_tombstoned(
+                &mut layer.texts,
+                &session.tombstoned_texts,
+                |t| SceneObjectRef::Text(t.id),
+                &mut removed_refs,
+            );
+            retain_non_tombstoned(
+                &mut layer.maths,
+                &session.tombstoned_maths,
+                |m| SceneObjectRef::Math(m.id),
+                &mut removed_refs,
+            );
 
-            if !tombstoned_stroke_ids.is_empty() || !tombstoned_shape_ids.is_empty() {
-                layer.replace_strokes_in_z_order(&tombstoned_stroke_ids, &tombstoned_shape_ids);
+            if !tombstoned_stroke_ids.is_empty() || !removed_refs.is_empty() {
+                layer.replace_strokes_in_z_order(&tombstoned_stroke_ids, &removed_refs);
             }
         }
 
+        self.clear_editors_for_removed(layer_idx, &removed_refs);
         self.prune_invalid_selection();
         if touched_strokes {
             self.mark_scene_dirty();
@@ -353,7 +420,8 @@ impl DraftStudioApp {
         };
 
         let mut hit_stroke_replacements: Vec<(usize, Vec<Stroke>)> = Vec::new();
-        let mut hit_shape_ids: Vec<u64> = Vec::new();
+        let mut removed_refs: std::collections::HashSet<SceneObjectRef> =
+            std::collections::HashSet::new();
 
         let active_doc = self.active_doc;
         if let Some(layer) = self.docs[active_doc].layers.get(idx) {
@@ -384,12 +452,24 @@ impl DraftStudioApp {
                     }
                 }
                 if hit {
-                    hit_shape_ids.push(sh.id);
+                    removed_refs.insert(SceneObjectRef::Shape(sh.id));
+                }
+            }
+
+            for t in &layer.texts {
+                if t.intersects_capsule(from_world, to_world, safe_r) {
+                    removed_refs.insert(SceneObjectRef::Text(t.id));
+                }
+            }
+
+            for m in &layer.maths {
+                if m.intersects_capsule(from_world, to_world, safe_r) {
+                    removed_refs.insert(SceneObjectRef::Math(m.id));
                 }
             }
         }
 
-        if hit_stroke_replacements.is_empty() && hit_shape_ids.is_empty() {
+        if hit_stroke_replacements.is_empty() && removed_refs.is_empty() {
             return false;
         }
 
@@ -397,15 +477,13 @@ impl DraftStudioApp {
             self.push_undo();
             self.eraser_pushed_undo = true;
         }
-        // Stroke replacements change stroke geometry; shape-only erasure is structural.
+        // Stroke replacements change stroke geometry; non-stroke erasure is structural.
         let touched_strokes = !hit_stroke_replacements.is_empty();
 
         self.doc_mut().next_id = next_id;
         if let Some(layer) = self.doc_mut().layers.get_mut(idx) {
             let mut tombstoned_stroke_ids: std::collections::HashMap<u64, Vec<u64>> =
                 std::collections::HashMap::new();
-            let tombstoned_shape_ids: std::collections::HashSet<u64> =
-                hit_shape_ids.iter().copied().collect();
             if !hit_stroke_replacements.is_empty() {
                 for (idx_rep, frags) in &hit_stroke_replacements {
                     if let Some(orig) = layer.strokes.get(*idx_rep) {
@@ -428,13 +506,23 @@ impl DraftStudioApp {
                 }
                 layer.strokes.replace_vec(new_strokes);
             }
-            if !hit_shape_ids.is_empty() {
-                layer.shapes.retain(|sh| !hit_shape_ids.contains(&sh.id));
+            if !removed_refs.is_empty() {
+                layer
+                    .shapes
+                    .retain(|sh| !removed_refs.contains(&SceneObjectRef::Shape(sh.id)));
+                layer
+                    .texts
+                    .retain(|t| !removed_refs.contains(&SceneObjectRef::Text(t.id)));
+                layer
+                    .maths
+                    .retain(|m| !removed_refs.contains(&SceneObjectRef::Math(m.id)));
             }
-            if !tombstoned_stroke_ids.is_empty() || !tombstoned_shape_ids.is_empty() {
-                layer.replace_strokes_in_z_order(&tombstoned_stroke_ids, &tombstoned_shape_ids);
+            if !tombstoned_stroke_ids.is_empty() || !removed_refs.is_empty() {
+                layer.replace_strokes_in_z_order(&tombstoned_stroke_ids, &removed_refs);
             }
         }
+        self.clear_editors_for_removed(idx, &removed_refs);
+        self.prune_invalid_selection();
         if touched_strokes {
             self.mark_scene_dirty();
         } else {

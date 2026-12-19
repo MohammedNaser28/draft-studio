@@ -48,12 +48,19 @@ impl StrokeWorkloadSpec {
     pub fn canonical(stroke_count: usize) -> Self {
         Self {
             id: format!("strokes_{stroke_count}_pts14_4brush_1layer_none"),
-            description: "Canonical deterministic stroke workload (matches legacy perf harness shape).".to_string(),
+            description:
+                "Canonical deterministic stroke workload (matches legacy perf harness shape)."
+                    .to_string(),
             seed: 42,
             stroke_count,
             points_per_stroke: 14,
             layer_count: 1,
-            brush_cycle: vec![ToolKind::Pen, ToolKind::FountainPen, ToolKind::Pencil, ToolKind::Marker],
+            brush_cycle: vec![
+                ToolKind::Pen,
+                ToolKind::FountainPen,
+                ToolKind::Pencil,
+                ToolKind::Marker,
+            ],
             overlap_mode: OverlapMode::None,
             shapes_per_layer: 0,
             legacy_compatible: true,
@@ -63,7 +70,8 @@ impl StrokeWorkloadSpec {
     pub fn overlap(stroke_count: usize) -> Self {
         let mut s = Self::canonical(stroke_count);
         s.id = format!("strokes_{stroke_count}_pts14_4brush_1layer_dense_cluster");
-        s.description = "Deterministic overlapping stroke workload for eraser/commit benchmarks.".to_string();
+        s.description =
+            "Deterministic overlapping stroke workload for eraser/commit benchmarks.".to_string();
         s.overlap_mode = OverlapMode::DenseCluster;
         s
     }
@@ -71,12 +79,18 @@ impl StrokeWorkloadSpec {
     pub fn short_long_mix(stroke_count: usize) -> Self {
         Self {
             id: format!("strokes_{stroke_count}_short_long_mix"),
-            description: "Deterministic mix of short and long strokes across 4 brushes.".to_string(),
+            description: "Deterministic mix of short and long strokes across 4 brushes."
+                .to_string(),
             seed: 42,
             stroke_count,
             points_per_stroke: 14, // base; builder alternates
             layer_count: 1,
-            brush_cycle: vec![ToolKind::Pen, ToolKind::FountainPen, ToolKind::Pencil, ToolKind::Marker],
+            brush_cycle: vec![
+                ToolKind::Pen,
+                ToolKind::FountainPen,
+                ToolKind::Pencil,
+                ToolKind::Marker,
+            ],
             overlap_mode: OverlapMode::None,
             shapes_per_layer: 0,
             legacy_compatible: false,
@@ -125,10 +139,17 @@ pub fn canonical_sizes() -> [usize; 4] {
 /// Signature/behavior preserved for workload equivalence.
 pub fn build_benchmark_doc(stroke_count: usize, pts_per_stroke: usize, overlap: bool) -> Document {
     let spec = StrokeWorkloadSpec {
-        overlap_mode: if overlap { OverlapMode::DenseCluster } else { OverlapMode::None },
+        overlap_mode: if overlap {
+            OverlapMode::DenseCluster
+        } else {
+            OverlapMode::None
+        },
         ..StrokeWorkloadSpec::canonical(stroke_count)
     };
-    build_stroke_workload(&StrokeWorkloadSpec { points_per_stroke: pts_per_stroke, ..spec })
+    build_stroke_workload(&StrokeWorkloadSpec {
+        points_per_stroke: pts_per_stroke,
+        ..spec
+    })
 }
 
 pub fn build_stroke_workload(spec: &StrokeWorkloadSpec) -> Document {
@@ -149,13 +170,28 @@ pub fn build_stroke_workload(spec: &StrokeWorkloadSpec) -> Document {
             let global_idx = layer_idx * (total / layers) + s_idx;
             let (ox, oy) = stroke_origin(spec.overlap_mode, global_idx);
             let pts_per = points_for_index(spec, global_idx);
-            let pts = make_points(ox + base, oy + base, pts_per, global_idx as u64, spec.seed, !spec.legacy_compatible);
+            let pts = make_points(
+                ox + base,
+                oy + base,
+                pts_per,
+                global_idx as u64,
+                spec.seed,
+                !spec.legacy_compatible,
+            );
             let tool = spec.brush_cycle[global_idx % spec.brush_cycle.len().max(1)];
             let mut st = Stroke {
                 id: doc.alloc_id(),
                 tool,
-                color: if spec.legacy_compatible { [28, 34, 42, 255] } else { stroke_color(global_idx) },
-                width: if spec.legacy_compatible { 2.8 } else { stroke_width(tool, global_idx) },
+                color: if spec.legacy_compatible {
+                    [28, 34, 42, 255]
+                } else {
+                    stroke_color(global_idx)
+                },
+                width: if spec.legacy_compatible {
+                    2.8
+                } else {
+                    stroke_width(tool, global_idx)
+                },
                 opacity: 1.0,
                 smoothing: 0.25,
                 stabilization: 0.14,
@@ -176,11 +212,22 @@ pub fn build_stroke_workload(spec: &StrokeWorkloadSpec) -> Document {
             let x = -400.0 + (i as f32) * 45.0 + layer_idx as f32 * 20.0;
             let y = 300.0 + (i as f32) * 25.0;
             let geom = match i % 3 {
-                0 => ShapeGeometry::Rectangle { width: 60.0, height: 30.0 },
+                0 => ShapeGeometry::Rectangle {
+                    width: 60.0,
+                    height: 30.0,
+                },
                 1 => ShapeGeometry::Ellipse { rx: 28.0, ry: 18.0 },
-                _ => ShapeGeometry::Line { start: [0.0, 0.0], end: [50.0, 20.0] },
+                _ => ShapeGeometry::Line {
+                    start: [0.0, 0.0],
+                    end: [50.0, 20.0],
+                },
             };
-            let mut shape = VectorShape::new(id, geom, Transform::from_position(egui::Pos2::new(x, y)), ShapeStyle::default());
+            let mut shape = VectorShape::new(
+                id,
+                geom,
+                Transform::from_position(egui::Pos2::new(x, y)),
+                ShapeStyle::default(),
+            );
             // keep deterministic / normalized
             shape.normalize_loaded();
             layer.shapes.push(shape);
@@ -199,7 +246,11 @@ fn strokes_for_layer(total: usize, layers: usize, layer_idx: usize) -> usize {
 
 fn points_for_index(spec: &StrokeWorkloadSpec, global_idx: usize) -> usize {
     if spec.id.contains("short_long_mix") {
-        if global_idx % 2 == 0 { 6 } else { 28 }
+        if global_idx % 2 == 0 {
+            6
+        } else {
+            28
+        }
     } else {
         spec.points_per_stroke.max(2)
     }
@@ -207,9 +258,10 @@ fn points_for_index(spec: &StrokeWorkloadSpec, global_idx: usize) -> usize {
 
 fn stroke_origin(mode: OverlapMode, s_idx: usize) -> (f32, f32) {
     match mode {
-        OverlapMode::DenseCluster => {
-            (((s_idx % 10) as f32 - 5.0) * 8.0, ((s_idx / 10) as f32 % 10.0 - 5.0) * 8.0)
-        }
+        OverlapMode::DenseCluster => (
+            ((s_idx % 10) as f32 - 5.0) * 8.0,
+            ((s_idx / 10) as f32 % 10.0 - 5.0) * 8.0,
+        ),
         OverlapMode::SparseColumns => {
             let cols = 50usize;
             let row = (s_idx / cols) as f32;
@@ -225,7 +277,14 @@ fn stroke_origin(mode: OverlapMode, s_idx: usize) -> (f32, f32) {
     }
 }
 
-fn make_points(ox: f32, oy: f32, pts_per_stroke: usize, idx: u64, seed: u64, jitter: bool) -> Vec<StrokePoint> {
+fn make_points(
+    ox: f32,
+    oy: f32,
+    pts_per_stroke: usize,
+    idx: u64,
+    seed: u64,
+    jitter: bool,
+) -> Vec<StrokePoint> {
     let n = pts_per_stroke.max(2);
     (0..n)
         .map(|i| {
@@ -235,7 +294,8 @@ fn make_points(ox: f32, oy: f32, pts_per_stroke: usize, idx: u64, seed: u64, jit
                 (((idx
                     .wrapping_mul(1103515245)
                     .wrapping_add(seed)
-                    .wrapping_add(i as u64)) % 1000) as f32
+                    .wrapping_add(i as u64))
+                    % 1000) as f32
                     / 1000.0
                     - 0.5)
                     * 0.6
@@ -279,10 +339,14 @@ pub fn compute_static_buffer_bytes(doc: &Document) -> (usize, usize, u64, u64) {
     let mut verts: usize = 0;
     let mut indices: usize = 0;
     for layer in &doc.layers {
-        if !layer.visible { continue; }
+        if !layer.visible {
+            continue;
+        }
         for stroke in &layer.strokes {
             let c = &stroke.render_cache;
-            if !c.valid { continue; }
+            if !c.valid {
+                continue;
+            }
             verts += c.vertices.len();
             indices += c.indices.len();
         }
@@ -313,8 +377,22 @@ mod tests {
         let pb = b.layers[0].strokes[0].points[0].pos();
         assert!((pa.x - pb.x).abs() < 1e-6);
         assert!((pa.y - pb.y).abs() < 1e-6);
-        let la = a.layers[0].strokes.last().unwrap().points.last().unwrap().pos();
-        let lb = b.layers[0].strokes.last().unwrap().points.last().unwrap().pos();
+        let la = a.layers[0]
+            .strokes
+            .last()
+            .unwrap()
+            .points
+            .last()
+            .unwrap()
+            .pos();
+        let lb = b.layers[0]
+            .strokes
+            .last()
+            .unwrap()
+            .points
+            .last()
+            .unwrap()
+            .pos();
         assert!((la.x - lb.x).abs() < 1e-6);
     }
 
@@ -326,7 +404,11 @@ mod tests {
         assert!(doc.layers[0].shapes.len() >= 10);
         let short_long = StrokeWorkloadSpec::short_long_mix(10);
         let doc2 = build_stroke_workload(&short_long);
-        let lens: Vec<usize> = doc2.layers[0].strokes.iter().map(|s| s.points.len()).collect();
+        let lens: Vec<usize> = doc2.layers[0]
+            .strokes
+            .iter()
+            .map(|s| s.points.len())
+            .collect();
         assert!(lens.contains(&6));
         assert!(lens.contains(&28));
     }
@@ -342,7 +424,11 @@ mod tests {
         assert!((doc.layers[0].strokes[0].width - 2.8).abs() < 1e-6);
     }
 
-    fn legacy_build_benchmark_doc_old(stroke_count: usize, pts_per_stroke: usize, overlap: bool) -> Document {
+    fn legacy_build_benchmark_doc_old(
+        stroke_count: usize,
+        pts_per_stroke: usize,
+        overlap: bool,
+    ) -> Document {
         // Exact pre-refactor builder logic (from git HEAD) for regression comparison.
         let mut doc = Document::new_blank("perf-doc", "Perf Benchmark");
         doc.layers.clear();
@@ -433,11 +519,17 @@ mod tests {
                     assert_eq!(po.provenance, pn.provenance);
                 }
                 assert_eq!(so.render_cache.valid, sn.render_cache.valid);
-                assert_eq!(so.render_cache.vertices.len(), sn.render_cache.vertices.len());
+                assert_eq!(
+                    so.render_cache.vertices.len(),
+                    sn.render_cache.vertices.len()
+                );
                 assert_eq!(so.render_cache.indices.len(), sn.render_cache.indices.len());
             }
         }
-        assert_eq!(compute_static_buffer_bytes(old), compute_static_buffer_bytes(new));
+        assert_eq!(
+            compute_static_buffer_bytes(old),
+            compute_static_buffer_bytes(new)
+        );
     }
 
     #[test]

@@ -4258,8 +4258,18 @@ mod paper_pattern_tests {
         assert!(pattern_only_mesh_for_doc(vp, &plain, 1.0)
             .vertices
             .is_empty());
-        assert_eq!(ivory.settings.paper_config.surface.texture, PaperTexture::Matte);
-        assert!(ivory.settings.paper_config.surface.effective_grain_intensity() > 0.0);
+        assert_eq!(
+            ivory.settings.paper_config.surface.texture,
+            PaperTexture::Matte
+        );
+        assert!(
+            ivory
+                .settings
+                .paper_config
+                .surface
+                .effective_grain_intensity()
+                > 0.0
+        );
 
         // At 100% zoom on both 1x and 2x DPI:
         // - Zero subpixel alpha dimming (effective alpha matches configured pattern opacity).
@@ -4292,8 +4302,10 @@ mod paper_pattern_tests {
             );
 
             let ivory_rms = rms_delta(ivory.settings.paper_config.surface.base_color, ivory_rule.2);
-            let college_rms =
-                rms_delta(college.settings.paper_config.surface.base_color, college_rule.2);
+            let college_rms = rms_delta(
+                college.settings.paper_config.surface.base_color,
+                college_rule.2,
+            );
             let margin_rms = rms_delta(
                 college.settings.paper_config.surface.base_color,
                 college_margin.2,
