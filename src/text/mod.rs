@@ -489,6 +489,109 @@ mod tests {
     }
 
     #[test]
+    fn font_catalog_is_lazily_cached_per_revision() {
+        let mut manager = FontManager::new();
+        assert_eq!(
+            manager.catalog_build_count(),
+            0,
+            "catalog should be built lazily on first query, not during construction"
+        );
+
+        let rev0 = manager.catalog_revision();
+        let names1 = manager.family_names().to_vec();
+        assert!(!names1.is_empty());
+        assert_eq!(manager.catalog_build_count(), 1);
+
+        // Subsequent queries at the same revision must reuse the cached catalog without rebuilding.
+        let names2 = manager.family_names().to_vec();
+        assert_eq!(names1, names2);
+        let catalog = manager.catalog();
+        assert_eq!(catalog.family_names(), names1);
+        assert_eq!(manager.catalog_ref().families.len(), names1.len());
+        assert_eq!(manager.family_count(), names1.len());
+        assert!(manager.has_family(&names1[0]));
+        assert!(!manager.has_family("NoSuchFontFamily__CacheTest__999"));
+        let _ = manager.resolve_family_or_fallback("NoSuchFontFamily__CacheTest__999");
+        assert_eq!(
+            manager.catalog_build_count(),
+            1,
+            "repeated catalog and family queries at the same revision must not rebuild"
+        );
+        assert_eq!(manager.catalog_revision(), rev0);
+
+        // Refreshing system fonts bumps revision and invalidates the cache lazily.
+        manager.refresh_system_fonts();
+        assert!(manager.catalog_revision() > rev0);
+        assert_eq!(
+            manager.catalog_build_count(),
+            1,
+            "invalidation should stay lazy until the next catalog query"
+        );
+        let names_after = manager.family_names().to_vec();
+        assert!(!names_after.is_empty());
+        assert_eq!(manager.catalog_build_count(), 2);
+        let _ = manager.family_names();
+        assert_eq!(manager.catalog_build_count(), 2);
+    }
+
+    #[test]
+    fn font_catalog_cache_invalidates_on_custom_font_register_and_remove() {
+        let mut manager = FontManager::new();
+        let Some(src) = find_system_font_file(&mut manager) else {
+            eprintln!(
+                "warning: no system font file found; skipping custom font cache invalidation test"
+            );
+            return;
+        };
+        assert_eq!(manager.catalog_build_count(), 1);
+
+        let tmp = temp_font_copy(&src, "cache-invalidation");
+        let rev_before = manager.catalog_revision();
+        let rec = manager
+            .register_custom_font_file(&tmp, 5678)
+            .expect("register temp font");
+        assert!(manager.catalog_revision() > rev_before);
+        assert_eq!(manager.catalog_build_count(), 1);
+
+        let has_custom_source = manager.catalog_ref().families.iter().any(|fam| {
+            fam.faces.iter().any(|f| {
+                f.source_kind == FontSourceKind::Custom
+                    && f.source_path.as_deref() == Some(rec.path.as_path())
+            })
+        });
+        assert!(
+            has_custom_source,
+            "rebuilt catalog must reflect registered custom font"
+        );
+        assert_eq!(manager.catalog_build_count(), 2);
+        let _ = manager.family_names();
+        assert_eq!(manager.catalog_build_count(), 2);
+
+        let rev_before_remove = manager.catalog_revision();
+        manager
+            .remove_custom_font(rec.id)
+            .expect("remove custom font");
+        assert!(manager.catalog_revision() > rev_before_remove);
+        assert_eq!(manager.catalog_build_count(), 2);
+
+        let still_has_custom_source = manager.catalog_ref().families.iter().any(|fam| {
+            fam.faces.iter().any(|f| {
+                f.source_kind == FontSourceKind::Custom
+                    && f.source_path.as_deref() == Some(rec.path.as_path())
+            })
+        });
+        assert!(
+            !still_has_custom_source,
+            "rebuilt catalog must drop removed custom font"
+        );
+        assert_eq!(manager.catalog_build_count(), 3);
+        let _ = manager.family_names();
+        assert_eq!(manager.catalog_build_count(), 3);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
     fn text_engine_refresh_hook_invalidates_caches() {
         let mut engine = TextEngine::new();
         let family = any_family(&mut engine.font_manager);

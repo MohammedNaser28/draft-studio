@@ -231,12 +231,22 @@ impl cosmic_text::Fallback for AppFallback {
 }
 
 #[derive(Debug)]
+struct CachedFontCatalog {
+    revision: u64,
+    catalog: FontCatalog,
+    family_names: Vec<String>,
+}
+
+#[derive(Debug)]
 pub struct FontManager {
     font_system: FontSystem,
     custom_fonts: Vec<CustomFontRecord>,
     bundled_fonts: Vec<&'static [u8]>,
     next_custom_id: u64,
     catalog_revision: u64,
+    cached_catalog: Option<CachedFontCatalog>,
+    #[cfg(test)]
+    catalog_builds: u64,
 }
 
 impl FontManager {
@@ -251,6 +261,9 @@ impl FontManager {
             bundled_fonts: Vec::new(),
             next_custom_id: 1,
             catalog_revision: 1,
+            cached_catalog: None,
+            #[cfg(test)]
+            catalog_builds: 0,
         };
         // Bundled fonts must always be available, even without system fonts.
         let _ = mgr.register_bundled_ibm_plex_fonts();
@@ -276,6 +289,12 @@ impl FontManager {
 
     fn bump_revision(&mut self) {
         self.catalog_revision = self.catalog_revision.saturating_add(1);
+        self.cached_catalog = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_build_count(&self) -> u64 {
+        self.catalog_builds
     }
 
     pub fn refresh_system_fonts(&mut self) {
@@ -524,7 +543,7 @@ impl FontManager {
         Ok(rec)
     }
 
-    pub fn catalog(&mut self) -> FontCatalog {
+    fn build_catalog(&mut self) -> FontCatalog {
         let db = self.font_system.db_mut();
         let mut by_family: BTreeMap<String, Vec<FontFaceInfo>> = BTreeMap::new();
         let custom_paths: BTreeSet<PathBuf> =
@@ -617,15 +636,51 @@ impl FontManager {
         FontCatalog { families }
     }
 
+    fn ensure_catalog_cached(&mut self) -> &CachedFontCatalog {
+        let needs_rebuild = self
+            .cached_catalog
+            .as_ref()
+            .map(|c| c.revision != self.catalog_revision)
+            .unwrap_or(true);
+        if needs_rebuild {
+            let catalog = self.build_catalog();
+            let family_names = catalog.family_names();
+            #[cfg(test)]
+            {
+                self.catalog_builds = self.catalog_builds.saturating_add(1);
+            }
+            self.cached_catalog = Some(CachedFontCatalog {
+                revision: self.catalog_revision,
+                catalog,
+                family_names,
+            });
+        }
+        self.cached_catalog
+            .as_ref()
+            .expect("cached catalog populated")
+    }
+
+    pub fn catalog_ref(&mut self) -> &FontCatalog {
+        &self.ensure_catalog_cached().catalog
+    }
+
+    pub fn family_names(&mut self) -> &[String] {
+        &self.ensure_catalog_cached().family_names
+    }
+
+    pub fn catalog(&mut self) -> FontCatalog {
+        self.ensure_catalog_cached().catalog.clone()
+    }
+
     pub fn has_family(&mut self, name: &str) -> bool {
-        self.catalog().find_family(name).is_some()
+        self.catalog_ref().find_family(name).is_some()
     }
 
     pub fn resolve_family_or_fallback(&mut self, requested: &str) -> String {
-        if self.has_family(requested) {
+        let catalog = self.catalog_ref();
+        if catalog.find_family(requested).is_some() {
             return requested.to_string();
         }
-        let catalog = self.catalog();
         for fallback in [
             "IBM Plex Sans",
             "Inter",
@@ -650,7 +705,7 @@ impl FontManager {
     }
 
     pub fn family_count(&mut self) -> usize {
-        self.catalog().families.len()
+        self.catalog_ref().families.len()
     }
 }
 

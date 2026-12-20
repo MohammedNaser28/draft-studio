@@ -6240,7 +6240,7 @@ impl eframe::App for DraftStudioApp {
             backend_note: self.input_collector.backend_note(),
         };
 
-        let font_families = self.text_engine.font_manager.catalog().family_names();
+        let font_families = self.text_engine.font_manager.family_names();
         draw_tool_wheel(
             ctx,
             &theme,
@@ -6256,7 +6256,7 @@ impl eframe::App for DraftStudioApp {
             selected_inspector.as_ref(),
             selected_image_inspector.as_ref(),
             &sel_summary,
-            &font_families,
+            font_families,
             &mut actions,
         );
 
