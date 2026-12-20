@@ -5195,21 +5195,20 @@ impl eframe::App for DraftStudioApp {
                                                     // Render fragments in-place to preserve z-order.
                                                     let dyn_t0 = diag.then(Instant::now);
                                                     let frag_count = frags.len() as u32;
-                                                    let frag_owned: Vec<Stroke> = frags.into_iter().cloned().collect();
                                                     if let Some(ref gpu) = self.gpu_canvas {
                                                         if let Some(cb) = GpuCanvasRenderer::build_dynamic_strokes_callback(
                                                             gpu,
-                                                            &frag_owned,
+                                                            &frags,
                                                             layer.opacity,
                                                             cam,
                                                             rect,
                                                         ) {
                                                             painter.add(cb);
                                                         } else {
-                                                            draw_stroke_run_batched(&painter, &frag_owned, layer.opacity, &cam, rect);
+                                                            draw_stroke_run_batched(&painter, &frags, layer.opacity, &cam, rect);
                                                         }
                                                     } else {
-                                                        draw_stroke_run_batched(&painter, &frag_owned, layer.opacity, &cam, rect);
+                                                        draw_stroke_run_batched(&painter, &frags, layer.opacity, &cam, rect);
                                                     }
                                                     if let Some(t0) = dyn_t0 {
                                                         telemetry_sample.dynamic_stroke_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
@@ -8924,6 +8923,139 @@ mod tests {
         let svg = render_svg_string(app.doc());
         assert!(svg.contains("<svg "));
         assert!(!svg.contains("NaN"));
+    }
+
+    #[test]
+    fn custom_z_order_live_eraser_keeps_multiple_split_strokes_and_interleaved_order() {
+        let mut app = DraftStudioApp::new(
+            Some(PathBuf::from("dummy.png")),
+            false,
+            ShowcasePreset::Default,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            None,
+        );
+        app.docs[0] = Document::new_blank("custom-z-eraser", "Custom Z Eraser");
+        app.active_doc = 0;
+        let layer_idx = app.doc().active_layer;
+
+        let make_stroke = |id: u64, y: f32, col: [u8; 4]| {
+            let mut s = Stroke {
+                id,
+                tool: ToolKind::Pen,
+                color: col,
+                width: 4.0,
+                opacity: 1.0,
+                smoothing: 0.2,
+                stabilization: 0.0,
+                pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+                brush_params: BrushParams::for_tool(ToolKind::Pen),
+                input_provenance: PressureProvenance::MouseDefault,
+                points: (0..=12)
+                    .map(|i| StrokePoint::from_mouse(-120.0 + i as f32 * 20.0, y, i * 8))
+                    .collect(),
+                smoothed: Vec::new(),
+                render_cache: StrokeRenderCache::default(),
+            };
+            refresh_stroke_cache(&mut s);
+            s
+        };
+
+        // Interleave Stroke S1, Shape SH1, Stroke S2 so custom z_order is active.
+        let s1_id = app.doc_mut().alloc_id();
+        let sh_id = app.doc_mut().alloc_id();
+        let s2_id = app.doc_mut().alloc_id();
+        let s1 = make_stroke(s1_id, -40.0, [210, 40, 40, 255]);
+        let shape = build_shape_from_drag(
+            sh_id,
+            Pos2::new(150.0, -20.0),
+            Pos2::new(220.0, 20.0),
+            false,
+            false,
+            &app.shape_cfg,
+        );
+        let s2 = make_stroke(s2_id, 40.0, [30, 90, 220, 255]);
+        {
+            let layer = &mut app.doc_mut().layers[layer_idx];
+            layer.push_stroke(s1);
+            layer.push_shape(shape);
+            layer.push_stroke(s2);
+            assert!(layer.has_custom_z_order());
+            assert_eq!(
+                layer.z_order,
+                vec![
+                    SceneObjectRef::Stroke(s1_id),
+                    SceneObjectRef::Shape(sh_id),
+                    SceneObjectRef::Stroke(s2_id),
+                ]
+            );
+        }
+
+        let rev_before = app.stroke_revision;
+        assert!(app.begin_eraser_session());
+
+        // Cut S1, then keep dragging in the same live session to cut S2.
+        assert!(app.erase_live_segment(Pos2::new(0.0, -60.0), Pos2::new(0.0, -20.0), 10.0));
+        assert!(app.erase_live_segment(Pos2::new(0.0, 20.0), Pos2::new(0.0, 60.0), 10.0));
+        assert_eq!(app.stroke_revision, rev_before);
+
+        {
+            let session = app.eraser_session.as_ref().expect("active eraser session");
+            assert_eq!(session.tombstoned_strokes, vec![true, true]);
+            let s1_frags: Vec<&Stroke> = session
+                .live_fragments
+                .iter()
+                .enumerate()
+                .filter(|(fi, _)| session.live_fragment_sources[*fi] == 0)
+                .map(|(_, f)| f)
+                .collect();
+            let s2_frags: Vec<&Stroke> = session
+                .live_fragments
+                .iter()
+                .enumerate()
+                .filter(|(fi, _)| session.live_fragment_sources[*fi] == 1)
+                .map(|(_, f)| f)
+                .collect();
+            assert_eq!(s1_frags.len(), 2, "S1 must retain both surviving fragments");
+            assert_eq!(s2_frags.len(), 2, "S2 must retain both surviving fragments");
+            assert!(s1_frags.iter().all(|f| f.render_cache.valid));
+            assert!(s2_frags.iter().all(|f| f.render_cache.valid));
+        }
+
+        // Committing splices fragments back into exact interleaved z_order around SH1.
+        assert!(app.commit_eraser_session());
+        assert_eq!(app.undo_stack.len(), 1);
+        {
+            let layer = &app.doc().layers[layer_idx];
+            assert_eq!(layer.strokes.len(), 4);
+            let s1_a = layer.strokes[0].id;
+            let s1_b = layer.strokes[1].id;
+            let s2_a = layer.strokes[2].id;
+            let s2_b = layer.strokes[3].id;
+            assert_eq!(
+                layer.z_order,
+                vec![
+                    SceneObjectRef::Stroke(s1_a),
+                    SceneObjectRef::Stroke(s1_b),
+                    SceneObjectRef::Shape(sh_id),
+                    SceneObjectRef::Stroke(s2_a),
+                    SceneObjectRef::Stroke(s2_b),
+                ]
+            );
+        }
+
+        // Single undo restores the original interleaved z_order cleanly.
+        app.undo();
+        assert_eq!(
+            app.doc().layers[layer_idx].z_order,
+            vec![
+                SceneObjectRef::Stroke(s1_id),
+                SceneObjectRef::Shape(sh_id),
+                SceneObjectRef::Stroke(s2_id),
+            ]
+        );
     }
 
     #[test]

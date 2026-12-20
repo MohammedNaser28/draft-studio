@@ -79,10 +79,62 @@ pub struct GpuRenderStats {
     pub active_stroke_tris: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DrawRange {
     first_index: u32,
     index_count: u32,
+}
+
+/// Append a batch of GPU-mesh strokes into the per-frame dynamic staging buffers and return
+/// the `DrawRange` covering only this batch's indices.
+fn append_dynamic_strokes<S: AsRef<Stroke>>(
+    verts: &mut Vec<GpuStrokeVertex>,
+    indices: &mut Vec<u32>,
+    strokes: &[S],
+    layer_opacity: f32,
+) -> Option<DrawRange> {
+    let first_index = indices.len() as u32;
+    for stroke in strokes {
+        let stroke = stroke.as_ref();
+        if !is_gpu_mesh_stroke(stroke.tool)
+            || !stroke.render_cache.valid
+            || stroke.render_cache.vertices.is_empty()
+            || stroke.render_cache.indices.is_empty()
+        {
+            continue;
+        }
+        let base_vertex = verts.len() as u32;
+        let combined_op = ((stroke.opacity * layer_opacity).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let color_rgba = [
+            stroke.color[0],
+            stroke.color[1],
+            stroke.color[2],
+            combined_op,
+        ];
+        verts.reserve(stroke.render_cache.vertices.len());
+        for v in &stroke.render_cache.vertices {
+            verts.push(GpuStrokeVertex {
+                pos: v.pos,
+                aa_dir: v.aa_dir,
+                aa_offset: v.aa_offset,
+                half_width: v.half_width,
+                vertex_alpha: v.alpha,
+                color_rgba,
+            });
+        }
+        indices.reserve(stroke.render_cache.indices.len());
+        for &idx in &stroke.render_cache.indices {
+            indices.push(base_vertex + idx);
+        }
+    }
+    let index_count = (indices.len() as u32).saturating_sub(first_index);
+    if index_count == 0 {
+        return None;
+    }
+    Some(DrawRange {
+        first_index,
+        index_count,
+    })
 }
 
 /// Retained OpenGL stroke batch renderer shared via `Arc<Mutex<GpuCanvasRenderer>>`.
@@ -108,6 +160,7 @@ pub struct GpuCanvasRenderer {
     staging_indices: Vec<u32>,
     dynamic_verts: Vec<GpuStrokeVertex>,
     dynamic_indices: Vec<u32>,
+    dynamic_uploaded_this_frame: bool,
 
     uploaded_signature: u64,
     layers: Vec<LayerGpuBatch>,
@@ -464,6 +517,7 @@ impl GpuCanvasRenderer {
                 staging_indices: Vec::new(),
                 dynamic_verts: Vec::new(),
                 dynamic_indices: Vec::new(),
+                dynamic_uploaded_this_frame: false,
                 uploaded_signature: 0,
                 layers: Vec::new(),
                 stats: GpuRenderStats {
@@ -621,6 +675,9 @@ impl GpuCanvasRenderer {
     }
 
     pub fn begin_frame_stats(&mut self) {
+        self.dynamic_verts.clear();
+        self.dynamic_indices.clear();
+        self.dynamic_uploaded_this_frame = false;
         self.stats.last_frame_draw_calls = 0;
         self.stats.last_frame_rendered_strokes = 0;
         self.stats.last_frame_culled_strokes = 0;
@@ -717,11 +774,45 @@ impl GpuCanvasRenderer {
         })
     }
 
-    /// Upload and draw a small batch of dynamic GPU-mesh strokes (e.g., live split eraser fragments)
-    /// using the dedicated dynamic `STREAM_DRAW` VBO/EBO, avoiding static document VBO rebuilds.
-    pub fn build_dynamic_strokes_callback(
+    fn ensure_dynamic_uploaded(&mut self, gl: &glow::Context) {
+        if self.dynamic_uploaded_this_frame || self.dynamic_indices.is_empty() {
+            return;
+        }
+        let vbo_bytes = slice_as_bytes(&self.dynamic_verts).len() as u64;
+        let ebo_bytes = slice_as_bytes(&self.dynamic_indices).len() as u64;
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo_dynamic));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                slice_as_bytes(&self.dynamic_verts),
+                glow::STREAM_DRAW,
+            );
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ebo_dynamic));
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                slice_as_bytes(&self.dynamic_indices),
+                glow::STREAM_DRAW,
+            );
+        }
+        self.dynamic_uploaded_this_frame = true;
+        self.stats.dynamic_uploads += 1;
+        self.stats.dynamic_buffer_uploads += 2;
+        self.stats.dynamic_uploaded_vertex_bytes = self
+            .stats
+            .dynamic_uploaded_vertex_bytes
+            .saturating_add(vbo_bytes);
+        self.stats.dynamic_uploaded_index_bytes = self
+            .stats
+            .dynamic_uploaded_index_bytes
+            .saturating_add(ebo_bytes);
+    }
+
+    /// Append and draw a small batch of dynamic GPU-mesh strokes (e.g., live split eraser fragments)
+    /// using the per-frame dynamic `STREAM_DRAW` VBO/EBO, avoiding static document VBO rebuilds.
+    /// Each callback draws only its own `DrawRange`, and the combined dynamic buffers upload once per frame.
+    pub fn build_dynamic_strokes_callback<S: AsRef<Stroke>>(
         renderer: &Arc<Mutex<Self>>,
-        strokes: &[Stroke],
+        strokes: &[S],
         layer_opacity: f32,
         camera: Camera,
         viewport: Rect,
@@ -729,58 +820,23 @@ impl GpuCanvasRenderer {
         if strokes.is_empty() {
             return None;
         }
-        let total_indices: usize;
-        {
+        let range = {
             let mut guard = renderer.lock().ok()?;
             if guard.destroyed {
                 return None;
             }
-            guard.dynamic_verts.clear();
-            guard.dynamic_indices.clear();
-            for stroke in strokes {
-                if !is_gpu_mesh_stroke(stroke.tool)
-                    || !stroke.render_cache.valid
-                    || stroke.render_cache.vertices.is_empty()
-                    || stroke.render_cache.indices.is_empty()
-                {
-                    continue;
-                }
-                let base_vertex = guard.dynamic_verts.len() as u32;
-                let combined_op =
-                    ((stroke.opacity * layer_opacity).clamp(0.0, 1.0) * 255.0).round() as u8;
-                let color_rgba = [
-                    stroke.color[0],
-                    stroke.color[1],
-                    stroke.color[2],
-                    combined_op,
-                ];
-                guard
-                    .dynamic_verts
-                    .reserve(stroke.render_cache.vertices.len());
-                for v in &stroke.render_cache.vertices {
-                    guard.dynamic_verts.push(GpuStrokeVertex {
-                        pos: v.pos,
-                        aa_dir: v.aa_dir,
-                        aa_offset: v.aa_offset,
-                        half_width: v.half_width,
-                        vertex_alpha: v.alpha,
-                        color_rgba,
-                    });
-                }
-                guard
-                    .dynamic_indices
-                    .reserve(stroke.render_cache.indices.len());
-                for &idx in &stroke.render_cache.indices {
-                    guard.dynamic_indices.push(base_vertex + idx);
-                }
-            }
-            total_indices = guard.dynamic_indices.len();
-            if total_indices == 0 {
-                return None;
-            }
-            guard.stats.active_stroke_tris += total_indices / 3;
-            guard.stats.last_frame_draw_calls += 1;
-        }
+            let GpuCanvasRenderer {
+                dynamic_verts,
+                dynamic_indices,
+                stats,
+                ..
+            } = &mut *guard;
+            let range =
+                append_dynamic_strokes(dynamic_verts, dynamic_indices, strokes, layer_opacity)?;
+            stats.active_stroke_tris += (range.index_count as usize) / 3;
+            stats.last_frame_draw_calls += 1;
+            range
+        };
 
         let renderer_arc = Arc::clone(renderer);
         let vp_center = viewport.center();
@@ -790,37 +846,8 @@ impl GpuCanvasRenderer {
                 if guard.destroyed || guard.dynamic_indices.is_empty() {
                     return;
                 }
-                let vbo_bytes = slice_as_bytes(&guard.dynamic_verts).len() as u64;
-                let ebo_bytes = slice_as_bytes(&guard.dynamic_indices).len() as u64;
-                unsafe {
-                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(guard.vbo_dynamic));
-                    gl.buffer_data_u8_slice(
-                        glow::ARRAY_BUFFER,
-                        slice_as_bytes(&guard.dynamic_verts),
-                        glow::STREAM_DRAW,
-                    );
-                    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(guard.ebo_dynamic));
-                    gl.buffer_data_u8_slice(
-                        glow::ELEMENT_ARRAY_BUFFER,
-                        slice_as_bytes(&guard.dynamic_indices),
-                        glow::STREAM_DRAW,
-                    );
-                }
-                guard.stats.dynamic_uploads += 1;
-                guard.stats.dynamic_buffer_uploads += 2;
-                guard.stats.dynamic_uploaded_vertex_bytes = guard
-                    .stats
-                    .dynamic_uploaded_vertex_bytes
-                    .saturating_add(vbo_bytes);
-                guard.stats.dynamic_uploaded_index_bytes = guard
-                    .stats
-                    .dynamic_uploaded_index_bytes
-                    .saturating_add(ebo_bytes);
-                let ranges = [DrawRange {
-                    first_index: 0,
-                    index_count: total_indices.min(guard.dynamic_indices.len()) as u32,
-                }];
-                guard.draw_ranges(gl, info, camera, vp_center, false, &ranges);
+                guard.ensure_dynamic_uploaded(gl);
+                guard.draw_ranges(gl, info, camera, vp_center, false, &[range]);
             }
         });
 
@@ -838,96 +865,7 @@ impl GpuCanvasRenderer {
         camera: Camera,
         viewport: Rect,
     ) -> Option<PaintCallback> {
-        if !is_gpu_mesh_stroke(stroke.tool)
-            || !stroke.render_cache.valid
-            || stroke.render_cache.vertices.is_empty()
-            || stroke.render_cache.indices.is_empty()
-        {
-            return None;
-        }
-
-        let combined_op = ((stroke.opacity * layer_opacity).clamp(0.0, 1.0) * 255.0).round() as u8;
-        let color_rgba = [
-            stroke.color[0],
-            stroke.color[1],
-            stroke.color[2],
-            combined_op,
-        ];
-        let index_count = stroke.render_cache.indices.len() as u32;
-
-        {
-            let mut guard = renderer.lock().ok()?;
-            if guard.destroyed {
-                return None;
-            }
-            guard.dynamic_verts.clear();
-            guard
-                .dynamic_verts
-                .reserve(stroke.render_cache.vertices.len());
-            for v in &stroke.render_cache.vertices {
-                guard.dynamic_verts.push(GpuStrokeVertex {
-                    pos: v.pos,
-                    aa_dir: v.aa_dir,
-                    aa_offset: v.aa_offset,
-                    half_width: v.half_width,
-                    vertex_alpha: v.alpha,
-                    color_rgba,
-                });
-            }
-            guard.dynamic_indices.clear();
-            guard
-                .dynamic_indices
-                .extend_from_slice(&stroke.render_cache.indices);
-            guard.stats.active_stroke_tris = (index_count / 3) as usize;
-            guard.stats.last_frame_draw_calls += 1;
-        }
-
-        let renderer_arc = Arc::clone(renderer);
-        let vp_center = viewport.center();
-        let cb = egui_glow::CallbackFn::new(move |info, painter| {
-            let gl = painter.gl();
-            if let Ok(mut guard) = renderer_arc.lock() {
-                if guard.destroyed || guard.dynamic_indices.is_empty() {
-                    return;
-                }
-                let vbo_bytes = slice_as_bytes(&guard.dynamic_verts).len() as u64;
-                let ebo_bytes = slice_as_bytes(&guard.dynamic_indices).len() as u64;
-                unsafe {
-                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(guard.vbo_dynamic));
-                    gl.buffer_data_u8_slice(
-                        glow::ARRAY_BUFFER,
-                        slice_as_bytes(&guard.dynamic_verts),
-                        glow::STREAM_DRAW,
-                    );
-                    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(guard.ebo_dynamic));
-                    gl.buffer_data_u8_slice(
-                        glow::ELEMENT_ARRAY_BUFFER,
-                        slice_as_bytes(&guard.dynamic_indices),
-                        glow::STREAM_DRAW,
-                    );
-                }
-                guard.stats.dynamic_uploads += 1;
-                guard.stats.dynamic_buffer_uploads += 2;
-                guard.stats.dynamic_uploaded_vertex_bytes = guard
-                    .stats
-                    .dynamic_uploaded_vertex_bytes
-                    .saturating_add(vbo_bytes);
-                guard.stats.dynamic_uploaded_index_bytes = guard
-                    .stats
-                    .dynamic_uploaded_index_bytes
-                    .saturating_add(ebo_bytes);
-                let ranges = [DrawRange {
-                    first_index: 0,
-                    index_count: guard.dynamic_indices.len() as u32,
-                }];
-                guard.draw_ranges(gl, info, camera, vp_center, false, &ranges);
-            }
-        });
-
-        Some(PaintCallback {
-            rect: viewport,
-            callback: Arc::new(cb),
-        })
+        Self::build_dynamic_strokes_callback(renderer, &[stroke], layer_opacity, camera, viewport)
     }
 
     fn draw_ranges(
@@ -1164,5 +1102,104 @@ mod tests {
         assert_eq!(rendered2, 4);
         assert_eq!(culled2, 0);
         assert_eq!(ranges2, vec![(0, 120)]);
+    }
+
+    #[test]
+    fn dynamic_staging_appends_multiple_batches_with_isolated_draw_ranges() {
+        use crate::brush::refresh_stroke_cache;
+        use crate::model::{
+            BrushParams, PressureMapping, PressureProvenance, StrokePoint, StrokeRenderCache,
+        };
+
+        let make_stroke = |id: u64, tool: ToolKind, y: f32, color: [u8; 4], opacity: f32| {
+            let mut s = Stroke {
+                id,
+                tool,
+                color,
+                width: 4.0,
+                opacity,
+                smoothing: 0.2,
+                stabilization: 0.0,
+                pressure_mapping: PressureMapping::for_tool(tool),
+                brush_params: BrushParams::for_tool(tool),
+                input_provenance: PressureProvenance::MouseDefault,
+                points: (0..6)
+                    .map(|i| StrokePoint::from_mouse(i as f32 * 20.0, y, i * 8))
+                    .collect(),
+                smoothed: Vec::new(),
+                render_cache: StrokeRenderCache::default(),
+            };
+            refresh_stroke_cache(&mut s);
+            s
+        };
+
+        let s1 = make_stroke(1, ToolKind::Pen, 0.0, [220, 40, 40, 255], 1.0);
+        let s2 = make_stroke(2, ToolKind::Pen, 40.0, [30, 90, 230, 255], 0.5);
+        let non_gpu = make_stroke(3, ToolKind::FilledStroke, 80.0, [20, 180, 60, 255], 1.0);
+
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+
+        // Non-GPU batch produces no draw range and leaves staging untouched.
+        assert_eq!(
+            append_dynamic_strokes(&mut verts, &mut indices, &[&non_gpu], 1.0),
+            None
+        );
+        assert!(verts.is_empty() && indices.is_empty());
+
+        // Batch 1 (borrowed &[&Stroke], matching custom z_order live fragments).
+        let r1 = append_dynamic_strokes(&mut verts, &mut indices, &[&s1], 0.8)
+            .expect("first dynamic batch should stage");
+        let s1_verts = s1.render_cache.vertices.len();
+        let s1_indices = s1.render_cache.indices.len();
+        assert_eq!(
+            r1,
+            DrawRange {
+                first_index: 0,
+                index_count: s1_indices as u32,
+            }
+        );
+
+        // Batch 2 in the same frame must append rather than overwrite batch 1.
+        let r2 = append_dynamic_strokes(&mut verts, &mut indices, &[&s2], 0.5)
+            .expect("second dynamic batch should stage");
+        let s2_verts = s2.render_cache.vertices.len();
+        let s2_indices = s2.render_cache.indices.len();
+        assert_eq!(
+            r2,
+            DrawRange {
+                first_index: s1_indices as u32,
+                index_count: s2_indices as u32,
+            }
+        );
+        assert_eq!(verts.len(), s1_verts + s2_verts);
+        assert_eq!(indices.len(), s1_indices + s2_indices);
+
+        // Every index in r1 must still reference batch 1's red vertices (opacity 1.0 * 0.8 -> 204).
+        let expected_c1 = [220, 40, 40, 204];
+        for &vi in &indices[r1.first_index as usize..(r1.first_index + r1.index_count) as usize] {
+            assert!((vi as usize) < s1_verts);
+            assert_eq!(verts[vi as usize].color_rgba, expected_c1);
+        }
+
+        // Every index in r2 must reference batch 2's rebased blue vertices (opacity 0.5 * 0.5 -> 64).
+        let expected_c2 = [30, 90, 230, 64];
+        for &vi in &indices[r2.first_index as usize..(r2.first_index + r2.index_count) as usize] {
+            assert!((vi as usize) >= s1_verts && (vi as usize) < s1_verts + s2_verts);
+            assert_eq!(verts[vi as usize].color_rgba, expected_c2);
+        }
+
+        // Clearing per-frame staging resets the next frame cleanly (owned &[Stroke] slice also works).
+        verts.clear();
+        indices.clear();
+        let r_next = append_dynamic_strokes(&mut verts, &mut indices, &[s2], 1.0)
+            .expect("next frame batch should start at index 0");
+        assert_eq!(
+            r_next,
+            DrawRange {
+                first_index: 0,
+                index_count: s2_indices as u32,
+            }
+        );
     }
 }
