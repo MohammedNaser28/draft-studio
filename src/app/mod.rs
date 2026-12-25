@@ -11842,4 +11842,411 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn eraser_handles_partial_and_complete_erasure_across_all_brush_types_and_undo() {
+        let drawing_tools = [
+            ToolKind::Pen,
+            ToolKind::FountainPen,
+            ToolKind::Pencil,
+            ToolKind::Marker,
+            ToolKind::Airbrush,
+            ToolKind::WirePen,
+        ];
+
+        for tool in drawing_tools {
+            let mut app = make_clean_clipboard_test_app();
+            let layer_idx = app.doc().active_layer;
+            let orig_id = app.doc_mut().alloc_id();
+            let slot = tool.default_slot();
+            let mut stroke = Stroke {
+                id: orig_id,
+                tool,
+                color: slot.color,
+                width: slot.width.max(4.0),
+                opacity: slot.opacity,
+                smoothing: slot.smoothing,
+                stabilization: 0.0,
+                pressure_mapping: slot.pressure_mapping,
+                brush_params: slot.brush_params,
+                input_provenance: PressureProvenance::Hardware,
+                points: (0..=16)
+                    .map(|i| {
+                        StrokePoint::from_hardware(
+                            -160.0 + i as f32 * 20.0,
+                            0.0,
+                            0.75,
+                            None,
+                            None,
+                            i * 8,
+                        )
+                    })
+                    .collect(),
+                smoothed: Vec::new(),
+                render_cache: StrokeRenderCache::default(),
+            };
+            refresh_stroke_cache(&mut stroke);
+            app.doc_mut().layers[layer_idx].push_stroke(stroke);
+
+            // 1) Partial middle erasure splits stroke into 2 valid fragments.
+            assert!(app.begin_eraser_session());
+            assert!(
+                app.erase_live_segment(Pos2::new(0.0, -30.0), Pos2::new(0.0, 30.0), 12.0),
+                "{tool:?}: middle cut must hit stroke"
+            );
+            {
+                let session = app.eraser_session.as_ref().expect("live session");
+                assert_eq!(
+                    session.live_fragments.len(),
+                    2,
+                    "{tool:?}: middle cut must leave 2 live fragments"
+                );
+                assert!(
+                    session
+                        .live_fragments
+                        .iter()
+                        .all(|f| f.render_cache.valid && !f.render_cache.vertices.is_empty()),
+                    "{tool:?}: live fragments must have valid render geometry"
+                );
+            }
+            assert!(app.commit_eraser_session());
+            assert_eq!(app.doc().layers[layer_idx].strokes.len(), 2);
+            assert!(app.doc().layers[layer_idx]
+                .strokes
+                .iter()
+                .all(|s| s.tool == tool
+                    && s.render_cache.valid
+                    && !s.render_cache.vertices.is_empty()));
+
+            // 2) Complete sweep removes both surviving fragments.
+            assert!(app.begin_eraser_session());
+            assert!(app.erase_live_segment(Pos2::new(-220.0, 0.0), Pos2::new(220.0, 0.0), 30.0));
+            assert!(app.commit_eraser_session());
+            assert!(
+                app.doc().layers[layer_idx].strokes.is_empty(),
+                "{tool:?}: full sweep must remove all fragments"
+            );
+
+            // 3) Undo/Redo round-trip restores split state, then original stroke, then empty.
+            app.undo();
+            assert_eq!(app.doc().layers[layer_idx].strokes.len(), 2);
+            app.undo();
+            assert_eq!(app.doc().layers[layer_idx].strokes.len(), 1);
+            assert_eq!(app.doc().layers[layer_idx].strokes[0].id, orig_id);
+            app.redo();
+            assert_eq!(app.doc().layers[layer_idx].strokes.len(), 2);
+            app.redo();
+            assert!(app.doc().layers[layer_idx].strokes.is_empty());
+        }
+
+        // FilledStroke: whole-fill erasure on interior hit + undo/redo.
+        let mut app = make_clean_clipboard_test_app();
+        let layer_idx = app.doc().active_layer;
+        let fill_id = app.doc_mut().alloc_id();
+        let mut fill_stroke = Stroke {
+            id: fill_id,
+            tool: ToolKind::FilledStroke,
+            color: [80, 120, 200, 255],
+            width: 3.0,
+            opacity: 0.7,
+            smoothing: 0.1,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::FilledStroke),
+            brush_params: BrushParams::for_tool(ToolKind::FilledStroke),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: vec![
+                StrokePoint::from_mouse(-40.0, -40.0, 0),
+                StrokePoint::from_mouse(40.0, -40.0, 8),
+                StrokePoint::from_mouse(40.0, 40.0, 16),
+                StrokePoint::from_mouse(-40.0, 40.0, 24),
+            ],
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut fill_stroke);
+        app.doc_mut().layers[layer_idx].push_stroke(fill_stroke);
+
+        assert!(app.erase_live_segment(Pos2::new(-5.0, 0.0), Pos2::new(5.0, 0.0), 6.0));
+        assert!(app.commit_eraser_session());
+        assert!(app.doc().layers[layer_idx].strokes.is_empty());
+        app.undo();
+        assert_eq!(app.doc().layers[layer_idx].strokes.len(), 1);
+        assert_eq!(app.doc().layers[layer_idx].strokes[0].id, fill_id);
+        app.redo();
+        assert!(app.doc().layers[layer_idx].strokes.is_empty());
+    }
+
+    #[test]
+    fn eraser_isolates_multiple_layers_and_guards_locked_hidden_strokes_and_shapes() {
+        let mut app = make_clean_clipboard_test_app();
+        app.doc_mut().layers.clear();
+        for i in 0..3u64 {
+            app.doc_mut()
+                .layers
+                .push(Layer::new(i + 1, format!("L{i}")));
+        }
+
+        let populate_layer = |app: &mut DraftStudioApp, li: usize| {
+            let sid = app.doc_mut().alloc_id();
+            let shid = app.doc_mut().alloc_id();
+            let tid = app.doc_mut().alloc_id();
+            let mid = app.doc_mut().alloc_id();
+            let mut s = Stroke {
+                id: sid,
+                tool: ToolKind::Pen,
+                color: [20, 20, 20, 255],
+                width: 4.0,
+                opacity: 1.0,
+                smoothing: 0.1,
+                stabilization: 0.0,
+                pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+                brush_params: BrushParams::for_tool(ToolKind::Pen),
+                input_provenance: PressureProvenance::MouseDefault,
+                points: (0..=8)
+                    .map(|k| StrokePoint::from_mouse(-80.0 + k as f32 * 20.0, 0.0, k * 8))
+                    .collect(),
+                smoothed: Vec::new(),
+                render_cache: StrokeRenderCache::default(),
+            };
+            refresh_stroke_cache(&mut s);
+            let sh = build_shape_from_drag(
+                shid,
+                Pos2::new(-20.0, 40.0),
+                Pos2::new(20.0, 80.0),
+                false,
+                false,
+                &app.shape_cfg,
+            );
+            let mut t = crate::model::TextObject::new(tid, Pos2::new(60.0, 40.0));
+            t.set_plain_text("LayerText");
+            t.set_measured_bounds(Rect::from_min_size(Pos2::ZERO, Vec2::new(60.0, 20.0)));
+            let m = crate::model::MathObject::new(mid, Pos2::new(-80.0, 120.0));
+            let layer = &mut app.doc_mut().layers[li];
+            layer.push_stroke(s);
+            layer.push_shape(sh);
+            layer.push_text(t);
+            layer.push_math(m);
+        };
+        for li in 0..3 {
+            populate_layer(&mut app, li);
+        }
+
+        // Erase on middle layer (Layer 1): Layer 0 and Layer 2 must remain completely untouched.
+        app.doc_mut().active_layer = 1;
+        assert!(app.erase_live_segment(Pos2::new(0.0, -20.0), Pos2::new(0.0, 90.0), 12.0));
+        assert!(app.commit_eraser_session());
+        assert_eq!(app.doc().layers[0].strokes.len(), 1);
+        assert_eq!(app.doc().layers[0].shapes.len(), 1);
+        assert_eq!(app.doc().layers[2].strokes.len(), 1);
+        assert_eq!(app.doc().layers[2].shapes.len(), 1);
+        assert_eq!(app.doc().layers[1].strokes.len(), 2, "L1 stroke split");
+        assert!(app.doc().layers[1].shapes.is_empty(), "L1 shape erased");
+
+        // Switching active layer mid-session commits the prior session cleanly before starting new.
+        assert!(app.erase_live_segment(Pos2::new(-120.0, 0.0), Pos2::new(120.0, 0.0), 20.0));
+        app.doc_mut().active_layer = 2;
+        assert!(app.erase_live_segment(Pos2::new(0.0, -20.0), Pos2::new(0.0, 20.0), 12.0));
+        assert!(app.commit_eraser_session());
+        assert!(
+            app.doc().layers[1].strokes.is_empty(),
+            "L1 session committed on layer switch"
+        );
+        assert_eq!(
+            app.doc().layers[2].strokes.len(),
+            2,
+            "L2 stroke split cleanly"
+        );
+        assert_eq!(app.doc().layers[0].strokes.len(), 1, "L0 still untouched");
+
+        // Locked and hidden layers block erasing strokes & shapes with zero undo pushes.
+        app.doc_mut().active_layer = 0;
+        let undo_before = app.undo_stack.len();
+        app.doc_mut().layers[0].locked = true;
+        assert!(!app.erase_live_segment(Pos2::new(0.0, -20.0), Pos2::new(0.0, 90.0), 15.0));
+        assert_eq!(app.doc().layers[0].strokes.len(), 1);
+        assert_eq!(app.doc().layers[0].shapes.len(), 1);
+        assert_eq!(app.undo_stack.len(), undo_before);
+        app.doc_mut().layers[0].locked = false;
+
+        app.doc_mut().layers[0].visible = false;
+        assert!(!app.erase_live_segment(Pos2::new(0.0, -20.0), Pos2::new(0.0, 90.0), 15.0));
+        assert_eq!(app.doc().layers[0].strokes.len(), 1);
+        assert_eq!(app.doc().layers[0].shapes.len(), 1);
+        assert_eq!(app.undo_stack.len(), undo_before);
+    }
+
+    #[test]
+    fn custom_z_order_live_eraser_renders_surviving_fragments_before_and_after_commit() {
+        let mut app = make_clean_clipboard_test_app();
+        let layer_idx = app.doc().active_layer;
+
+        let make_stroke = |id: u64, tool: ToolKind, y: f32, w: f32| {
+            let mut s = Stroke {
+                id,
+                tool,
+                color: [35, 105, 195, 255],
+                width: w,
+                opacity: if tool == ToolKind::Airbrush {
+                    0.34
+                } else {
+                    1.0
+                },
+                smoothing: 0.2,
+                stabilization: 0.0,
+                pressure_mapping: PressureMapping::for_tool(tool),
+                brush_params: BrushParams::for_tool(tool),
+                input_provenance: PressureProvenance::Hardware,
+                points: (0..=14)
+                    .map(|i| {
+                        StrokePoint::from_hardware(
+                            -140.0 + i as f32 * 20.0,
+                            y,
+                            0.78,
+                            None,
+                            None,
+                            i * 8,
+                        )
+                    })
+                    .collect(),
+                smoothed: Vec::new(),
+                render_cache: StrokeRenderCache::default(),
+            };
+            refresh_stroke_cache(&mut s);
+            s
+        };
+
+        let s1_id = app.doc_mut().alloc_id();
+        let sh_id = app.doc_mut().alloc_id();
+        let s2_id = app.doc_mut().alloc_id();
+        let s1 = make_stroke(s1_id, ToolKind::Pen, -50.0, 5.0);
+        let sh = build_shape_from_drag(
+            sh_id,
+            Pos2::new(200.0, -20.0),
+            Pos2::new(260.0, 20.0),
+            false,
+            false,
+            &app.shape_cfg,
+        );
+        let s2 = make_stroke(s2_id, ToolKind::Airbrush, 50.0, 14.0);
+        {
+            let layer = &mut app.doc_mut().layers[layer_idx];
+            layer.push_stroke(s1);
+            layer.push_shape(sh);
+            layer.push_stroke(s2);
+            assert!(layer.has_custom_z_order());
+        }
+
+        // Split BOTH S1 (Pen) and S2 (Airbrush) in a single live eraser gesture.
+        assert!(app.begin_eraser_session());
+        assert!(app.erase_live_segment(Pos2::new(0.0, -75.0), Pos2::new(0.0, -25.0), 12.0));
+        assert!(app.erase_live_segment(Pos2::new(0.0, 25.0), Pos2::new(0.0, 75.0), 14.0));
+
+        // Verify #29 dynamic staging path preserves BOTH batches in one frame with non-overlapping ranges.
+        let (ranges, dyn_verts_len, dyn_indices_len) = {
+            let session = app.eraser_session.as_ref().expect("active session");
+            let b0: Vec<&Stroke> = session
+                .live_fragments
+                .iter()
+                .enumerate()
+                .filter(|(fi, _)| session.live_fragment_sources[*fi] == 0)
+                .map(|(_, f)| f)
+                .collect();
+            let b1: Vec<&Stroke> = session
+                .live_fragments
+                .iter()
+                .enumerate()
+                .filter(|(fi, _)| session.live_fragment_sources[*fi] == 1)
+                .map(|(_, f)| f)
+                .collect();
+            assert_eq!(b0.len(), 2);
+            assert_eq!(b1.len(), 2);
+
+            crate::gpu_canvas::stage_dynamic_batches_for_test(&[&b0, &b1], 1.0)
+        };
+        assert_eq!(ranges.len(), 2);
+        let (r0_first, r0_count) = ranges[0];
+        let (r1_first, r1_count) = ranges[1];
+        assert!(r0_count > 0 && r1_count > 0);
+        assert_eq!(
+            r1_first,
+            r0_first + r0_count,
+            "second custom-z fragment batch must append after first without overwriting"
+        );
+        assert!(dyn_verts_len > 0 && dyn_indices_len == (r1_first + r1_count) as usize);
+
+        // Verify CPU fallback canvas paint ALSO emits visible mesh geometry for all 4 live fragments.
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let cam = app.doc().camera;
+        let out_live = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(vp),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let painter = ui.painter();
+                    let session = app.eraser_session.as_ref().expect("live session");
+                    for src_idx in [0usize, 1usize] {
+                        let frags: Vec<&Stroke> = session
+                            .live_fragments
+                            .iter()
+                            .enumerate()
+                            .filter(|(fi, _)| session.live_fragment_sources[*fi] == src_idx)
+                            .map(|(_, f)| f)
+                            .collect();
+                        draw_stroke_run_batched(&painter, &frags, 1.0, &cam, vp);
+                    }
+                });
+            },
+        );
+        let live_mesh_tris: usize = out_live
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Mesh(m) => Some(m.indices.len() / 3),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            live_mesh_tris > 20,
+            "custom z-order live fragments must emit visible triangles, got {live_mesh_tris}"
+        );
+
+        // Pen-up commit splices all 4 surviving fragments into exact z_order around SH1.
+        assert!(app.commit_eraser_session());
+        let layer = &app.doc().layers[layer_idx];
+        assert_eq!(layer.strokes.len(), 4);
+        assert!(layer
+            .strokes
+            .iter()
+            .all(|s| s.render_cache.valid && !s.render_cache.vertices.is_empty()));
+        assert_eq!(
+            layer.z_order,
+            vec![
+                SceneObjectRef::Stroke(layer.strokes[0].id),
+                SceneObjectRef::Stroke(layer.strokes[1].id),
+                SceneObjectRef::Shape(sh_id),
+                SceneObjectRef::Stroke(layer.strokes[2].id),
+                SceneObjectRef::Stroke(layer.strokes[3].id),
+            ]
+        );
+
+        // Undo/Redo restores and re-applies exact interleaved z_order.
+        app.undo();
+        assert_eq!(
+            app.doc().layers[layer_idx].z_order,
+            vec![
+                SceneObjectRef::Stroke(s1_id),
+                SceneObjectRef::Shape(sh_id),
+                SceneObjectRef::Stroke(s2_id),
+            ]
+        );
+        app.redo();
+        assert_eq!(app.doc().layers[layer_idx].strokes.len(), 4);
+        assert_eq!(
+            app.doc().layers[layer_idx].z_order[2],
+            SceneObjectRef::Shape(sh_id)
+        );
+    }
 }

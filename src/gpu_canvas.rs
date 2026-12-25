@@ -956,6 +956,22 @@ impl GpuCanvasRenderer {
 }
 
 #[cfg(test)]
+pub(crate) fn stage_dynamic_batches_for_test(
+    batches: &[&[&Stroke]],
+    layer_opacity: f32,
+) -> (Vec<(u32, u32)>, usize, usize) {
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    let mut ranges = Vec::with_capacity(batches.len());
+    for batch in batches {
+        if let Some(r) = append_dynamic_strokes(&mut verts, &mut indices, batch, layer_opacity) {
+            ranges.push((r.first_index, r.index_count));
+        }
+    }
+    (ranges, verts.len(), indices.len())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{Document, Layer};
