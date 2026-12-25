@@ -36,15 +36,25 @@ use std::f32::consts::{PI, TAU};
 
 /// Maximum spine points after gap-filling resampling (keeps memory & frame time bounded).
 const MAX_RESAMPLED_SPINE: usize = 4800;
-/// Maximum radial stamps for a single Airbrush stroke (guarantees 60fps even on huge strokes).
-const MAX_AIRBRUSH_STAMPS: usize = 360;
-/// Radial sectors per Airbrush Gaussian plume (12 sectors x 3 rings = smooth band-free falloff).
+/// Maximum ribbon spine stations for a single Airbrush stroke.
+const MAX_AIRBRUSH_RIBBON_STATIONS: usize = 2600;
+/// Station threshold where gentle bounded tail-stride coarsening begins so ultra-long strokes stay
+/// continuous without moving frozen geometry or exceeding `MAX_AIRBRUSH_RIBBON_STATIONS`.
+const AIRBRUSH_RESERVE_START: usize = 1600;
+/// Maximum atomized micro-mist diamond dabs for a single Airbrush stroke.
+const MAX_AIRBRUSH_MIST_DABS: usize = 900;
+/// Hard vertex ceiling for a single Airbrush stroke (guarantees bounded GPU memory & 60fps).
+const MAX_AIRBRUSH_VERTS: usize = 26_000;
+/// Radial sectors per Airbrush Gaussian plume (taps & tight-turn soft bridges).
 const AIRBRUSH_RADIAL_SEGS: usize = 12;
-/// Subtle atomized micro-mist droplets emitted around each Airbrush plume.
-const AIRBRUSH_MIST_PER_STAMP: usize = 3;
-/// Exact vertex count emitted per Airbrush stamp (1 center + 3 rings + mist diamonds).
-#[cfg(test)]
-const AIRBRUSH_VERTS_PER_STAMP: usize = 1 + AIRBRUSH_RADIAL_SEGS * 3 + AIRBRUSH_MIST_PER_STAMP * 5;
+/// Angular sectors per semicircular 3-ring Gaussian ribbon end cap.
+const AIRBRUSH_CAP_SEGS: usize = 6;
+/// Vertices emitted per 3-ring Gaussian cross-section station (L3, L2, L1, C, R1, R2, R3).
+const AIRBRUSH_VERTS_PER_STATION: usize = 7;
+/// Subtle atomized micro-mist droplets emitted around a single-point Airbrush tap.
+const AIRBRUSH_MIST_PER_TAP: usize = 3;
+const AIRBRUSH_RING1: f32 = 0.34;
+const AIRBRUSH_RING2: f32 = 0.68;
 /// Maximum graphite tooth grain dabs for a single Pencil stroke.
 const MAX_PENCIL_GRAIN_DABS: usize = 2000;
 
@@ -130,13 +140,11 @@ impl BrushConfig {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct AirbrushStamp {
-    center: Pos2,
+struct AirbrushEllipse {
     rx: f32,
     ry: f32,
-    angle: f32,
-    center_alpha: f32,
-    stamp_idx: u64,
+    tilt_az: f32,
+    has_tilt: bool,
 }
 
 /// Quantize camera zoom into discrete tessellation LOD tiers so curved strokes and round caps
@@ -174,7 +182,7 @@ pub struct BrushScratchBuffers {
     dir_factors: Vec<f32>,
     left_outline: Vec<Pos2>,
     right_outline: Vec<Pos2>,
-    stamps: Vec<AirbrushStamp>,
+    airbrush_stations: Vec<StrokePoint>,
 }
 
 /// Configuration for `build_stroke_render_cache_ex`.
@@ -698,6 +706,7 @@ pub struct ActiveStrokeMeshBuilder {
     frozen_airbrush_carry: f32,
     frozen_airbrush_stamp_idx: u64,
     frozen_airbrush_stamps: usize,
+    frozen_airbrush_stations: usize,
     frozen_max_hw: f32,
     frozen_bounds: Option<Rect>,
     frozen_has_var_width: bool,
@@ -725,6 +734,7 @@ impl ActiveStrokeMeshBuilder {
         self.frozen_airbrush_carry = 0.0;
         self.frozen_airbrush_stamp_idx = 0;
         self.frozen_airbrush_stamps = 0;
+        self.frozen_airbrush_stations = 0;
         self.frozen_max_hw = 0.0;
         self.frozen_bounds = None;
         self.frozen_has_var_width = false;
@@ -745,6 +755,7 @@ impl ActiveStrokeMeshBuilder {
         self.frozen_airbrush_carry = 0.0;
         self.frozen_airbrush_stamp_idx = 0;
         self.frozen_airbrush_stamps = 0;
+        self.frozen_airbrush_stations = 0;
         self.frozen_max_hw = 0.0;
         self.frozen_bounds = None;
         self.frozen_has_var_width = false;
@@ -872,12 +883,15 @@ impl ActiveStrokeMeshBuilder {
                     prev_ctx,
                     next_ctx,
                     tess_scale,
+                    self.frozen_last_station,
                     self.frozen_last_pressure,
                     self.frozen_arc_len,
+                    self.frozen_airbrush_stations,
                     self.frozen_airbrush_carry,
                     self.frozen_airbrush_stamp_idx,
                     self.frozen_airbrush_stamps,
                     include_start_cap,
+                    false, // no end cap on frozen prefix
                     &mut self.scratch,
                     &mut stroke.render_cache,
                 )
@@ -913,6 +927,7 @@ impl ActiveStrokeMeshBuilder {
             self.frozen_airbrush_carry = seam.end_airbrush_carry;
             self.frozen_airbrush_stamp_idx = seam.end_airbrush_stamp_idx;
             self.frozen_airbrush_stamps = seam.end_airbrush_stamps;
+            self.frozen_airbrush_stations = seam.end_airbrush_stations;
             self.frozen_max_hw = self.frozen_max_hw.max(seam.max_hw);
             self.frozen_has_var_width |= seam.has_var_width;
             if let Some(b) = seam.bounds {
@@ -941,12 +956,15 @@ impl ActiveStrokeMeshBuilder {
                     prev_ctx,
                     None,
                     tess_scale,
+                    self.frozen_last_station,
                     self.frozen_last_pressure,
                     self.frozen_arc_len,
+                    self.frozen_airbrush_stations,
                     self.frozen_airbrush_carry,
                     self.frozen_airbrush_stamp_idx,
                     self.frozen_airbrush_stamps,
                     false,
+                    true, // live end cap
                     &mut self.scratch,
                     &mut stroke.render_cache,
                 )
@@ -1048,6 +1066,7 @@ struct RibbonSeamResult {
     end_airbrush_carry: f32,
     end_airbrush_stamp_idx: u64,
     end_airbrush_stamps: usize,
+    end_airbrush_stations: usize,
     max_hw: f32,
     bounds: Option<Rect>,
     has_var_width: bool,
@@ -2769,23 +2788,18 @@ fn emit_single_brush_tap(
         BrushModel::Airbrush => {
             let resp = evaluate_sample_response(pt, cfg.base_width, cfg.base_opacity, &cfg.mapping);
             let r = (resp.width * 0.62).max(1.5);
+            let ellipse = airbrush_tilt_ellipse(pt, r);
             let flow = (resp.opacity / cfg.base_opacity.max(0.01)).clamp(0.08, 1.0);
             let c_alpha = (flow * 0.58).clamp(0.04, 0.72);
-            let stamp = AirbrushStamp {
-                center: pt.pos(),
-                rx: r,
-                ry: r,
-                angle: 0.0,
-                center_alpha: c_alpha,
-                stamp_idx: 0,
-            };
-            emit_single_airbrush_stamp(
-                &stamp,
+            emit_airbrush_plume(
+                pt.pos(),
+                ellipse,
+                c_alpha,
                 cfg.params.softness.clamp(0.2, 1.0),
-                cfg.seed_id,
+                Some(cfg.seed_id),
                 out,
             );
-            out.max_half_width = r;
+            out.max_half_width = ellipse.rx.max(ellipse.ry);
             out.has_variable_width = false;
             out.bounds =
                 compute_mesh_bounds(&out.vertices).map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]);
@@ -3034,25 +3048,110 @@ fn build_ribbon_brush_canonical(
     };
 }
 
-/// Emit one 3-ring smooth Gaussian Airbrush plume + subtle deterministic atomized mist droplets.
-fn emit_single_airbrush_stamp(
-    stamp: &AirbrushStamp,
+/// Gaussian 3-ring cross-section alpha stops calibrated for `DualCorePass`
+/// (`1 - (1 - op * a)^2` matches radial-stamp optical density across the opacity range).
+#[inline]
+fn airbrush_gaussian_rings(peak_alpha: f32, softness: f32) -> (f32, f32, f32) {
+    let sigma = (0.34 + 0.16 * softness.clamp(0.2, 1.0)).clamp(0.32, 0.56);
+    let gauss = |r: f32| -> f32 { (-0.5 * (r / sigma) * (r / sigma)).exp() };
+    let a0 = (peak_alpha * 0.86).clamp(0.0, 1.0);
+    let a1 = a0 * gauss(AIRBRUSH_RING1);
+    let a2 = a0 * gauss(AIRBRUSH_RING2) * 0.70;
+    (a0, a1, a2)
+}
+
+/// Evaluate tilted spray ellipse `(rx, ry, tilt_az)` shared by taps, ribbon stations,
+/// soft-bend bridges, and mist particles so all Airbrush stages stay aligned.
+#[inline]
+fn airbrush_tilt_ellipse(sample: &StrokePoint, r_base: f32) -> AirbrushEllipse {
+    if sample.has_tilt {
+        let (t_mag, t_az) = tilt_magnitude_and_angle(sample.tilt_x, sample.tilt_y);
+        let excess = ((t_mag - 0.25) / 0.75).clamp(0.0, 1.0);
+        AirbrushEllipse {
+            rx: r_base * (1.0 + excess * 0.42),
+            ry: r_base * (1.0 - excess * 0.10),
+            tilt_az: t_az,
+            has_tilt: excess > 1e-3,
+        }
+    } else {
+        AirbrushEllipse {
+            rx: r_base,
+            ry: r_base,
+            tilt_az: 0.0,
+            has_tilt: false,
+        }
+    }
+}
+
+/// Evaluate cross-sectional half-width (`r_perp`), longitudinal cap radius (`r_par`),
+/// peak centerline alpha, and tilted spray ellipse for an Airbrush spine sample.
+#[inline]
+fn evaluate_airbrush_station(
+    cfg: &BrushConfig,
+    sample: &StrokePoint,
+    tangent: Vec2,
+    normal: Vec2,
+) -> (f32, f32, f32, AirbrushEllipse) {
+    let resp = evaluate_sample_response(sample, cfg.base_width, cfg.base_opacity, &cfg.mapping);
+    let r_base = (resp.width * 0.60).max(1.5);
+    let ellipse = airbrush_tilt_ellipse(sample, r_base);
+    let (r_perp, r_par) = if ellipse.has_tilt {
+        let u = Vec2::new(ellipse.tilt_az.cos(), ellipse.tilt_az.sin());
+        let v = Vec2::new(-u.y, u.x);
+        let un = u.dot(normal);
+        let vn = v.dot(normal);
+        let ut = u.dot(tangent);
+        let vt = v.dot(tangent);
+        (
+            (ellipse.rx * ellipse.rx * un * un + ellipse.ry * ellipse.ry * vn * vn)
+                .sqrt()
+                .max(1.2),
+            (ellipse.rx * ellipse.rx * ut * ut + ellipse.ry * ellipse.ry * vt * vt)
+                .sqrt()
+                .max(1.2),
+        )
+    } else {
+        (r_base, r_base)
+    };
+    let flow = (resp.opacity / cfg.base_opacity.max(0.01)).clamp(0.08, 1.0);
+    let peak_alpha = (flow * 0.90).clamp(0.05, 0.94);
+    (r_perp, r_par, peak_alpha, ellipse)
+}
+
+/// Exact left tangent-contact offset `E(phi_left)` of a tilted spray ellipse along `normal`.
+#[inline]
+fn airbrush_tilted_left_offset(ellipse: AirbrushEllipse, normal: Vec2) -> (Vec2, f32) {
+    let u = Vec2::new(ellipse.tilt_az.cos(), ellipse.tilt_az.sin());
+    let v = Vec2::new(-u.y, u.x);
+    let phi_left = (ellipse.ry * v.dot(normal)).atan2(ellipse.rx * u.dot(normal));
+    let off = u * (ellipse.rx * phi_left.cos()) + v * (ellipse.ry * phi_left.sin());
+    (off, phi_left)
+}
+
+/// Emit one 3-ring smooth Gaussian Airbrush plume (used for single-point taps with optional mist,
+/// and for `SoftBendBridge` tight-turn bridges without mist).
+fn emit_airbrush_plume(
+    c: Pos2,
+    ellipse: AirbrushEllipse,
+    c_alpha: f32,
     softness: f32,
-    seed_id: u64,
+    mist_seed: Option<u64>,
     out: &mut StrokeRenderCache,
 ) {
     let segs = AIRBRUSH_RADIAL_SEGS;
-    let c = stamp.center;
-    let c_alpha = stamp.center_alpha;
-    let (sa, ca) = stamp.angle.sin_cos();
-
-    // True Gaussian radial falloff across 3 concentric rings (zero polygonal ring banding!)
-    let sigma = (0.34 + 0.16 * softness).clamp(0.32, 0.56);
+    let extra_mist = if mist_seed.is_some() {
+        AIRBRUSH_MIST_PER_TAP * 5
+    } else {
+        0
+    };
+    if out.vertices.len() + 1 + segs * 3 + extra_mist + 32 > MAX_AIRBRUSH_VERTS {
+        return;
+    }
+    let (sa, ca) = ellipse.tilt_az.sin_cos();
+    let sigma = (0.34 + 0.16 * softness.clamp(0.2, 1.0)).clamp(0.32, 0.56);
     let gauss = |r_norm: f32| -> f32 { (-0.5 * (r_norm / sigma) * (r_norm / sigma)).exp() };
-    let r1 = 0.34_f32;
-    let r2 = 0.68_f32;
-    let a1 = c_alpha * gauss(r1);
-    let a2 = c_alpha * gauss(r2) * 0.72;
+    let a1 = c_alpha * gauss(AIRBRUSH_RING1);
+    let a2 = c_alpha * gauss(AIRBRUSH_RING2) * 0.72;
 
     let c_idx = out.vertices.len() as u32;
     out.vertices
@@ -3061,34 +3160,37 @@ fn emit_single_airbrush_stamp(
     let ring1_base = out.vertices.len() as u32;
     for s in 0..segs {
         let ang = (s as f32 / segs as f32) * TAU;
-        let lx = stamp.rx * r1 * ang.cos();
-        let ly = stamp.ry * r1 * ang.sin();
-        let wx = c.x + lx * ca - ly * sa;
-        let wy = c.y + lx * sa + ly * ca;
-        out.vertices
-            .push(StrokeMeshVertex::interior([wx, wy], 0.0, a1));
+        let lx = ellipse.rx * AIRBRUSH_RING1 * ang.cos();
+        let ly = ellipse.ry * AIRBRUSH_RING1 * ang.sin();
+        out.vertices.push(StrokeMeshVertex::interior(
+            [c.x + lx * ca - ly * sa, c.y + lx * sa + ly * ca],
+            0.0,
+            a1,
+        ));
     }
 
     let ring2_base = out.vertices.len() as u32;
     for s in 0..segs {
         let ang = (s as f32 / segs as f32) * TAU;
-        let lx = stamp.rx * r2 * ang.cos();
-        let ly = stamp.ry * r2 * ang.sin();
-        let wx = c.x + lx * ca - ly * sa;
-        let wy = c.y + lx * sa + ly * ca;
-        out.vertices
-            .push(StrokeMeshVertex::interior([wx, wy], 0.0, a2));
+        let lx = ellipse.rx * AIRBRUSH_RING2 * ang.cos();
+        let ly = ellipse.ry * AIRBRUSH_RING2 * ang.sin();
+        out.vertices.push(StrokeMeshVertex::interior(
+            [c.x + lx * ca - ly * sa, c.y + lx * sa + ly * ca],
+            0.0,
+            a2,
+        ));
     }
 
     let ring3_base = out.vertices.len() as u32;
     for s in 0..segs {
         let ang = (s as f32 / segs as f32) * TAU;
-        let lx = stamp.rx * ang.cos();
-        let ly = stamp.ry * ang.sin();
-        let wx = c.x + lx * ca - ly * sa;
-        let wy = c.y + lx * sa + ly * ca;
-        out.vertices
-            .push(StrokeMeshVertex::interior([wx, wy], 0.0, 0.0));
+        let lx = ellipse.rx * ang.cos();
+        let ly = ellipse.ry * ang.sin();
+        out.vertices.push(StrokeMeshVertex::interior(
+            [c.x + lx * ca - ly * sa, c.y + lx * sa + ly * ca],
+            0.0,
+            0.0,
+        ));
     }
 
     for s in 0..segs {
@@ -3106,134 +3208,712 @@ fn emit_single_airbrush_stamp(
             .extend_from_slice(&[i2_0, i3_0, i2_1, i2_1, i3_0, i3_1]);
     }
 
-    // Subtle deterministic atomized mist particles around the outer spray plume (golden-angle scatter)
-    let stamp_seed = seed_id ^ stamp.stamp_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let base_ang = hash_01(stamp_seed) * TAU;
-    let r_avg = (stamp.rx + stamp.ry) * 0.5;
-    for m in 0..AIRBRUSH_MIST_PER_STAMP {
-        let ang = base_ang + (m as f32) * 2.399_963_2;
-        let dist_frac = 0.42 + 0.64 * hash_01(stamp_seed.wrapping_add((m as u64 + 1) * 73));
-        let lx = stamp.rx * dist_frac * ang.cos();
-        let ly = stamp.ry * dist_frac * ang.sin();
-        let p = Pos2::new(c.x + lx * ca - ly * sa, c.y + lx * sa + ly * ca);
-        let mr = (r_avg * (0.14 + 0.14 * softness)).clamp(0.65, 6.0);
-        let ma =
-            (c_alpha * (0.16 + 0.14 * softness) * (1.15 - dist_frac * 0.55)).clamp(0.015, 0.24);
-        emit_soft_diamond_dab(p, mr, mr * 0.88, ang, ma, out);
+    if let Some(seed) = mist_seed {
+        let base_ang = hash_01(seed) * TAU;
+        let r_avg = (ellipse.rx + ellipse.ry) * 0.5;
+        for m in 0..AIRBRUSH_MIST_PER_TAP {
+            let ang = base_ang + (m as f32) * 2.399_963_2;
+            let dist_frac = 0.42 + 0.64 * hash_01(seed.wrapping_add((m as u64 + 1) * 73));
+            let lx = ellipse.rx * dist_frac * ang.cos();
+            let ly = ellipse.ry * dist_frac * ang.sin();
+            let p = Pos2::new(c.x + lx * ca - ly * sa, c.y + lx * sa + ly * ca);
+            let mr = (r_avg * (0.14 + 0.14 * softness)).clamp(0.65, 6.0);
+            let ma =
+                (c_alpha * (0.16 + 0.14 * softness) * (1.15 - dist_frac * 0.55)).clamp(0.015, 0.24);
+            emit_soft_diamond_dab(p, mr, mr * 0.88, ang, ma, out);
+        }
     }
 }
 
-/// Evaluate one airbrush stamp descriptor with overlap-compensated optical density so
-/// resulting opacity is invariant to input event frequency and stamp step size.
 #[inline]
-fn make_airbrush_stamp(
-    cfg: &BrushConfig,
-    sample: &StrokePoint,
-    step: f32,
-    stamp_idx: u64,
-) -> AirbrushStamp {
-    let resp = evaluate_sample_response(sample, cfg.base_width, cfg.base_opacity, &cfg.mapping);
-    let r_base = (resp.width * 0.60).max(1.5);
-    let (rx, ry, angle) = if sample.has_tilt {
-        let (t_mag, t_az) = tilt_magnitude_and_angle(sample.tilt_x, sample.tilt_y);
-        let excess = ((t_mag - 0.25) / 0.75).clamp(0.0, 1.0);
-        (
-            r_base * (1.0 + excess * 0.42),
-            r_base * (1.0 - excess * 0.10),
-            t_az,
-        )
-    } else {
-        (r_base, r_base, 0.0)
-    };
-    let flow = (resp.opacity / cfg.base_opacity.max(0.01)).clamp(0.08, 1.0);
-    // Exact overlap-compensated per-stamp alpha:
-    // effective overlapping stamps across a diameter ~ (2 * r_base / step) * 0.46
-    let overlap_n = ((2.0 * r_base / step.max(0.75)) * 0.46).max(1.0);
-    let target_peak = (flow * 0.90).clamp(0.05, 0.94);
-    let c_alpha = (1.0 - (1.0 - target_peak).powf(1.0 / overlap_n)).clamp(0.025, 0.68);
-    AirbrushStamp {
-        center: sample.pos(),
-        rx,
-        ry,
-        angle,
-        center_alpha: c_alpha,
-        stamp_idx,
+fn airbrush_station_min_step(stations_so_far: usize, base_width: f32) -> f32 {
+    let base_step = (base_width * 0.22).clamp(2.0, 4.0);
+    if stations_so_far < AIRBRUSH_RESERVE_START {
+        return base_step;
+    }
+    let tier = (stations_so_far - AIRBRUSH_RESERVE_START) / 250;
+    match tier {
+        0 => (base_width * 0.55).clamp(4.5, 9.5),
+        1 => (base_width * 0.90).clamp(7.5, 14.5),
+        2 => (base_width * 1.30).clamp(11.0, 20.0),
+        _ => (base_width * 1.70).clamp(14.0, 26.0),
     }
 }
 
-/// Event-rate-independent arc-length Airbrush stamp generator shared by canonical AND incremental paths.
+/// Filter a dense spine slice causally so Airbrush ribbon stations are input-rate-independent
+/// and strictly bounded by `MAX_AIRBRUSH_RIBBON_STATIONS` without redistributing frozen geometry.
+/// Returns `true` if the station ceiling was reached before consuming `dense.last()`.
+fn subsample_airbrush_stations(
+    dense: &[StrokePoint],
+    base_width: f32,
+    stations_so_far: usize,
+    out: &mut Vec<StrokePoint>,
+) -> bool {
+    out.clear();
+    if dense.is_empty() {
+        return false;
+    }
+    if stations_so_far >= MAX_AIRBRUSH_RIBBON_STATIONS {
+        return true;
+    }
+    out.reserve(dense.len().min(MAX_AIRBRUSH_RIBBON_STATIONS));
+    out.push(dense[0]);
+    if dense.len() == 1 {
+        return false;
+    }
+    let mut count = stations_so_far;
+    let mut last_kept = dense[0];
+    let last_idx = dense.len() - 1;
+    let mut hit_cap = false;
+    for (i, &pt) in dense.iter().enumerate().skip(1) {
+        if count + 1 >= MAX_AIRBRUSH_RIBBON_STATIONS {
+            hit_cap = true;
+            break;
+        }
+        if i == last_idx {
+            if pt.pos().distance_sq(last_kept.pos()) > 1e-6 || out.len() == 1 {
+                out.push(pt);
+            }
+            break;
+        }
+        let min_step = airbrush_station_min_step(count, base_width);
+        let dist = pt.pos().distance(last_kept.pos());
+        let in_reserve = count >= AIRBRUSH_RESERVE_START;
+        let pressure_jump = !in_reserve && (pt.pressure - last_kept.pressure).abs() > 0.06;
+        let sharp_turn = if i + 1 < dense.len() {
+            let min_turn_dist = if in_reserve {
+                (min_step * 0.25).min(4.0)
+            } else {
+                0.6
+            };
+            let dot_thresh = if in_reserve { 0.92 } else { 0.996 };
+            if dist > min_turn_dist {
+                let v0 = (pt.pos() - last_kept.pos()).normalized();
+                let v1 = (dense[i + 1].pos() - pt.pos()).normalized();
+                v0.dot(v1) < dot_thresh
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if dist >= min_step || pressure_jump || sharp_turn {
+            out.push(pt);
+            last_kept = pt;
+            count += 1;
+        }
+    }
+    hit_cap
+}
+
+#[inline]
+fn push_airbrush_station(
+    out: &mut StrokeRenderCache,
+    c: Pos2,
+    left_off: Vec2,
+    right_off: Vec2,
+    a0: f32,
+    a1: f32,
+    a2: f32,
+) -> u32 {
+    let base = out.vertices.len() as u32;
+    let l3 = c + left_off;
+    let l2 = c + left_off * AIRBRUSH_RING2;
+    let l1 = c + left_off * AIRBRUSH_RING1;
+    let r1 = c + right_off * AIRBRUSH_RING1;
+    let r2 = c + right_off * AIRBRUSH_RING2;
+    let r3 = c + right_off;
+    out.vertices
+        .push(StrokeMeshVertex::interior([l3.x, l3.y], 0.0, 0.0));
+    out.vertices
+        .push(StrokeMeshVertex::interior([l2.x, l2.y], 0.0, a2));
+    out.vertices
+        .push(StrokeMeshVertex::interior([l1.x, l1.y], 0.0, a1));
+    out.vertices
+        .push(StrokeMeshVertex::interior([c.x, c.y], 0.0, a0));
+    out.vertices
+        .push(StrokeMeshVertex::interior([r1.x, r1.y], 0.0, a1));
+    out.vertices
+        .push(StrokeMeshVertex::interior([r2.x, r2.y], 0.0, a2));
+    out.vertices
+        .push(StrokeMeshVertex::interior([r3.x, r3.y], 0.0, 0.0));
+    base
+}
+
+#[inline]
+fn stitch_airbrush_stations(out: &mut StrokeRenderCache, b0: u32, b1: u32) {
+    for band in 0..6u32 {
+        let i0 = b0 + band;
+        let i1 = b0 + band + 1;
+        let j0 = b1 + band;
+        let j1 = b1 + band + 1;
+        out.indices.extend_from_slice(&[i0, i1, j1, i0, j1, j0]);
+    }
+}
+
+/// Zero-overlap semicircular 3-ring Gaussian end cap anchored to an end station's 7 vertices.
+/// When tilted, sweeps the exact tilted ellipse arc `E(phi)` between its tangent-contact points.
 #[allow(clippy::too_many_arguments)]
-fn emit_airbrush_stamps_into(
+fn emit_airbrush_half_cap(
+    out: &mut StrokeRenderCache,
+    station_base: u32,
+    c: Pos2,
+    normal: Vec2,
+    cap_axis: Vec2,
+    r_perp: f32,
+    r_par: f32,
+    ellipse: AirbrushEllipse,
+    a1: f32,
+    a2: f32,
+) {
+    let center_idx = station_base + 3;
+    let mut rays: [(u32, u32, u32); AIRBRUSH_CAP_SEGS + 1] = [(0, 0, 0); AIRBRUSH_CAP_SEGS + 1];
+    rays[0] = (station_base + 2, station_base + 1, station_base);
+    rays[AIRBRUSH_CAP_SEGS] = (station_base + 4, station_base + 5, station_base + 6);
+
+    let tilted_arc = if ellipse.has_tilt {
+        let u = Vec2::new(ellipse.tilt_az.cos(), ellipse.tilt_az.sin());
+        let v = Vec2::new(-u.y, u.x);
+        let (_, phi_left) = airbrush_tilted_left_offset(ellipse, normal);
+        let mid_pos = phi_left + PI * 0.5;
+        let mid_vec = u * (ellipse.rx * mid_pos.cos()) + v * (ellipse.ry * mid_pos.sin());
+        let sweep = if mid_vec.dot(cap_axis) >= 0.0 {
+            PI
+        } else {
+            -PI
+        };
+        Some((u, v, phi_left, sweep))
+    } else {
+        None
+    };
+
+    for (k, ray) in rays.iter_mut().enumerate().take(AIRBRUSH_CAP_SEGS).skip(1) {
+        let frac = k as f32 / AIRBRUSH_CAP_SEGS as f32;
+        let off = if let Some((u, v, phi_left, sweep)) = tilted_arc {
+            let phi = phi_left + sweep * frac;
+            u * (ellipse.rx * phi.cos()) + v * (ellipse.ry * phi.sin())
+        } else {
+            let theta = frac * PI;
+            normal * (r_perp * theta.cos()) + cap_axis * (r_par * theta.sin())
+        };
+        let p1 = c + off * AIRBRUSH_RING1;
+        let p2 = c + off * AIRBRUSH_RING2;
+        let p3 = c + off;
+        let v1 = out.vertices.len() as u32;
+        out.vertices
+            .push(StrokeMeshVertex::interior([p1.x, p1.y], 0.0, a1));
+        let v2 = out.vertices.len() as u32;
+        out.vertices
+            .push(StrokeMeshVertex::interior([p2.x, p2.y], 0.0, a2));
+        let v3 = out.vertices.len() as u32;
+        out.vertices
+            .push(StrokeMeshVertex::interior([p3.x, p3.y], 0.0, 0.0));
+        *ray = (v1, v2, v3);
+    }
+
+    for k in 0..AIRBRUSH_CAP_SEGS {
+        let (a_r1, a_r2, a_r3) = rays[k];
+        let (b_r1, b_r2, b_r3) = rays[k + 1];
+        out.indices.extend_from_slice(&[center_idx, a_r1, b_r1]);
+        out.indices
+            .extend_from_slice(&[a_r1, a_r2, b_r1, b_r1, a_r2, b_r2]);
+        out.indices
+            .extend_from_slice(&[a_r2, a_r3, b_r2, b_r2, a_r3, b_r3]);
+    }
+}
+
+/// Bounded arc-length micro-mist emitter shared by canonical and incremental Airbrush paths.
+#[allow(clippy::too_many_arguments)]
+fn emit_airbrush_mist_inplace(
     cfg: &BrushConfig,
     pts: &[StrokePoint],
     mut carry: f32,
-    mut stamp_idx: u64,
-    mut stamps_so_far: usize,
-    emit_initial_stamp: bool,
-    min_step_budget: f32,
-    scratch: &mut BrushScratchBuffers,
+    mut mist_idx: u64,
+    mut mist_dabs: usize,
     out: &mut StrokeRenderCache,
-) -> (f32, u64, usize, f32) {
+) -> (f32, u64, usize) {
+    if pts.len() < 2 || mist_dabs >= MAX_AIRBRUSH_MIST_DABS {
+        return (carry, mist_idx, mist_dabs);
+    }
     let softness = cfg.params.softness.clamp(0.2, 1.0);
-    scratch.stamps.clear();
+    const DABS_PER_STEP: usize = 2;
 
-    if emit_initial_stamp && !pts.is_empty() && stamps_so_far < MAX_AIRBRUSH_STAMPS {
-        let resp0 =
-            evaluate_sample_response(&pts[0], cfg.base_width, cfg.base_opacity, &cfg.mapping);
-        let r0 = (resp0.width * 0.60).max(1.5);
-        let step0 = (r0 * 0.28).clamp(1.8, 12.0).max(min_step_budget);
-        scratch
-            .stamps
-            .push(make_airbrush_stamp(cfg, &pts[0], step0, stamp_idx));
-        stamp_idx += 1;
-        stamps_so_far += 1;
+    for w in pts.windows(2) {
+        if mist_dabs >= MAX_AIRBRUSH_MIST_DABS || out.vertices.len() + 10 > MAX_AIRBRUSH_VERTS {
+            break;
+        }
+        let seg_len = w[0].pos().distance(w[1].pos());
+        if seg_len < 1e-4 {
+            continue;
+        }
+        let r_avg =
+            (evaluate_sample_response(&w[0], cfg.base_width, cfg.base_opacity, &cfg.mapping).width
+                + evaluate_sample_response(&w[1], cfg.base_width, cfg.base_opacity, &cfg.mapping)
+                    .width)
+                * 0.30;
+        let step = (r_avg * 0.45).clamp(2.6, 14.0);
+        let mut d = step - carry;
+        while d <= seg_len
+            && mist_dabs < MAX_AIRBRUSH_MIST_DABS
+            && out.vertices.len() + 5 <= MAX_AIRBRUSH_VERTS
+        {
+            let t = (d / seg_len).clamp(0.0, 1.0);
+            let sample = interpolate_point(&w[0], &w[1], t);
+            let resp =
+                evaluate_sample_response(&sample, cfg.base_width, cfg.base_opacity, &cfg.mapping);
+            let r_base = (resp.width * 0.60).max(1.5);
+            let ellipse = airbrush_tilt_ellipse(&sample, r_base);
+            let (rx, ry, angle) = (ellipse.rx, ellipse.ry, ellipse.tilt_az);
+            let (sa, ca) = angle.sin_cos();
+            let flow = (resp.opacity / cfg.base_opacity.max(0.01)).clamp(0.08, 1.0);
+            let c_alpha = (flow * 0.34).clamp(0.03, 0.42);
+            let r_mean = (rx + ry) * 0.5;
+            let step_seed = cfg.seed_id ^ mist_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let base_ang = hash_01(step_seed) * TAU;
+
+            for m in 0..DABS_PER_STEP {
+                if mist_dabs >= MAX_AIRBRUSH_MIST_DABS
+                    || out.vertices.len() + 5 > MAX_AIRBRUSH_VERTS
+                {
+                    break;
+                }
+                let ang = base_ang + (m as f32) * 2.399_963_2;
+                let dist_frac = 0.45 + 0.62 * hash_01(step_seed.wrapping_add((m as u64 + 1) * 73));
+                let lx = rx * dist_frac * ang.cos();
+                let ly = ry * dist_frac * ang.sin();
+                let p = Pos2::new(sample.x + lx * ca - ly * sa, sample.y + lx * sa + ly * ca);
+                let mr = (r_mean * (0.14 + 0.14 * softness)).clamp(0.65, 6.0);
+                let ma = (c_alpha * (0.20 + 0.16 * softness) * (1.15 - dist_frac * 0.55))
+                    .clamp(0.015, 0.24);
+                emit_soft_diamond_dab(p, mr, mr * 0.88, ang, ma, out);
+                mist_dabs += 1;
+            }
+            mist_idx += 1;
+            d += step;
+        }
+        carry = (seg_len - (d - step)).clamp(0.0, step);
     }
 
-    if pts.len() >= 2 {
-        for w in pts.windows(2) {
-            let seg_len = w[0].pos().distance(w[1].pos());
-            if seg_len < 1e-4 {
-                continue;
-            }
-            let r_avg =
-                (evaluate_sample_response(&w[0], cfg.base_width, cfg.base_opacity, &cfg.mapping)
-                    .width
-                    + evaluate_sample_response(
-                        &w[1],
-                        cfg.base_width,
-                        cfg.base_opacity,
-                        &cfg.mapping,
-                    )
-                    .width)
-                    * 0.30;
-            let step = (r_avg * 0.28).clamp(1.8, 12.0).max(min_step_budget);
-            let mut d = step - carry;
-            while d <= seg_len && stamps_so_far < MAX_AIRBRUSH_STAMPS {
-                let t = (d / seg_len).clamp(0.0, 1.0);
-                let sample = interpolate_point(&w[0], &w[1], t);
-                scratch
-                    .stamps
-                    .push(make_airbrush_stamp(cfg, &sample, step, stamp_idx));
-                stamp_idx += 1;
-                stamps_so_far += 1;
-                d += step;
-            }
-            carry = (seg_len - (d - step)).clamp(0.0, step);
+    (carry, mist_idx, mist_dabs)
+}
+
+/// Core Airbrush ribbon emitter shared by canonical and incremental paths:
+/// 7-vertex 3-ring Gaussian ribbon + `SoftBendBridge` on inner-folding tight turns +
+/// zero-extra-vertex `DualCorePass` + exact tilted-ellipse caps + bounded atomized mist.
+#[allow(clippy::too_many_arguments)]
+fn emit_airbrush_ribbon_from_dense(
+    cfg: &BrushConfig,
+    prev_ctx: Option<StrokePoint>,
+    next_ctx: Option<StrokePoint>,
+    initial_prev_station: Option<u32>,
+    stations_so_far: usize,
+    mist_carry: f32,
+    mist_idx: u64,
+    mist_dabs: usize,
+    emit_start_cap: bool,
+    emit_end_cap: bool,
+    scratch: &mut BrushScratchBuffers,
+    out: &mut StrokeRenderCache,
+) -> (Option<u32>, usize, f32, u64, usize, f32, f32) {
+    let mut chunk_len = 0.0_f32;
+    for w in scratch.dense.windows(2) {
+        chunk_len += w[0].pos().distance(w[1].pos());
+    }
+
+    const CAP_VERTS: usize = (AIRBRUSH_CAP_SEGS - 1) * 3;
+    const FINAL_RESERVE: usize = AIRBRUSH_VERTS_PER_STATION * 2 + CAP_VERTS * 2;
+
+    if stations_so_far >= MAX_AIRBRUSH_RIBBON_STATIONS
+        || out.vertices.len() + FINAL_RESERVE > MAX_AIRBRUSH_VERTS
+    {
+        return (
+            None,
+            stations_so_far,
+            mist_carry,
+            mist_idx,
+            mist_dabs,
+            cfg.base_width * 0.6,
+            chunk_len,
+        );
+    }
+
+    let mut stations = std::mem::take(&mut scratch.airbrush_stations);
+    let stations_capped = subsample_airbrush_stations(
+        &scratch.dense,
+        cfg.base_width,
+        stations_so_far,
+        &mut stations,
+    );
+    let n = stations.len();
+    if n < 2 {
+        scratch.airbrush_stations = stations;
+        return (
+            if stations_capped {
+                None
+            } else {
+                initial_prev_station
+            },
+            if stations_capped {
+                MAX_AIRBRUSH_RIBBON_STATIONS
+            } else {
+                stations_so_far
+            },
+            mist_carry,
+            mist_idx,
+            mist_dabs,
+            cfg.base_width * 0.6,
+            chunk_len,
+        );
+    }
+
+    compute_arc_and_tangents_with_ctx_into(
+        &stations,
+        prev_ctx.map(|p| p.pos()),
+        next_ctx.map(|p| p.pos()),
+        &mut scratch.arc,
+        &mut scratch.tangents,
+    );
+
+    let softness = cfg.params.softness.clamp(0.2, 1.0);
+    scratch.half_widths.clear();
+    scratch.alphas.clear();
+    scratch.left_off.clear();
+    scratch.right_off.clear();
+    scratch.half_widths.reserve(n);
+    scratch.alphas.reserve(n);
+    scratch.left_off.reserve(n);
+    scratch.right_off.reserve(n);
+    let mut r_pars = Vec::with_capacity(n);
+    let mut ellipses = Vec::with_capacity(n);
+
+    let mut max_hw = 0.0_f32;
+    for i in 0..n {
+        let t = scratch.tangents[i];
+        let norm = perp(t);
+        let (r_perp, r_par, peak_a, ellipse) =
+            evaluate_airbrush_station(cfg, &stations[i], t, norm);
+        let miter = compute_clamped_miter(&stations, i, norm).min(1.20);
+        let left_vec = if ellipse.has_tilt {
+            let (e_left, _) = airbrush_tilted_left_offset(ellipse, norm);
+            e_left * miter
+        } else {
+            norm * (r_perp * miter)
+        };
+        scratch.half_widths.push(r_perp);
+        scratch.alphas.push(peak_a);
+        scratch.left_off.push(left_vec);
+        scratch.right_off.push(-left_vec);
+        r_pars.push(r_par);
+        ellipses.push(ellipse);
+        max_hw = max_hw.max(r_perp).max(r_par).max(ellipse.rx);
+    }
+
+    out.vertices
+        .reserve((n * AIRBRUSH_VERTS_PER_STATION + 64).min(MAX_AIRBRUSH_VERTS));
+    out.indices.reserve(n * 72 + 256);
+
+    let mut dual_pass_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut active_dual_start = out.indices.len();
+    let mut prev_station_base = initial_prev_station;
+    let mut last_emitted_idx: usize = 0;
+    let mut emitted_stations = stations_so_far;
+    // If a prior frozen chunk ended inside a `SoftBendBridge` (`initial_prev_station.is_none()`
+    // with `emit_start_cap == false`), continue in bridge mode until fold-over ends so the
+    // ribbon reopens cleanly with a start cap across the chunk seam.
+    let mut in_soft_bridge = !emit_start_cap && initial_prev_station.is_none();
+    let start_i = if initial_prev_station.is_some() || in_soft_bridge {
+        1
+    } else {
+        0
+    };
+    let mut bridge_carry = 0.0_f32;
+
+    // Actual frozen seam station geometry (if continuing from a prior frozen chunk), used so
+    // fold/twist detection and seam caps stay exact against the real vertices in `out.vertices`.
+    let frozen_seam_geom = initial_prev_station.and_then(|sb| {
+        let b = sb as usize;
+        (b + 6 < out.vertices.len()).then(|| {
+            let c0 = Pos2::from(out.vertices[b + 3].pos);
+            let pl0 = Pos2::from(out.vertices[b].pos);
+            let pr0 = Pos2::from(out.vertices[b + 6].pos);
+            (c0, pl0, pr0)
+        })
+    });
+    if let Some((c0, _, _)) = frozen_seam_geom {
+        if c0.distance(stations[0].pos()) > 2.0 {
+            prev_station_base = None;
+            in_soft_bridge = false;
         }
     }
 
-    let verts_per_stamp = 1 + AIRBRUSH_RADIAL_SEGS * 3 + AIRBRUSH_MIST_PER_STAMP * 5;
-    let idx_per_stamp = AIRBRUSH_RADIAL_SEGS * 15 + AIRBRUSH_MIST_PER_STAMP * 12;
-    out.vertices.reserve(scratch.stamps.len() * verts_per_stamp);
-    out.indices.reserve(scratch.stamps.len() * idx_per_stamp);
+    let emit_cap_for_station =
+        |out: &mut StrokeRenderCache, station_base: u32, idx: usize, cap_axis: Vec2| {
+            let tn = scratch.tangents[idx];
+            let mut norm = perp(tn);
+            let mut center = stations[idx].pos();
+            if idx == 0 {
+                if let Some((c0, pl0, _)) = frozen_seam_geom {
+                    center = c0;
+                    if norm.dot(pl0 - c0) < 0.0 {
+                        norm = -norm;
+                    }
+                }
+            }
+            let r_perpn = scratch.left_off[idx].length().max(scratch.half_widths[idx]);
+            let (_, a1, a2) = airbrush_gaussian_rings(scratch.alphas[idx], softness);
+            emit_airbrush_half_cap(
+                out,
+                station_base,
+                center,
+                norm,
+                cap_axis,
+                r_perpn,
+                r_pars[idx],
+                ellipses[idx],
+                a1,
+                a2,
+            );
+        };
 
-    let mut max_r = 0.0_f32;
-    for stamp in &scratch.stamps {
-        max_r = max_r.max(stamp.rx.max(stamp.ry));
-        emit_single_airbrush_stamp(stamp, softness, cfg.seed_id, out);
+    let segment_folds = |idx: usize| -> bool {
+        if idx == 0 || idx >= n {
+            return false;
+        }
+        let ds = stations[idx].pos() - stations[idx - 1].pos();
+        if ds.length_sq() < 1e-6 {
+            return false;
+        }
+        let (pl0, pr0, left0) = if idx == 1 {
+            if let Some((c0, fl0, fr0)) = frozen_seam_geom {
+                (fl0, fr0, fl0 - c0)
+            } else {
+                (
+                    stations[0].pos() + scratch.left_off[0],
+                    stations[0].pos() + scratch.right_off[0],
+                    scratch.left_off[0],
+                )
+            }
+        } else {
+            (
+                stations[idx - 1].pos() + scratch.left_off[idx - 1],
+                stations[idx - 1].pos() + scratch.right_off[idx - 1],
+                scratch.left_off[idx - 1],
+            )
+        };
+        let pl1 = stations[idx].pos() + scratch.left_off[idx];
+        let pr1 = stations[idx].pos() + scratch.right_off[idx];
+        (pl1 - pl0).dot(ds) < 0.0
+            || (pr1 - pr0).dot(ds) < 0.0
+            || left0.dot(scratch.left_off[idx]) <= 0.0
+            || scratch.tangents[idx - 1].dot(scratch.tangents[idx]) < 0.15
+    };
+
+    let mut bridge_emitted_any = false;
+    let mut hit_vert_cap = false;
+
+    for i in start_i..n {
+        let is_last = i + 1 == n;
+        // Stay inside an active bridge across a single non-folding bridge station if the very next
+        // segment folds again, preventing redundant back-to-back start/end cap stacking inside a bend.
+        let seg_folds = segment_folds(i) || (in_soft_bridge && i + 1 < n && segment_folds(i + 1));
+
+        let step_verts = if seg_folds {
+            if prev_station_base.is_some() {
+                CAP_VERTS
+            } else {
+                0
+            }
+        } else {
+            let need_reopen = in_soft_bridge && i > 0;
+            AIRBRUSH_VERTS_PER_STATION
+                + if need_reopen {
+                    AIRBRUSH_VERTS_PER_STATION + CAP_VERTS
+                } else {
+                    0
+                }
+                + if i == 0 && emit_start_cap {
+                    CAP_VERTS
+                } else {
+                    0
+                }
+                + if is_last && (emit_end_cap || stations_capped) {
+                    CAP_VERTS
+                } else {
+                    0
+                }
+        };
+        let reserve = if is_last {
+            step_verts
+        } else {
+            step_verts + FINAL_RESERVE
+        };
+        if out.vertices.len() + reserve > MAX_AIRBRUSH_VERTS {
+            // Stop cleanly at the last emitted station instead of skipping intermediate stations
+            // and stitching a long straight spike across the gap to `stations[n - 1]`.
+            if let Some(lb) = prev_station_base.take() {
+                if out.vertices.len() + CAP_VERTS <= MAX_AIRBRUSH_VERTS {
+                    emit_cap_for_station(
+                        out,
+                        lb,
+                        last_emitted_idx,
+                        scratch.tangents[last_emitted_idx],
+                    );
+                }
+                if out.indices.len() > active_dual_start {
+                    dual_pass_ranges.push(active_dual_start..out.indices.len());
+                }
+                active_dual_start = out.indices.len();
+            }
+            in_soft_bridge = false;
+            hit_vert_cap = true;
+            break;
+        }
+
+        if seg_folds {
+            if let Some(prev_b) = prev_station_base.take() {
+                if out.vertices.len() + CAP_VERTS <= MAX_AIRBRUSH_VERTS {
+                    emit_cap_for_station(
+                        out,
+                        prev_b,
+                        last_emitted_idx,
+                        scratch.tangents[last_emitted_idx],
+                    );
+                }
+                if out.indices.len() > active_dual_start {
+                    dual_pass_ranges.push(active_dual_start..out.indices.len());
+                }
+                active_dual_start = out.indices.len();
+                bridge_carry = 0.0;
+                bridge_emitted_any = false;
+                in_soft_bridge = true;
+            }
+            let p0 = stations[i - 1].pos();
+            let p1 = stations[i].pos();
+            let seg_len = p0.distance(p1);
+            if seg_len > 1e-4 {
+                let r_avg = 0.5 * (scratch.half_widths[i - 1] + scratch.half_widths[i]);
+                let step = (r_avg * 0.75).clamp(3.5, 18.0);
+                let overlap_n = ((2.0 * r_avg / step) * 0.50).max(1.2);
+                let target_peak = scratch.alphas[i].clamp(0.05, 0.94);
+                let plume_a =
+                    ((1.0 - (1.0 - target_peak).powf(1.0 / overlap_n)) * 0.86).clamp(0.035, 0.45);
+                let mut d = step - bridge_carry;
+                while d <= seg_len {
+                    let t = (d / seg_len).clamp(0.0, 1.0);
+                    let pos = p0.lerp(p1, t);
+                    emit_airbrush_plume(pos, ellipses[i], plume_a, softness, None, out);
+                    bridge_emitted_any = true;
+                    d += step;
+                }
+                bridge_carry = (seg_len - (d - step)).clamp(0.0, step);
+                active_dual_start = out.indices.len();
+            }
+            last_emitted_idx = i;
+            continue;
+        }
+
+        if in_soft_bridge && i > 0 {
+            in_soft_bridge = false;
+            bridge_emitted_any = false;
+            let restart_idx = i - 1;
+            active_dual_start = out.indices.len();
+            let (a0, a1, a2) = airbrush_gaussian_rings(scratch.alphas[restart_idx], softness);
+            let base_r = push_airbrush_station(
+                out,
+                stations[restart_idx].pos(),
+                scratch.left_off[restart_idx],
+                scratch.right_off[restart_idx],
+                a0,
+                a1,
+                a2,
+            );
+            emit_cap_for_station(out, base_r, restart_idx, -scratch.tangents[restart_idx]);
+            prev_station_base = Some(base_r);
+            emitted_stations += 1;
+        }
+
+        let (a0, a1, a2) = airbrush_gaussian_rings(scratch.alphas[i], softness);
+        let base = push_airbrush_station(
+            out,
+            stations[i].pos(),
+            scratch.left_off[i],
+            scratch.right_off[i],
+            a0,
+            a1,
+            a2,
+        );
+        if i == 0 && emit_start_cap {
+            emit_cap_for_station(out, base, 0, -scratch.tangents[0]);
+        }
+        if let Some(prev_b) = prev_station_base {
+            stitch_airbrush_stations(out, prev_b, base);
+        }
+        prev_station_base = Some(base);
+        last_emitted_idx = i;
+        emitted_stations += 1;
     }
 
-    (carry, stamp_idx, stamps_so_far, max_r)
+    if emit_end_cap || (stations_capped && !hit_vert_cap) {
+        if let Some(lb) = prev_station_base {
+            if out.vertices.len() + CAP_VERTS <= MAX_AIRBRUSH_VERTS {
+                emit_cap_for_station(
+                    out,
+                    lb,
+                    last_emitted_idx,
+                    scratch.tangents[last_emitted_idx],
+                );
+            }
+            if stations_capped {
+                prev_station_base = None;
+            }
+        } else if in_soft_bridge {
+            // Stroke ended while inside a tight-bend bridge: place a closing plume at the final
+            // endpoint so the pen tip always has smooth coverage even if the bridge was shorter than `step`.
+            let end_idx = n - 1;
+            if !bridge_emitted_any || bridge_carry > scratch.half_widths[end_idx] * 0.25 {
+                let (a0, _, _) = airbrush_gaussian_rings(scratch.alphas[end_idx], softness);
+                let closing_a = (a0 * 0.65).clamp(0.04, 0.58);
+                emit_airbrush_plume(
+                    stations[end_idx].pos(),
+                    ellipses[end_idx],
+                    closing_a,
+                    softness,
+                    None,
+                    out,
+                );
+                active_dual_start = out.indices.len();
+            }
+        }
+    }
+    if stations_capped || hit_vert_cap {
+        emitted_stations = MAX_AIRBRUSH_RIBBON_STATIONS;
+        prev_station_base = None;
+    }
+
+    if out.indices.len() > active_dual_start {
+        dual_pass_ranges.push(active_dual_start..out.indices.len());
+    }
+    if !dual_pass_ranges.is_empty() {
+        let total_extra: usize = dual_pass_ranges.iter().map(|r| r.len()).sum();
+        out.indices.reserve(total_extra);
+        for r in dual_pass_ranges {
+            out.indices.extend_from_within(r);
+        }
+    }
+
+    let (end_mist_carry, end_mist_idx, end_mist_dabs) =
+        emit_airbrush_mist_inplace(cfg, &stations, mist_carry, mist_idx, mist_dabs, out);
+
+    scratch.airbrush_stations = stations;
+    (
+        prev_station_base,
+        emitted_stations,
+        end_mist_carry,
+        end_mist_idx,
+        end_mist_dabs,
+        max_hw,
+        chunk_len,
+    )
 }
 
 /// Canonical full-stroke build for Airbrush.
@@ -3248,19 +3928,11 @@ fn build_airbrush_canonical(
         return;
     }
 
-    let mut total_len = 0.0_f32;
-    for w in scratch.dense.windows(2) {
-        total_len += w[0].pos().distance(w[1].pos());
-    }
-    let min_step_budget = total_len / (MAX_AIRBRUSH_STAMPS.saturating_sub(2) as f32);
+    let (_, _, _, _, _, max_hw, _) = emit_airbrush_ribbon_from_dense(
+        cfg, None, None, None, 0, 0.0, 0, 0, true, true, scratch, out,
+    );
 
-    // Move dense points temporarily so `scratch.stamps` can be borrowed cleanly without cloning
-    let dense = std::mem::take(&mut scratch.dense);
-    let (_, _, _, max_r) =
-        emit_airbrush_stamps_into(cfg, &dense, 0.0, 0, 0, true, min_step_budget, scratch, out);
-    scratch.dense = dense;
-
-    out.max_half_width = max_r;
+    out.max_half_width = max_hw;
     out.has_variable_width = false;
     out.bounds = compute_mesh_bounds(&out.vertices).map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]);
 }
@@ -3319,6 +3991,7 @@ fn append_ribbon_segment_inplace(
             end_airbrush_carry: 0.0,
             end_airbrush_stamp_idx: 0,
             end_airbrush_stamps: 0,
+            end_airbrush_stations: 0,
             max_hw: cfg.base_width * 0.5,
             bounds: None,
             has_var_width: false,
@@ -3356,6 +4029,7 @@ fn append_ribbon_segment_inplace(
             end_airbrush_carry: 0.0,
             end_airbrush_stamp_idx: 0,
             end_airbrush_stamps: 0,
+            end_airbrush_stations: 0,
             max_hw: cfg.base_width * 0.5,
             bounds: None,
             has_var_width: false,
@@ -3450,13 +4124,15 @@ fn append_ribbon_segment_inplace(
         end_airbrush_carry: 0.0,
         end_airbrush_stamp_idx: 0,
         end_airbrush_stamps: 0,
+        end_airbrush_stations: 0,
         max_hw,
         bounds,
         has_var_width,
     }
 }
 
-/// Append an Airbrush spray chunk in-place onto `out` (O(1) incremental live Airbrush drawing!).
+/// Append an Airbrush feathered Gaussian ribbon + bounded mist chunk in-place onto `out`
+/// (`O(1)` incremental live drawing without moving frozen geometry).
 #[allow(clippy::too_many_arguments)]
 fn append_airbrush_segment_inplace(
     cfg: &BrushConfig,
@@ -3464,12 +4140,15 @@ fn append_airbrush_segment_inplace(
     prev_ctx: Option<StrokePoint>,
     next_ctx: Option<StrokePoint>,
     tessellation_scale: f32,
+    initial_prev_station: Option<u32>,
     seed_pressure: Option<f32>,
     arc_offset: f32,
-    airbrush_carry: f32,
-    airbrush_stamp_idx: u64,
-    airbrush_stamps: usize,
-    emit_initial_stamp: bool,
+    stations_so_far: usize,
+    mist_carry: f32,
+    mist_idx: u64,
+    mist_dabs: usize,
+    emit_start_cap: bool,
+    emit_end_cap: bool,
     scratch: &mut BrushScratchBuffers,
     out: &mut StrokeRenderCache,
 ) -> RibbonSeamResult {
@@ -3499,15 +4178,16 @@ fn append_airbrush_segment_inplace(
 
     if scratch.clean.len() < 2 {
         return RibbonSeamResult {
-            last_station: None,
+            last_station: initial_prev_station,
             last_pressure: seed_pressure,
             end_arc_len: arc_offset,
             end_grain_carry: 0.0,
             end_grain_idx: 0,
             end_grain_dabs: 0,
-            end_airbrush_carry: airbrush_carry,
-            end_airbrush_stamp_idx: airbrush_stamp_idx,
-            end_airbrush_stamps: airbrush_stamps,
+            end_airbrush_carry: mist_carry,
+            end_airbrush_stamp_idx: mist_idx,
+            end_airbrush_stamps: mist_dabs,
+            end_airbrush_stations: stations_so_far,
             max_hw: cfg.base_width * 0.6,
             bounds: None,
             has_var_width: false,
@@ -3529,38 +4209,35 @@ fn append_airbrush_segment_inplace(
         &mut scratch.dense,
     );
 
-    let mut chunk_len = 0.0_f32;
-    for w in scratch.dense.windows(2) {
-        chunk_len += w[0].pos().distance(w[1].pos());
-    }
-    let end_arc_len = arc_offset + chunk_len;
-
-    let dense = std::mem::take(&mut scratch.dense);
-    let (end_carry, end_idx, end_stamps, max_r) = emit_airbrush_stamps_into(
-        cfg,
-        &dense,
-        airbrush_carry,
-        airbrush_stamp_idx,
-        airbrush_stamps,
-        emit_initial_stamp,
-        0.0,
-        scratch,
-        out,
-    );
-    scratch.dense = dense;
+    let (last_station, end_stations, end_carry, end_idx, end_dabs, max_hw, chunk_len) =
+        emit_airbrush_ribbon_from_dense(
+            cfg,
+            prev_ctx,
+            next_ctx,
+            initial_prev_station,
+            stations_so_far,
+            mist_carry,
+            mist_idx,
+            mist_dabs,
+            emit_start_cap,
+            emit_end_cap,
+            scratch,
+            out,
+        );
 
     let bounds = compute_mesh_bounds(&out.vertices[vert_start..]);
     RibbonSeamResult {
-        last_station: None,
+        last_station,
         last_pressure,
-        end_arc_len,
+        end_arc_len: arc_offset + chunk_len,
         end_grain_carry: 0.0,
         end_grain_idx: 0,
         end_grain_dabs: 0,
         end_airbrush_carry: end_carry,
         end_airbrush_stamp_idx: end_idx,
-        end_airbrush_stamps: end_stamps,
-        max_hw: max_r,
+        end_airbrush_stamps: end_dabs,
+        end_airbrush_stations: end_stations,
+        max_hw,
         bounds,
         has_var_width: false,
     }
@@ -3933,10 +4610,10 @@ mod tests {
             &mut cache,
         );
         assert!(
-            cache.vertices.len() <= MAX_AIRBRUSH_STAMPS * AIRBRUSH_VERTS_PER_STAMP,
+            cache.vertices.len() <= MAX_AIRBRUSH_VERTS,
             "airbrush exceeded vertex budget: {} > {}",
             cache.vertices.len(),
-            MAX_AIRBRUSH_STAMPS * AIRBRUSH_VERTS_PER_STAMP
+            MAX_AIRBRUSH_VERTS
         );
         assert!(!cache.vertices.is_empty());
     }
@@ -4894,6 +5571,916 @@ mod tests {
                 full_cache.indices.len() / 3
             );
             assert!(inc_count > 50, "{tool:?} should take incremental path");
+        }
+    }
+
+    fn rasterize_airbrush_alpha(
+        cache: &StrokeRenderCache,
+        stroke_opacity: f32,
+        world_rect: Rect,
+        img_w: usize,
+        img_h: usize,
+    ) -> Vec<f32> {
+        let mut alpha = vec![0.0_f32; img_w * img_h];
+        if !cache.valid || cache.indices.len() < 3 {
+            return alpha;
+        }
+        let sx = img_w as f32 / world_rect.width().max(1e-4);
+        let sy = img_h as f32 / world_rect.height().max(1e-4);
+        let op = stroke_opacity.clamp(0.0, 1.0);
+        for tri in cache.indices.chunks_exact(3) {
+            let v0 = cache.vertices[tri[0] as usize];
+            let v1 = cache.vertices[tri[1] as usize];
+            let v2 = cache.vertices[tri[2] as usize];
+            let (x0, y0) = (
+                (v0.pos[0] - world_rect.min.x) * sx,
+                (v0.pos[1] - world_rect.min.y) * sy,
+            );
+            let (x1, y1) = (
+                (v1.pos[0] - world_rect.min.x) * sx,
+                (v1.pos[1] - world_rect.min.y) * sy,
+            );
+            let (x2, y2) = (
+                (v2.pos[0] - world_rect.min.x) * sx,
+                (v2.pos[1] - world_rect.min.y) * sy,
+            );
+            let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+            if area.abs() < 1e-5 {
+                continue;
+            }
+            let min_x = x0.min(x1).min(x2).floor().max(0.0) as usize;
+            let max_x = x0.max(x1).max(x2).ceil().min((img_w - 1) as f32) as usize;
+            let min_y = y0.min(y1).min(y2).floor().max(0.0) as usize;
+            let max_y = y0.max(y1).max(y2).ceil().min((img_h - 1) as f32) as usize;
+            if min_x > max_x || min_y > max_y {
+                continue;
+            }
+            let inv_area = 1.0 / area;
+            for py in min_y..=max_y {
+                let cy = py as f32 + 0.5;
+                let row = py * img_w;
+                for px in min_x..=max_x {
+                    let cx = px as f32 + 0.5;
+                    let w0 = ((x1 - cx) * (y2 - cy) - (y1 - cy) * (x2 - cx)) * inv_area;
+                    let w1 = ((x2 - cx) * (y0 - cy) - (y2 - cy) * (x0 - cx)) * inv_area;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                        let rel = (w0 * v0.alpha + w1 * v1.alpha + w2 * v2.alpha).clamp(0.0, 1.0);
+                        let src_a = (op * rel).clamp(0.0, op);
+                        let dst = &mut alpha[row + px];
+                        *dst = src_a + *dst * (1.0 - src_a);
+                    }
+                }
+            }
+        }
+        alpha
+    }
+
+    fn run_live_and_committed_airbrush(
+        width: f32,
+        pts: &[StrokePoint],
+    ) -> (StrokeRenderCache, StrokeRenderCache, usize) {
+        use draft_core::geometry::ActiveStrokeGeometry;
+
+        let mut stroke = Stroke {
+            id: 730,
+            tool: ToolKind::Airbrush,
+            color: [35, 105, 195, 255],
+            width,
+            opacity: 0.34,
+            smoothing: 0.2,
+            stabilization: 0.08,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Airbrush),
+            brush_params: BrushParams::for_tool(ToolKind::Airbrush),
+            input_provenance: PressureProvenance::Hardware,
+            points: Vec::with_capacity(pts.len()),
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        let mut geom = ActiveStrokeGeometry::default();
+        let mut builder = ActiveStrokeMeshBuilder::default();
+        let mut prev_frozen_verts: Vec<StrokeMeshVertex> = Vec::new();
+
+        for chunk in pts.chunks(4) {
+            stroke.points.extend_from_slice(chunk);
+            geom.push_sample(
+                &stroke.points,
+                stroke.stabilization,
+                stroke.smoothing,
+                &mut stroke.smoothed,
+            );
+            builder.update_active_stroke(&mut stroke, geom.committed_prefix_len(), 1.0);
+            assert!(stroke.render_cache.valid);
+            assert!(stroke.render_cache.vertices.len() <= MAX_AIRBRUSH_VERTS);
+            // Frozen prefix vertices must never move or be redistributed across live frames.
+            if !prev_frozen_verts.is_empty() && builder.frozen_vert_len >= prev_frozen_verts.len() {
+                assert_eq!(
+                    &stroke.render_cache.vertices[..prev_frozen_verts.len()],
+                    prev_frozen_verts.as_slice(),
+                    "frozen Airbrush geometry must remain immutable during live drag"
+                );
+            }
+            if builder.frozen_vert_len > prev_frozen_verts.len() {
+                prev_frozen_verts =
+                    stroke.render_cache.vertices[..builder.frozen_vert_len].to_vec();
+            }
+        }
+        let live = stroke.render_cache.clone();
+        let inc = builder.incremental_rebuild_count();
+        geom.finish(
+            &stroke.points,
+            stroke.stabilization,
+            stroke.smoothing,
+            &mut stroke.smoothed,
+        );
+        builder.finish_active_stroke(&mut stroke, 1.0);
+        let comm = stroke.render_cache;
+        (live, comm, inc)
+    }
+
+    #[test]
+    fn airbrush_long_strokes_stay_continuous_bounded_and_consistent_live_vs_committed() {
+        for width in [8.0_f32, 14.0, 34.0] {
+            for (len, count) in [
+                (220.0_f32, 28usize),
+                (1500.0, 120),
+                (4320.0, 240),
+                (12000.0, 600),
+            ] {
+                let pts: Vec<StrokePoint> = (0..count)
+                    .map(|i| {
+                        let t = i as f32 / (count - 1) as f32;
+                        StrokePoint::from_hardware(t * len, 0.0, 0.78, None, None, i as u32 * 4)
+                    })
+                    .collect();
+                let (live, comm, inc) = run_live_and_committed_airbrush(width, &pts);
+
+                assert!(live.vertices.len() <= MAX_AIRBRUSH_VERTS);
+                assert!(comm.vertices.len() <= MAX_AIRBRUSH_VERTS);
+                assert!(live
+                    .indices
+                    .iter()
+                    .all(|&i| (i as usize) < live.vertices.len()));
+                assert!(comm
+                    .indices
+                    .iter()
+                    .all(|&i| (i as usize) < comm.vertices.len()));
+                if count >= 120 {
+                    assert!(
+                        inc > 15,
+                        "Airbrush must use incremental updates for w={width} len={len}, got {inc}"
+                    );
+                }
+
+                // Live pen tip must keep emitting visible ink all the way to the end of the drag.
+                let live_bounds = live.bounds.expect("live bounds");
+                assert!(
+                    live_bounds[2] >= len - 2.0,
+                    "Airbrush stopped short live for w={width} len={len}: max_x={}",
+                    live_bounds[2]
+                );
+
+                let tip_rect = Rect::from_min_max(
+                    Pos2::new((len - 180.0).max(-40.0), -60.0),
+                    Pos2::new(len + 40.0, 60.0),
+                );
+                let a_live = rasterize_airbrush_alpha(&live, 0.34, tip_rect, 200, 100);
+                let a_comm = rasterize_airbrush_alpha(&comm, 0.34, tip_rect, 200, 100);
+                let ink_live = a_live.iter().filter(|&&a| a > 0.02).count();
+                let ink_comm = a_comm.iter().filter(|&&a| a > 0.02).count();
+                let rmse = (a_live
+                    .iter()
+                    .zip(a_comm.iter())
+                    .map(|(x, y)| {
+                        let d = (x - y) as f64;
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / a_live.len() as f64)
+                    .sqrt() as f32;
+
+                assert!(
+                    ink_live > 0 && (ink_live as f32 / ink_comm.max(1) as f32) >= 0.90,
+                    "live pen-tip ink dropped for w={width} len={len}: live={ink_live}, comm={ink_comm}"
+                );
+                assert!(
+                    rmse < 0.025,
+                    "live vs committed tip RMSE drifted for w={width} len={len}: {rmse:.4}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn airbrush_tight_turns_and_hairpins_avoid_creases_and_preserve_seam_continuity() {
+        let polyline = |waypoints: &[Pos2]| -> Vec<StrokePoint> {
+            let mut pts = Vec::new();
+            let mut ts = 0u32;
+            for w in waypoints.windows(2) {
+                let seg = w[1] - w[0];
+                let steps = (seg.length() / 5.0).ceil().max(4.0) as usize;
+                for s in 0..steps {
+                    let p = w[0] + seg * (s as f32 / steps as f32);
+                    pts.push(StrokePoint::from_hardware(p.x, p.y, 0.80, None, None, ts));
+                    ts += 4;
+                }
+            }
+            let last = *waypoints.last().unwrap();
+            pts.push(StrokePoint::from_hardware(
+                last.x, last.y, 0.80, None, None, ts,
+            ));
+            pts
+        };
+
+        // 90-degree corner, 155-degree hairpin, and multi-bend path crossing incremental chunk seams
+        let cases: [(&str, Vec<StrokePoint>, Rect); 3] = [
+            (
+                "90deg",
+                polyline(&[
+                    Pos2::new(0.0, 0.0),
+                    Pos2::new(120.0, 0.0),
+                    Pos2::new(120.0, 100.0),
+                ]),
+                Rect::from_min_max(Pos2::new(-35.0, -40.0), Pos2::new(165.0, 140.0)),
+            ),
+            (
+                "hairpin155",
+                polyline(&[
+                    Pos2::new(0.0, 0.0),
+                    Pos2::new(150.0, 0.0),
+                    Pos2::new(20.0, 62.0),
+                ]),
+                Rect::from_min_max(Pos2::new(-35.0, -45.0), Pos2::new(195.0, 105.0)),
+            ),
+            (
+                "multi_bend_seam",
+                polyline(&[
+                    Pos2::new(0.0, 0.0),
+                    Pos2::new(110.0, 0.0),
+                    Pos2::new(110.0, 85.0),
+                    Pos2::new(180.0, 20.0),
+                    Pos2::new(260.0, 85.0),
+                    Pos2::new(190.0, 105.0),
+                ]),
+                Rect::from_min_max(Pos2::new(-35.0, -35.0), Pos2::new(295.0, 140.0)),
+            ),
+        ];
+
+        for width in [14.0_f32, 34.0] {
+            for (name, pts, rect) in &cases {
+                let (live, comm, _) = run_live_and_committed_airbrush(width, pts);
+                assert!(comm.vertices.len() <= MAX_AIRBRUSH_VERTS);
+                let a_live = rasterize_airbrush_alpha(&live, 0.34, *rect, 220, 150);
+                let a_comm = rasterize_airbrush_alpha(&comm, 0.34, *rect, 220, 150);
+                let max_a = a_comm.iter().copied().fold(0.0_f32, f32::max);
+                let rmse = (a_live
+                    .iter()
+                    .zip(a_comm.iter())
+                    .map(|(x, y)| {
+                        let d = (x - y) as f64;
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / a_live.len() as f64)
+                    .sqrt() as f32;
+
+                // SoftBendBridge prevents 0.90+ dark inner fold-over spikes while staying smooth.
+                assert!(
+                    max_a < 0.80,
+                    "{name} w={width} produced dark fold-over spike: max_a={max_a:.3}"
+                );
+                assert!(
+                    rmse < 0.025,
+                    "{name} w={width} live vs committed mismatch: rmse={rmse:.4}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn airbrush_tilt_orientations_and_single_tap_pressure() {
+        let build_tilt = |tilt: Option<(f32, f32)>| -> StrokeRenderCache {
+            let pts: Vec<StrokePoint> = (0..48)
+                .map(|i| {
+                    let t = i as f32 / 47.0;
+                    let (tx, ty) = tilt
+                        .map(|(x, y)| (Some(x), Some(y)))
+                        .unwrap_or((None, None));
+                    StrokePoint::from_hardware(t * 220.0, 0.0, 0.78, tx, ty, i * 4)
+                })
+                .collect();
+            let (_, comm, _) = run_live_and_committed_airbrush(34.0, &pts);
+            comm
+        };
+
+        let none = build_tilt(None);
+        let par = build_tilt(Some((60.0, 0.0)));
+        let obl = build_tilt(Some((42.4, 42.4)));
+        let perp = build_tilt(Some((0.0, 60.0)));
+
+        let height = |c: &StrokeRenderCache| {
+            let b = c.bounds.expect("bounds");
+            b[3] - b[1]
+        };
+        assert!(
+            height(&perp) > height(&none) * 1.15,
+            "perpendicular tilt must widen Airbrush cross-section: perp={:.2}, none={:.2}",
+            height(&perp),
+            height(&none)
+        );
+        assert!(
+            height(&perp) > height(&par) * 1.20,
+            "perpendicular tilt must be wider than parallel tilt: perp={:.2}, par={:.2}",
+            height(&perp),
+            height(&par)
+        );
+
+        // Oblique 45-degree tilt must slant the end cap asymmetrically relative to y=0.
+        let end_rect_top = Rect::from_min_max(Pos2::new(220.0, -30.0), Pos2::new(255.0, 0.0));
+        let end_rect_bot = Rect::from_min_max(Pos2::new(220.0, 0.0), Pos2::new(255.0, 30.0));
+        let top_mass: f32 = rasterize_airbrush_alpha(&obl, 0.34, end_rect_top, 60, 40)
+            .iter()
+            .sum();
+        let bot_mass: f32 = rasterize_airbrush_alpha(&obl, 0.34, end_rect_bot, 60, 40)
+            .iter()
+            .sum();
+        assert!(
+            (bot_mass - top_mass).abs() > 12.0,
+            "oblique 45-deg tilt cap should shear asymmetrically: top={top_mass:.1}, bot={bot_mass:.1}"
+        );
+
+        // Single-point tap and pressure response
+        let mut tap_low = StrokeRenderCache::default();
+        let mut tap_high = StrokeRenderCache::default();
+        let mapping = PressureMapping::for_tool(ToolKind::Airbrush);
+        let params = BrushParams::for_tool(ToolKind::Airbrush);
+        build_stroke_render_cache(
+            ToolKind::Airbrush,
+            &[StrokePoint::from_hardware(0.0, 0.0, 0.25, None, None, 0)],
+            34.0,
+            0.34,
+            &mapping,
+            &params,
+            91,
+            &mut tap_low,
+        );
+        build_stroke_render_cache(
+            ToolKind::Airbrush,
+            &[StrokePoint::from_hardware(
+                0.0,
+                0.0,
+                0.95,
+                Some(0.0),
+                Some(60.0),
+                0,
+            )],
+            34.0,
+            0.34,
+            &mapping,
+            &params,
+            91,
+            &mut tap_high,
+        );
+        assert!(tap_low.valid && !tap_low.vertices.is_empty());
+        assert!(tap_high.valid && !tap_high.vertices.is_empty());
+        assert!(
+            tap_high.max_half_width > tap_low.max_half_width,
+            "higher pressure + tilt tap must produce a larger plume: high={} vs low={}",
+            tap_high.max_half_width,
+            tap_low.max_half_width
+        );
+    }
+
+    #[test]
+    fn airbrush_mid_hairpin_termination_and_frozen_bridge_seam() {
+        use draft_core::geometry::ActiveStrokeGeometry;
+
+        // 1) Tight curve (radius 10u < half-width ~20u at w=34) spanning across a COMMIT_BATCH
+        //    (16-point) frozen seam so a frozen chunk ends inside `SoftBendBridge`
+        //    (`frozen_last_station == None`).
+        let mut seam_pts = Vec::new();
+        let mut ts = 0u32;
+        for i in 0..10 {
+            seam_pts.push(StrokePoint::from_hardware(
+                i as f32 * 8.0,
+                0.0,
+                0.80,
+                None,
+                None,
+                ts,
+            ));
+            ts += 4;
+        }
+        // Tight 10u-radius 270-degree coil spanning 26 raw points (crosses frozen chunk boundary).
+        let center = Pos2::new(80.0, 10.0);
+        for k in 0..=26 {
+            let ang = -PI * 0.5 + (k as f32 / 26.0) * (1.5 * PI);
+            let p = Pos2::new(center.x + 10.0 * ang.cos(), center.y + 10.0 * ang.sin());
+            seam_pts.push(StrokePoint::from_hardware(p.x, p.y, 0.80, None, None, ts));
+            ts += 4;
+        }
+        for i in 1..=20 {
+            seam_pts.push(StrokePoint::from_hardware(
+                70.0,
+                10.0 - i as f32 * 8.0,
+                0.80,
+                None,
+                None,
+                ts,
+            ));
+            ts += 4;
+        }
+
+        let mut stroke = Stroke {
+            id: 731,
+            tool: ToolKind::Airbrush,
+            color: [35, 105, 195, 255],
+            width: 34.0,
+            opacity: 0.34,
+            smoothing: 0.2,
+            stabilization: 0.08,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Airbrush),
+            brush_params: BrushParams::for_tool(ToolKind::Airbrush),
+            input_provenance: PressureProvenance::Hardware,
+            points: Vec::with_capacity(seam_pts.len()),
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        let mut geom = ActiveStrokeGeometry::default();
+        let mut builder = ActiveStrokeMeshBuilder::default();
+        let mut saw_frozen_in_bridge = false;
+        let mut prev_frozen: Vec<StrokeMeshVertex> = Vec::new();
+        for chunk in seam_pts.chunks(3) {
+            stroke.points.extend_from_slice(chunk);
+            geom.push_sample(
+                &stroke.points,
+                stroke.stabilization,
+                stroke.smoothing,
+                &mut stroke.smoothed,
+            );
+            builder.update_active_stroke(&mut stroke, geom.committed_prefix_len(), 1.0);
+            assert!(stroke.render_cache.vertices.len() <= MAX_AIRBRUSH_VERTS);
+            if builder.frozen_vert_len > 0 && builder.frozen_last_station.is_none() {
+                saw_frozen_in_bridge = true;
+            }
+            if !prev_frozen.is_empty() && builder.frozen_vert_len >= prev_frozen.len() {
+                assert_eq!(
+                    &stroke.render_cache.vertices[..prev_frozen.len()],
+                    prev_frozen.as_slice(),
+                    "frozen vertices must stay immutable across a bridge seam"
+                );
+            }
+            if builder.frozen_vert_len > prev_frozen.len() {
+                prev_frozen = stroke.render_cache.vertices[..builder.frozen_vert_len].to_vec();
+            }
+        }
+        assert!(
+            saw_frozen_in_bridge,
+            "test setup must land a frozen chunk seam inside SoftBendBridge"
+        );
+        let live_seam = stroke.render_cache.clone();
+        geom.finish(
+            &stroke.points,
+            stroke.stabilization,
+            stroke.smoothing,
+            &mut stroke.smoothed,
+        );
+        builder.finish_active_stroke(&mut stroke, 1.0);
+        let comm_seam = stroke.render_cache;
+        let seam_rect = Rect::from_min_max(Pos2::new(-30.0, -180.0), Pos2::new(130.0, 50.0));
+        let a_live = rasterize_airbrush_alpha(&live_seam, 0.34, seam_rect, 160, 230);
+        let a_comm = rasterize_airbrush_alpha(&comm_seam, 0.34, seam_rect, 160, 230);
+        let max_a = a_comm.iter().copied().fold(0.0_f32, f32::max);
+        let rmse = (a_live
+            .iter()
+            .zip(a_comm.iter())
+            .map(|(x, y)| {
+                let d = (x - y) as f64;
+                d * d
+            })
+            .sum::<f64>()
+            / a_live.len() as f64)
+            .sqrt() as f32;
+        assert!(
+            max_a < 0.80,
+            "frozen bridge seam produced dark crease: max_a={max_a:.3}"
+        );
+        assert!(
+            rmse < 0.025,
+            "frozen bridge seam live vs committed drift: rmse={rmse:.4}"
+        );
+
+        // 2) Stroke terminating mid-bend on a short hairpin reversal (< bridge plume step at w=34).
+        let mut short_bend = Vec::new();
+        let mut ts2 = 0u32;
+        for i in 0..20 {
+            short_bend.push(StrokePoint::from_hardware(
+                i as f32 * 5.0,
+                0.0,
+                0.80,
+                None,
+                None,
+                ts2,
+            ));
+            ts2 += 4;
+        }
+        // Short 9u tight reversal immediately before pen lift.
+        for &(x, y) in &[(99.0_f32, 3.0_f32), (96.0, 6.0), (92.0, 7.0)] {
+            short_bend.push(StrokePoint::from_hardware(x, y, 0.80, None, None, ts2));
+            ts2 += 4;
+        }
+        let (live_end, comm_end, _) = run_live_and_committed_airbrush(34.0, &short_bend);
+        let tip_rect = Rect::from_min_max(Pos2::new(82.0, -10.0), Pos2::new(112.0, 22.0));
+        let tip_live = rasterize_airbrush_alpha(&live_end, 0.34, tip_rect, 60, 60);
+        let tip_comm = rasterize_airbrush_alpha(&comm_end, 0.34, tip_rect, 60, 60);
+        assert!(
+            tip_live.iter().any(|&a| a > 0.15) && tip_comm.iter().any(|&a| a > 0.15),
+            "mid-bend termination must retain smooth coverage at the pen tip"
+        );
+        assert!(
+            tip_comm.iter().copied().fold(0.0_f32, f32::max) < 0.80,
+            "mid-bend closing plume must not over-darken the bend"
+        );
+    }
+
+    #[test]
+    fn airbrush_long_curved_path_past_reserve_stays_bounded_and_preserves_corners() {
+        use draft_core::geometry::ActiveStrokeGeometry;
+
+        // At w=8.0, base_step=1.2u -> ~1,800 stations are reached near 2,200u, so a 9,600u
+        // zigzag/curved path exercises AIRBRUSH_RESERVE_START coarsening and sharp turns past it.
+        let mut pts = Vec::new();
+        let mut ts = 0u32;
+        let mut x = 0.0_f32;
+        let mut y = 0.0_f32;
+        for leg in 0..48 {
+            let dir_y = if leg % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+            for _ in 0..25 {
+                x += 4.0;
+                y += dir_y * 6.0;
+                pts.push(StrokePoint::from_hardware(x, y, 0.80, None, None, ts));
+                ts += 4;
+            }
+        }
+        let end_pt = *pts.last().unwrap();
+
+        let mut stroke = Stroke {
+            id: 732,
+            tool: ToolKind::Airbrush,
+            color: [35, 105, 195, 255],
+            width: 8.0,
+            opacity: 0.34,
+            smoothing: 0.15,
+            stabilization: 0.05,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Airbrush),
+            brush_params: BrushParams::for_tool(ToolKind::Airbrush),
+            input_provenance: PressureProvenance::Hardware,
+            points: Vec::with_capacity(pts.len()),
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        let mut geom = ActiveStrokeGeometry::default();
+        let mut builder = ActiveStrokeMeshBuilder::default();
+        let mut prev_frozen: Vec<StrokeMeshVertex> = Vec::new();
+
+        for chunk in pts.chunks(6) {
+            stroke.points.extend_from_slice(chunk);
+            geom.push_sample(
+                &stroke.points,
+                stroke.stabilization,
+                stroke.smoothing,
+                &mut stroke.smoothed,
+            );
+            builder.update_active_stroke(&mut stroke, geom.committed_prefix_len(), 1.0);
+            assert!(stroke.render_cache.vertices.len() <= MAX_AIRBRUSH_VERTS);
+            if !prev_frozen.is_empty() && builder.frozen_vert_len >= prev_frozen.len() {
+                assert_eq!(
+                    &stroke.render_cache.vertices[..prev_frozen.len()],
+                    prev_frozen.as_slice()
+                );
+            }
+            if builder.frozen_vert_len > prev_frozen.len() {
+                prev_frozen = stroke.render_cache.vertices[..builder.frozen_vert_len].to_vec();
+            }
+        }
+        assert!(
+            builder.frozen_airbrush_stations >= AIRBRUSH_RESERVE_START,
+            "stroke must enter reserve coarsening (>= {AIRBRUSH_RESERVE_START}), got {}",
+            builder.frozen_airbrush_stations
+        );
+        let live = stroke.render_cache.clone();
+        geom.finish(
+            &stroke.points,
+            stroke.stabilization,
+            stroke.smoothing,
+            &mut stroke.smoothed,
+        );
+        builder.finish_active_stroke(&mut stroke, 1.0);
+        let comm = stroke.render_cache;
+
+        for cache in [&live, &comm] {
+            assert!(cache.vertices.len() <= MAX_AIRBRUSH_VERTS);
+            assert!(cache
+                .vertices
+                .iter()
+                .all(|v| v.pos[0].is_finite() && v.pos[1].is_finite() && v.alpha.is_finite()));
+            assert!(cache
+                .indices
+                .iter()
+                .all(|&idx| (idx as usize) < cache.vertices.len()));
+            let b = cache.bounds.expect("bounds");
+            assert!(
+                b[2] >= end_pt.x - 4.0,
+                "pen tip must keep emitting past reserve: max_x={} vs end_x={}",
+                b[2],
+                end_pt.x
+            );
+            // Sharp zigzag peaks (y = 0 and y = 150) must remain preserved past reserve.
+            assert!(
+                b[3] >= 145.0,
+                "sharp corners past reserve must not be flattened: max_y={}",
+                b[3]
+            );
+        }
+    }
+
+    #[test]
+    fn airbrush_varying_pressure_across_frozen_chunks_stays_consistent() {
+        let count = 180usize;
+        let len = 1800.0_f32;
+        let pts: Vec<StrokePoint> = (0..count)
+            .map(|i| {
+                let t = i as f32 / (count - 1) as f32;
+                // Smooth low -> high -> low -> high pressure waves across frozen chunk seams.
+                let p = if t < 0.25 {
+                    0.20
+                } else if t < 0.55 {
+                    0.95
+                } else if t < 0.80 {
+                    0.22
+                } else {
+                    0.92
+                };
+                StrokePoint::from_hardware(t * len, 0.0, p, None, None, i as u32 * 4)
+            })
+            .collect();
+
+        let (live, comm, inc) = run_live_and_committed_airbrush(34.0, &pts);
+        assert!(inc > 15, "expected incremental updates, got {inc}");
+        assert!(live.vertices.len() <= MAX_AIRBRUSH_VERTS);
+        assert!(comm.vertices.len() <= MAX_AIRBRUSH_VERTS);
+
+        let low_rect = Rect::from_min_max(Pos2::new(120.0, -45.0), Pos2::new(340.0, 45.0));
+        let high_rect = Rect::from_min_max(Pos2::new(620.0, -45.0), Pos2::new(840.0, 45.0));
+        let low_live = rasterize_airbrush_alpha(&live, 0.34, low_rect, 120, 90);
+        let low_comm = rasterize_airbrush_alpha(&comm, 0.34, low_rect, 120, 90);
+        let high_live = rasterize_airbrush_alpha(&live, 0.34, high_rect, 120, 90);
+        let high_comm = rasterize_airbrush_alpha(&comm, 0.34, high_rect, 120, 90);
+
+        let low_mass: f32 = low_comm.iter().sum();
+        let high_mass: f32 = high_comm.iter().sum();
+        assert!(
+            high_mass > low_mass * 1.8,
+            "high pressure band must deposit visibly more coverage than low pressure: high={high_mass:.1}, low={low_mass:.1}"
+        );
+
+        for (label, a_l, a_c) in [
+            ("low", &low_live, &low_comm),
+            ("high", &high_live, &high_comm),
+        ] {
+            let rmse = (a_l
+                .iter()
+                .zip(a_c.iter())
+                .map(|(x, y)| {
+                    let d = (x - y) as f64;
+                    d * d
+                })
+                .sum::<f64>()
+                / a_l.len() as f64)
+                .sqrt() as f32;
+            assert!(
+                rmse < 0.025,
+                "{label}-pressure band live vs committed mismatch: rmse={rmse:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn airbrush_long_scribbles_reversals_and_cap_boundaries_never_produce_spikes() {
+        use draft_core::geometry::ActiveStrokeGeometry;
+
+        let check_no_spikes = |label: &str,
+                               cache: &StrokeRenderCache,
+                               spine: &[StrokePoint],
+                               width: f32| {
+            assert!(cache.valid, "{label}: cache must be valid");
+            assert!(
+                cache.vertices.len() <= MAX_AIRBRUSH_VERTS,
+                "{label}: vertex ceiling exceeded ({})",
+                cache.vertices.len()
+            );
+            let max_r = width * 0.60 * 1.42 * 1.25 + 6.0;
+            // Tight geometric ceiling on any single triangle edge: prevents 100-300px spikes,
+            // cross-canvas chords, and detached cap fans while permitting bounded reserve steps.
+            let max_allowed_edge = (max_r * 2.6).max(40.0);
+            let mut max_edge = 0.0_f32;
+            let mut worst = (Pos2::ZERO, Pos2::ZERO, Pos2::ZERO);
+            for tri in cache.indices.chunks_exact(3) {
+                let p0 = Pos2::from(cache.vertices[tri[0] as usize].pos);
+                let p1 = Pos2::from(cache.vertices[tri[1] as usize].pos);
+                let p2 = Pos2::from(cache.vertices[tri[2] as usize].pos);
+                assert!(
+                    p0.x.is_finite()
+                        && p0.y.is_finite()
+                        && p1.x.is_finite()
+                        && p1.y.is_finite()
+                        && p2.x.is_finite()
+                        && p2.y.is_finite(),
+                    "{label}: non-finite vertex position"
+                );
+                let e = p0.distance(p1).max(p1.distance(p2)).max(p2.distance(p0));
+                if e > max_edge {
+                    max_edge = e;
+                    worst = (p0, p1, p2);
+                }
+            }
+            assert!(
+                max_edge <= max_allowed_edge,
+                "{label}: spike triangle detected! max_edge={max_edge:.1} > limit={max_allowed_edge:.1} worst=({:.1},{:.1})->({:.1},{:.1})->({:.1},{:.1})",
+                worst.0.x, worst.0.y, worst.1.x, worst.1.y, worst.2.x, worst.2.y
+            );
+
+            // Verify every sampled vertex stays within the brush envelope around the spine.
+            let step = (cache.vertices.len() / 1200).max(1);
+            let mut max_pt_dist = 0.0_f32;
+            for v in cache.vertices.iter().step_by(step) {
+                let p = Pos2::from(v.pos);
+                let mut best_sq = f32::INFINITY;
+                for w in spine.windows(2) {
+                    let a = w[0].pos();
+                    let b = w[1].pos();
+                    let ab = b - a;
+                    let len_sq = ab.length_sq();
+                    let t = if len_sq > 1e-6 {
+                        ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    best_sq = best_sq.min(p.distance_sq(a + ab * t));
+                }
+                max_pt_dist = max_pt_dist.max(best_sq.sqrt());
+            }
+            assert!(
+                max_pt_dist <= max_r,
+                "{label}: vertex protruded outside stroke envelope: dist={max_pt_dist:.1} > {max_r:.1}"
+            );
+        };
+
+        // 1) Long continuous back-and-forth scribbling (crosses reserve tiers & MAX_AIRBRUSH_RIBBON_STATIONS).
+        let mut scribble = Vec::new();
+        let mut ts = 0u32;
+        for sweep in 0..70 {
+            let y0 = sweep as f32 * 8.0;
+            let y1 = y0 + 8.0;
+            let dir = if sweep % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+            let x_start = if dir > 0.0 { 0.0_f32 } else { 320.0_f32 };
+            for k in 0..32 {
+                let t = k as f32 / 32.0;
+                let x = x_start + dir * t * 320.0;
+                let y = y0 + (y1 - y0) * t + (t * PI).sin() * 14.0 * dir;
+                let p = 0.45 + 0.45 * (t * PI).sin();
+                scribble.push(StrokePoint::from_hardware(
+                    x,
+                    y,
+                    p,
+                    Some(35.0),
+                    Some(25.0),
+                    ts,
+                ));
+                ts += 4;
+            }
+        }
+
+        // 2) Vertex-exhausting tight hairpins followed by wide sweeps past MAX_AIRBRUSH_VERTS.
+        let mut vert_exhaust = Vec::new();
+        let mut ts2 = 0u32;
+        for cycle in 0..140 {
+            let by = cycle as f32 * 14.0;
+            for &(x, y) in &[
+                (0.0_f32, by),
+                (35.0, by + 1.0),
+                (70.0, by),
+                (68.0, by + 4.0),
+                (35.0, by + 5.0),
+                (2.0, by + 7.0),
+            ] {
+                vert_exhaust.push(StrokePoint::from_hardware(x, y, 0.82, None, None, ts2));
+                ts2 += 4;
+            }
+        }
+        for k in 0..80 {
+            let ang = k as f32 * 0.25;
+            let x = 200.0 + 180.0 * ang.cos();
+            let y = 2000.0 + 180.0 * ang.sin() + k as f32 * 8.0;
+            vert_exhaust.push(StrokePoint::from_hardware(x, y, 0.82, None, None, ts2));
+            ts2 += 4;
+        }
+
+        // 3) Fast irregular jumps + sharp 180-degree reversals + strong tilt + zero smoothing.
+        let mut raw_reversals = Vec::new();
+        let mut ts3 = 0u32;
+        for cycle in 0..18 {
+            let by = cycle as f32 * 24.0;
+            for &(x, y, tx, ty) in &[
+                (0.0_f32, by, 0.0_f32, 0.0_f32),
+                (45.0, by, 40.0, 20.0),
+                (140.0, by + 2.0, 55.0, -25.0),
+                (141.0, by + 2.5, -50.0, 35.0),
+                (30.0, by + 5.0, -60.0, -10.0),
+                (2.0, by + 7.0, 0.0, 60.0),
+                (130.0, by + 15.0, 45.0, 45.0),
+            ] {
+                raw_reversals.push(StrokePoint::from_hardware(
+                    x,
+                    y,
+                    0.85,
+                    Some(tx),
+                    Some(ty),
+                    ts3,
+                ));
+                ts3 += 4;
+            }
+        }
+
+        for (case_name, pts, width, smoothing, zoom) in [
+            ("scribble_w8", &scribble, 8.0_f32, 0.2_f32, 1.0_f32),
+            ("scribble_w14", &scribble, 14.0, 0.2, 1.0),
+            ("scribble_w34", &scribble, 34.0, 0.2, 1.0),
+            ("vert_exhaust_w34", &vert_exhaust, 34.0, 0.2, 1.0),
+            ("raw_reversals_w34_z3", &raw_reversals, 34.0, 0.0, 3.2),
+        ] {
+            let mut stroke = Stroke {
+                id: 901,
+                tool: ToolKind::Airbrush,
+                color: [35, 105, 195, 255],
+                width,
+                opacity: 0.34,
+                smoothing,
+                stabilization: if smoothing > 0.0 { 0.08 } else { 0.0 },
+                pressure_mapping: PressureMapping::for_tool(ToolKind::Airbrush),
+                brush_params: BrushParams::for_tool(ToolKind::Airbrush),
+                input_provenance: PressureProvenance::Hardware,
+                points: Vec::with_capacity(pts.len()),
+                smoothed: Vec::new(),
+                render_cache: StrokeRenderCache::default(),
+            };
+            let mut geom = ActiveStrokeGeometry::default();
+            let mut builder = ActiveStrokeMeshBuilder::default();
+            let max_r = width * 0.60 * 1.42 * 1.25 + 6.0;
+            let live_edge_limit = (max_r * 2.6).max(40.0);
+
+            for (frame_idx, chunk) in pts.chunks(4).enumerate() {
+                stroke.points.extend_from_slice(chunk);
+                geom.push_sample(
+                    &stroke.points,
+                    stroke.stabilization,
+                    stroke.smoothing,
+                    &mut stroke.smoothed,
+                );
+                builder.update_active_stroke(&mut stroke, geom.committed_prefix_len(), zoom);
+                assert!(stroke.render_cache.vertices.len() <= MAX_AIRBRUSH_VERTS);
+                for tri in stroke.render_cache.indices.chunks_exact(3) {
+                    let p0 = Pos2::from(stroke.render_cache.vertices[tri[0] as usize].pos);
+                    let p1 = Pos2::from(stroke.render_cache.vertices[tri[1] as usize].pos);
+                    let p2 = Pos2::from(stroke.render_cache.vertices[tri[2] as usize].pos);
+                    let e = p0.distance(p1).max(p1.distance(p2)).max(p2.distance(p0));
+                    assert!(
+                        e <= live_edge_limit,
+                        "{case_name} live frame {frame_idx}: spike triangle edge={e:.1} > limit={live_edge_limit:.1} (verts={}, stations={})",
+                        stroke.render_cache.vertices.len(),
+                        builder.frozen_airbrush_stations
+                    );
+                }
+            }
+            check_no_spikes(
+                &format!("{case_name}_live"),
+                &stroke.render_cache,
+                &stroke.smoothed,
+                width,
+            );
+            geom.finish(
+                &stroke.points,
+                stroke.stabilization,
+                stroke.smoothing,
+                &mut stroke.smoothed,
+            );
+            builder.finish_active_stroke(&mut stroke, zoom);
+            check_no_spikes(
+                &format!("{case_name}_committed"),
+                &stroke.render_cache,
+                &stroke.smoothed,
+                width,
+            );
         }
     }
 }
