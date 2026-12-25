@@ -19,6 +19,7 @@ use eframe::glow::{self, HasContext};
 use egui::{PaintCallback, Pos2, Rect};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
 /// Compact 32-byte GPU vertex for cached world-space strokes (zero padding).
@@ -46,6 +47,11 @@ pub struct GpuStrokeEntry {
     pub bounds: Rect,
     pub first_index: u32,
     pub index_count: u32,
+    /// Unmultiplied sRGB `[r, g, b]` + combined stroke/layer opacity byte (`[0..=255]`).
+    pub color_rgba: [u8; 4],
+    /// Whether this stroke requires per-stroke isolated compositing to avoid intra-stroke
+    /// opacity accumulation across self-overlapping ribbon/cap triangles.
+    pub isolated: bool,
     /// Temporarily hidden during an active live-eraser session (O(1) tombstoning without VBO rebuild).
     pub hidden: bool,
 }
@@ -85,15 +91,112 @@ struct DrawRange {
     index_count: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct IsolatedDraw {
+    range: DrawRange,
+    bounds: Rect,
+    color_rgba: [u8; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DrawOp {
+    Batch(DrawRange),
+    Isolated(IsolatedDraw),
+}
+
+/// Returns `true` when a stroke must composite into an isolated coverage mask before blending
+/// onto the destination framebuffer so overlapping triangles inside that single stroke never
+/// accumulate opacity (Issue #8).
+///
+/// Scoped strictly to `ToolKind::Pen` whenever effective opacity is below 100% (reduced stroke
+/// opacity, translucent layer opacity, or pressure-modulated opacity). Opaque Pen strokes keep
+/// the zero-overhead batched fast path, and Marker/Airbrush/Pencil keep intentional buildup.
+#[inline]
+pub(crate) fn needs_isolated_stroke_compositing(
+    tool: ToolKind,
+    stroke_opacity: f32,
+    layer_opacity: f32,
+    opacity_pressure_enabled: bool,
+) -> bool {
+    if tool != ToolKind::Pen {
+        return false;
+    }
+    let combined_op = (stroke_opacity * layer_opacity).clamp(0.0, 1.0);
+    combined_op < 0.999 || opacity_pressure_enabled
+}
+
+/// Compute a stroke's tight physical-pixel scissor rect `[x, y_gl, w, h]` inside a `[0..vp_w, 0..vp_h]`
+/// OpenGL bottom-left framebuffer, padded by 4 physical pixels to cover the analytical AA fringe.
+/// Returns `None` when the stroke lies completely outside the viewport.
+fn stroke_scissor_rect_px(
+    world_bounds: Rect,
+    camera: Camera,
+    vp_center: Pos2,
+    vp_origin_x: f32,
+    vp_origin_y: f32,
+    vp_w: i32,
+    vp_h: i32,
+    ppp: f32,
+) -> Option<[i32; 4]> {
+    if vp_w <= 0 || vp_h <= 0 {
+        return None;
+    }
+    if !world_bounds.is_finite()
+        || world_bounds.min.x > world_bounds.max.x
+        || world_bounds.min.y > world_bounds.max.y
+    {
+        return Some([0, 0, vp_w, vp_h]);
+    }
+    let pad_px = 4;
+    let smin_x = vp_center.x + (world_bounds.min.x - camera.center[0]) * camera.zoom;
+    let smin_y = vp_center.y + (world_bounds.min.y - camera.center[1]) * camera.zoom;
+    let smax_x = vp_center.x + (world_bounds.max.x - camera.center[0]) * camera.zoom;
+    let smax_y = vp_center.y + (world_bounds.max.y - camera.center[1]) * camera.zoom;
+
+    let local_x0 = (smin_x - vp_origin_x) * ppp;
+    let local_x1 = (smax_x - vp_origin_x) * ppp;
+    let local_y_top = (smin_y - vp_origin_y) * ppp;
+    let local_y_bot = (smax_y - vp_origin_y) * ppp;
+
+    let x0 = (local_x0.floor() as i32 - pad_px).clamp(0, vp_w);
+    let x1 = (local_x1.ceil() as i32 + pad_px).clamp(0, vp_w);
+    let y0 = ((vp_h as f32 - local_y_bot).floor() as i32 - pad_px).clamp(0, vp_h);
+    let y1 = ((vp_h as f32 - local_y_top).ceil() as i32 + pad_px).clamp(0, vp_h);
+
+    let sw = x1 - x0;
+    let sh = y1 - y0;
+    if sw <= 0 || sh <= 0 {
+        return None;
+    }
+    Some([x0, y0, sw, sh])
+}
+
+/// Intersect two OpenGL `[x, y, w, h]` scissor rects. Returns `None` if empty.
+#[inline]
+fn intersect_scissor(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w <= 0 || h <= 0 {
+        None
+    } else {
+        Some([x0, y0, w, h])
+    }
+}
+
 /// Append a batch of GPU-mesh strokes into the per-frame dynamic staging buffers and return
-/// the `DrawRange` covering only this batch's indices.
-fn append_dynamic_strokes<S: AsRef<Stroke>>(
+/// ordered `DrawOp`s (coalesced normal batches interleaved with isolated translucent Pen draws).
+fn append_dynamic_strokes_ops<S: AsRef<Stroke>>(
     verts: &mut Vec<GpuStrokeVertex>,
     indices: &mut Vec<u32>,
     strokes: &[S],
     layer_opacity: f32,
-) -> Option<DrawRange> {
-    let first_index = indices.len() as u32;
+) -> (Vec<DrawOp>, usize) {
+    let mut ops: Vec<DrawOp> = Vec::new();
+    let mut total_indices = 0usize;
     for stroke in strokes {
         let stroke = stroke.as_ref();
         if !is_gpu_mesh_stroke(stroke.tool)
@@ -104,6 +207,7 @@ fn append_dynamic_strokes<S: AsRef<Stroke>>(
             continue;
         }
         let base_vertex = verts.len() as u32;
+        let first_index = indices.len() as u32;
         let combined_op = ((stroke.opacity * layer_opacity).clamp(0.0, 1.0) * 255.0).round() as u8;
         let color_rgba = [
             stroke.color[0],
@@ -126,34 +230,93 @@ fn append_dynamic_strokes<S: AsRef<Stroke>>(
         for &idx in &stroke.render_cache.indices {
             indices.push(base_vertex + idx);
         }
+        let index_count = stroke.render_cache.indices.len() as u32;
+        total_indices += index_count as usize;
+        let range = DrawRange {
+            first_index,
+            index_count,
+        };
+        let isolated = needs_isolated_stroke_compositing(
+            stroke.tool,
+            stroke.opacity,
+            layer_opacity,
+            stroke.pressure_mapping.opacity_enabled,
+        );
+        if isolated {
+            let bounds = stroke
+                .render_cache
+                .bounds
+                .map(|b| Rect::from_min_max(Pos2::new(b[0], b[1]), Pos2::new(b[2], b[3])))
+                .unwrap_or(Rect::NOTHING);
+            ops.push(DrawOp::Isolated(IsolatedDraw {
+                range,
+                bounds,
+                color_rgba,
+            }));
+        } else if let Some(DrawOp::Batch(last)) = ops.last_mut() {
+            if last.first_index + last.index_count == range.first_index {
+                last.index_count += range.index_count;
+            } else {
+                ops.push(DrawOp::Batch(range));
+            }
+        } else {
+            ops.push(DrawOp::Batch(range));
+        }
     }
-    let index_count = (indices.len() as u32).saturating_sub(first_index);
-    if index_count == 0 {
-        return None;
+    (ops, total_indices)
+}
+
+/// Append a batch of GPU-mesh strokes into the per-frame dynamic staging buffers and return
+/// the contiguous `DrawRange` covering this batch's indices.
+#[cfg(test)]
+fn append_dynamic_strokes<S: AsRef<Stroke>>(
+    verts: &mut Vec<GpuStrokeVertex>,
+    indices: &mut Vec<u32>,
+    strokes: &[S],
+    layer_opacity: f32,
+) -> Option<DrawRange> {
+    let first_index = indices.len() as u32;
+    let (_, total_indices) = append_dynamic_strokes_ops(verts, indices, strokes, layer_opacity);
+    if total_indices == 0 {
+        None
+    } else {
+        Some(DrawRange {
+            first_index,
+            index_count: total_indices as u32,
+        })
     }
-    Some(DrawRange {
-        first_index,
-        index_count,
-    })
 }
 
 /// Retained OpenGL stroke batch renderer shared via `Arc<Mutex<GpuCanvasRenderer>>`.
 pub struct GpuCanvasRenderer {
     program: glow::Program,
+    composite_program: glow::Program,
     vao_static: glow::VertexArray,
     vbo_static: glow::Buffer,
     ebo_static: glow::Buffer,
     vao_dynamic: glow::VertexArray,
     vbo_dynamic: glow::Buffer,
     ebo_dynamic: glow::Buffer,
+    vao_composite: glow::VertexArray,
 
-    // Cached uniform locations
+    // Lazy reusable offscreen coverage target for isolated Pen strokes (zero per-frame alloc)
+    scratch_fbo: Option<glow::Framebuffer>,
+    scratch_tex: Option<glow::Texture>,
+    scratch_size: [i32; 2],
+
+    // Cached uniform locations (stroke shader)
     u_cam_center: Option<glow::UniformLocation>,
     u_zoom: Option<glow::UniformLocation>,
     u_viewport_center: Option<glow::UniformLocation>,
     u_vp_origin: Option<glow::UniformLocation>,
     u_vp_size: Option<glow::UniformLocation>,
     u_ppp: Option<glow::UniformLocation>,
+    u_coverage_only: Option<glow::UniformLocation>,
+
+    // Cached uniform locations (isolated coverage composite shader)
+    u_comp_mask: Option<glow::UniformLocation>,
+    u_comp_vp_origin_px: Option<glow::UniformLocation>,
+    u_comp_color: Option<glow::UniformLocation>,
 
     // Reusable CPU staging buffers (avoid per-upload heap churn)
     staging_verts: Vec<GpuStrokeVertex>,
@@ -214,6 +377,7 @@ uniform float u_ppp;
 
 out vec3 v_rgb;
 centroid out float v_stroke_op;
+centroid out float v_cov;
 centroid out float v_rel_alpha;
 out float v_is_aa;
 
@@ -248,6 +412,7 @@ void main() {{
 
     v_rgb = a_color.rgb;
     v_stroke_op = a_color.a * cov;
+    v_cov = cov;
     v_rel_alpha = a_vertex_alpha;
     v_is_aa = (a_aa_offset != 0.0) ? 1.0 : 0.0;
 }}
@@ -258,20 +423,28 @@ void main() {{
         r#"{header}
 in vec3 v_rgb;
 centroid in float v_stroke_op;
+centroid in float v_cov;
 centroid in float v_rel_alpha;
 in float v_is_aa;
+
+uniform float u_coverage_only;
 
 out vec4 f_color;
 
 void main() {{
     float rel = clamp(v_rel_alpha, 0.0, 1.0);
-    float op = clamp(v_stroke_op, 0.0, 1.0);
     // Gentle Hermite shaping on analytical AA fringe edges for silky perceptual transitions,
     // while keeping interior/airbrush linear gradients untouched.
     float smooth_rel = rel * rel * (3.0 - 2.0 * rel);
     float shaped = mix(rel, smooth_rel, 0.34 * clamp(v_is_aa, 0.0, 1.0));
-    float out_a = clamp(op * shaped, 0.0, op);
-    f_color = vec4(v_rgb * out_a, out_a);
+    if (u_coverage_only > 0.5) {{
+        float cov_a = clamp(clamp(v_cov, 0.0, 1.0) * shaped, 0.0, 1.0);
+        f_color = vec4(cov_a, cov_a, cov_a, cov_a);
+    }} else {{
+        float op = clamp(v_stroke_op, 0.0, 1.0);
+        float out_a = clamp(op * shaped, 0.0, op);
+        f_color = vec4(v_rgb * out_a, out_a);
+    }}
 }}
 "#
     );
@@ -300,6 +473,78 @@ void main() {{
             let log = gl.get_program_info_log(program);
             gl.delete_program(program);
             return Err(format!("program link error: {log}"));
+        }
+        Ok(program)
+    }
+}
+
+fn build_composite_program(gl: &glow::Context) -> Result<glow::Program, String> {
+    let is_es = gl.version().is_embedded;
+    let header = if is_es {
+        "#version 300 es\nprecision highp float;\n"
+    } else {
+        "#version 330 core\n"
+    };
+
+    let vert_src = format!(
+        r#"{header}
+const vec2 POS[4] = vec2[4](
+    vec2(-1.0, -1.0),
+    vec2( 1.0, -1.0),
+    vec2(-1.0,  1.0),
+    vec2( 1.0,  1.0)
+);
+
+void main() {{
+    gl_Position = vec4(POS[gl_VertexID], 0.0, 1.0);
+}}
+"#
+    );
+
+    let frag_src = format!(
+        r#"{header}
+uniform sampler2D u_mask;
+uniform ivec2 u_vp_origin_px;
+uniform vec4 u_color;
+
+out vec4 f_color;
+
+void main() {{
+    ivec2 coord = ivec2(gl_FragCoord.xy) - u_vp_origin_px;
+    float mask = texelFetch(u_mask, coord, 0).a;
+    if (mask <= 0.0) {{
+        discard;
+    }}
+    float out_a = clamp(mask * u_color.a, 0.0, 1.0);
+    f_color = vec4(u_color.rgb * out_a, out_a);
+}}
+"#
+    );
+
+    let vs = compile_shader(gl, glow::VERTEX_SHADER, &vert_src)?;
+    let fs = match compile_shader(gl, glow::FRAGMENT_SHADER, &frag_src) {
+        Ok(s) => s,
+        Err(e) => {
+            unsafe { gl.delete_shader(vs) };
+            return Err(e);
+        }
+    };
+
+    unsafe {
+        let program = gl
+            .create_program()
+            .map_err(|e| format!("create_program (composite) failed: {e}"))?;
+        gl.attach_shader(program, vs);
+        gl.attach_shader(program, fs);
+        gl.link_program(program);
+        gl.detach_shader(program, vs);
+        gl.detach_shader(program, fs);
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        if !gl.get_program_link_status(program) {
+            let log = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            return Err(format!("composite program link error: {log}"));
         }
         Ok(program)
     }
@@ -376,13 +621,14 @@ pub fn compute_scene_signature(doc: &Document, geometry_revision: u64) -> u64 {
     h.finish()
 }
 
-/// Pure, testable frustum-culling + contiguous draw-range coalescer over `entries`.
-/// Returns `(coalesced_ranges, rendered_strokes, culled_strokes, rendered_tris)`.
-pub fn cull_and_coalesce_ranges(
+/// Pure, testable frustum-culling + draw-operation planner over `entries`.
+/// Coalesces contiguous non-isolated strokes into single `DrawOp::Batch` calls while keeping
+/// isolated Pen strokes as distinct `DrawOp::Isolated` steps in exact z-order.
+fn cull_and_plan_draw_ops(
     entries: &[GpuStrokeEntry],
     world_view: Rect,
-) -> (Vec<(u32, u32)>, usize, usize, usize) {
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
+) -> (Vec<DrawOp>, usize, usize, usize) {
+    let mut ops: Vec<DrawOp> = Vec::new();
     let mut rendered_strokes = 0usize;
     let mut culled_strokes = 0usize;
     let mut rendered_tris = 0usize;
@@ -397,21 +643,59 @@ pub fn cull_and_coalesce_ranges(
         }
         rendered_strokes += 1;
         rendered_tris += (e.index_count / 3) as usize;
-        if let Some(last) = ranges.last_mut() {
-            if last.0 + last.1 == e.first_index {
-                last.1 += e.index_count;
-                continue;
+        let range = DrawRange {
+            first_index: e.first_index,
+            index_count: e.index_count,
+        };
+        if e.isolated {
+            ops.push(DrawOp::Isolated(IsolatedDraw {
+                range,
+                bounds: e.bounds,
+                color_rgba: e.color_rgba,
+            }));
+        } else if let Some(DrawOp::Batch(last)) = ops.last_mut() {
+            if last.first_index + last.index_count == range.first_index {
+                last.index_count += range.index_count;
+            } else {
+                ops.push(DrawOp::Batch(range));
             }
+        } else {
+            ops.push(DrawOp::Batch(range));
         }
-        ranges.push((e.first_index, e.index_count));
     }
+    (ops, rendered_strokes, culled_strokes, rendered_tris)
+}
+
+/// Pure, testable frustum-culling + contiguous draw-range coalescer over `entries`.
+/// Returns `(coalesced_ranges, rendered_strokes, culled_strokes, rendered_tris)`.
+#[cfg(test)]
+pub fn cull_and_coalesce_ranges(
+    entries: &[GpuStrokeEntry],
+    world_view: Rect,
+) -> (Vec<(u32, u32)>, usize, usize, usize) {
+    let (ops, rendered_strokes, culled_strokes, rendered_tris) =
+        cull_and_plan_draw_ops(entries, world_view);
+    let ranges = ops
+        .into_iter()
+        .map(|op| match op {
+            DrawOp::Batch(r) => (r.first_index, r.index_count),
+            DrawOp::Isolated(iso) => (iso.range.first_index, iso.range.index_count),
+        })
+        .collect();
     (ranges, rendered_strokes, culled_strokes, rendered_tris)
 }
 
 impl GpuCanvasRenderer {
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         let program = build_shader_program(gl)?;
-        let mut created_vaos: Vec<glow::VertexArray> = Vec::with_capacity(2);
+        let composite_program = match build_composite_program(gl) {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe { gl.delete_program(program) };
+                return Err(e);
+            }
+        };
+        let mut created_vaos: Vec<glow::VertexArray> = Vec::with_capacity(3);
         let mut created_bufs: Vec<glow::Buffer> = Vec::with_capacity(4);
         let cleanup = |vaos: &[glow::VertexArray], bufs: &[glow::Buffer]| unsafe {
             for &v in vaos {
@@ -421,6 +705,7 @@ impl GpuCanvasRenderer {
                 gl.delete_buffer(b);
             }
             gl.delete_program(program);
+            gl.delete_program(composite_program);
         };
 
         unsafe {
@@ -486,6 +771,17 @@ impl GpuCanvasRenderer {
                 }
             };
 
+            let vao_composite = match gl.create_vertex_array() {
+                Ok(v) => {
+                    created_vaos.push(v);
+                    v
+                }
+                Err(e) => {
+                    cleanup(&created_vaos, &created_bufs);
+                    return Err(format!("create_vertex_array (composite) failed: {e}"));
+                }
+            };
+
             configure_vao(gl, vao_static, vbo_static, ebo_static);
             configure_vao(gl, vao_dynamic, vbo_dynamic, ebo_dynamic);
 
@@ -495,24 +791,38 @@ impl GpuCanvasRenderer {
             let u_vp_origin = gl.get_uniform_location(program, "u_vp_origin");
             let u_vp_size = gl.get_uniform_location(program, "u_vp_size");
             let u_ppp = gl.get_uniform_location(program, "u_ppp");
+            let u_coverage_only = gl.get_uniform_location(program, "u_coverage_only");
+
+            let u_comp_mask = gl.get_uniform_location(composite_program, "u_mask");
+            let u_comp_vp_origin_px = gl.get_uniform_location(composite_program, "u_vp_origin_px");
+            let u_comp_color = gl.get_uniform_location(composite_program, "u_color");
 
             let renderer_name = gl.get_parameter_string(glow::RENDERER);
             let msaa_samples = gl.get_parameter_i32(glow::SAMPLES);
 
             Ok(Self {
                 program,
+                composite_program,
                 vao_static,
                 vbo_static,
                 ebo_static,
                 vao_dynamic,
                 vbo_dynamic,
                 ebo_dynamic,
+                vao_composite,
+                scratch_fbo: None,
+                scratch_tex: None,
+                scratch_size: [0, 0],
                 u_cam_center,
                 u_zoom,
                 u_viewport_center,
                 u_vp_origin,
                 u_vp_size,
                 u_ppp,
+                u_coverage_only,
+                u_comp_mask,
+                u_comp_vp_origin_px,
+                u_comp_color,
                 staging_verts: Vec::new(),
                 staging_indices: Vec::new(),
                 dynamic_verts: Vec::new(),
@@ -536,13 +846,125 @@ impl GpuCanvasRenderer {
         }
         self.destroyed = true;
         unsafe {
+            if let Some(fbo) = self.scratch_fbo.take() {
+                gl.delete_framebuffer(fbo);
+            }
+            if let Some(tex) = self.scratch_tex.take() {
+                gl.delete_texture(tex);
+            }
+            self.scratch_size = [0, 0];
             gl.delete_program(self.program);
+            gl.delete_program(self.composite_program);
             gl.delete_vertex_array(self.vao_static);
             gl.delete_buffer(self.vbo_static);
             gl.delete_buffer(self.ebo_static);
             gl.delete_vertex_array(self.vao_dynamic);
             gl.delete_buffer(self.vbo_dynamic);
             gl.delete_buffer(self.ebo_dynamic);
+            gl.delete_vertex_array(self.vao_composite);
+        }
+    }
+
+    /// Lazily create or resize the single reusable offscreen coverage FBO/texture.
+    fn ensure_scratch_fbo(&mut self, gl: &glow::Context, width: i32, height: i32) -> bool {
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        if self.scratch_fbo.is_some()
+            && self.scratch_tex.is_some()
+            && self.scratch_size == [width, height]
+        {
+            return true;
+        }
+        unsafe {
+            let prev_fbo =
+                NonZeroU32::new(gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32)
+                    .map(glow::NativeFramebuffer);
+
+            let tex = match self.scratch_tex {
+                Some(t) => t,
+                None => match gl.create_texture() {
+                    Ok(t) => {
+                        self.scratch_tex = Some(t);
+                        t
+                    }
+                    Err(_) => return false,
+                },
+            };
+            let fbo = match self.scratch_fbo {
+                Some(f) => f,
+                None => match gl.create_framebuffer() {
+                    Ok(f) => {
+                        self.scratch_fbo = Some(f);
+                        f
+                    }
+                    Err(_) => {
+                        if let Some(t) = self.scratch_tex.take() {
+                            gl.delete_texture(t);
+                        }
+                        return false;
+                    }
+                },
+            };
+
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                width,
+                height,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+            let complete =
+                gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, prev_fbo);
+
+            if !complete {
+                if let Some(f) = self.scratch_fbo.take() {
+                    gl.delete_framebuffer(f);
+                }
+                if let Some(t) = self.scratch_tex.take() {
+                    gl.delete_texture(t);
+                }
+                self.scratch_size = [0, 0];
+                return false;
+            }
+            self.scratch_size = [width, height];
+            true
         }
     }
 
@@ -628,11 +1050,19 @@ impl GpuCanvasRenderer {
                     .bounds
                     .map(|b| Rect::from_min_max(Pos2::new(b[0], b[1]), Pos2::new(b[2], b[3])))
                     .unwrap_or(Rect::NOTHING);
+                let isolated = needs_isolated_stroke_compositing(
+                    stroke.tool,
+                    stroke.opacity,
+                    layer.opacity,
+                    stroke.pressure_mapping.opacity_enabled,
+                );
                 batch.entries.push(GpuStrokeEntry {
                     stroke_idx,
                     bounds,
                     first_index,
                     index_count: cache.indices.len() as u32,
+                    color_rgba,
+                    isolated,
                     hidden: false,
                 });
             }
@@ -727,7 +1157,7 @@ impl GpuCanvasRenderer {
             egui::vec2(half_w * 2.0, half_h * 2.0),
         );
 
-        let ranges: Vec<DrawRange> = {
+        let ops: Vec<DrawOp> = {
             let mut guard = renderer.lock().ok()?;
             if guard.destroyed {
                 return None;
@@ -741,21 +1171,15 @@ impl GpuCanvasRenderer {
                 .entries
                 .partition_point(|e| e.stroke_idx < stroke_range.end);
             let slice = &batch.entries[start..end];
-            let (raw_ranges, rendered, culled, tris) = cull_and_coalesce_ranges(slice, world_view);
-            guard.stats.last_frame_draw_calls += raw_ranges.len();
+            let (planned_ops, rendered, culled, tris) = cull_and_plan_draw_ops(slice, world_view);
+            guard.stats.last_frame_draw_calls += planned_ops.len();
             guard.stats.last_frame_rendered_strokes += rendered;
             guard.stats.last_frame_culled_strokes += culled;
             guard.stats.last_frame_rendered_tris += tris;
-            raw_ranges
-                .into_iter()
-                .map(|(first_index, index_count)| DrawRange {
-                    first_index,
-                    index_count,
-                })
-                .collect()
+            planned_ops
         };
 
-        if ranges.is_empty() {
+        if ops.is_empty() {
             return None;
         }
 
@@ -763,8 +1187,8 @@ impl GpuCanvasRenderer {
         let vp_center = viewport.center();
         let cb = egui_glow::CallbackFn::new(move |info, painter| {
             let gl = painter.gl();
-            if let Ok(guard) = renderer_arc.lock() {
-                guard.draw_ranges(gl, info, camera, vp_center, true, &ranges);
+            if let Ok(mut guard) = renderer_arc.lock() {
+                guard.draw_ops(gl, &info, camera, vp_center, true, &ops);
             }
         });
 
@@ -820,7 +1244,7 @@ impl GpuCanvasRenderer {
         if strokes.is_empty() {
             return None;
         }
-        let range = {
+        let ops = {
             let mut guard = renderer.lock().ok()?;
             if guard.destroyed {
                 return None;
@@ -831,11 +1255,14 @@ impl GpuCanvasRenderer {
                 stats,
                 ..
             } = &mut *guard;
-            let range =
-                append_dynamic_strokes(dynamic_verts, dynamic_indices, strokes, layer_opacity)?;
-            stats.active_stroke_tris += (range.index_count as usize) / 3;
-            stats.last_frame_draw_calls += 1;
-            range
+            let (ops, total_indices) =
+                append_dynamic_strokes_ops(dynamic_verts, dynamic_indices, strokes, layer_opacity);
+            if ops.is_empty() {
+                return None;
+            }
+            stats.active_stroke_tris += total_indices / 3;
+            stats.last_frame_draw_calls += ops.len();
+            ops
         };
 
         let renderer_arc = Arc::clone(renderer);
@@ -847,7 +1274,7 @@ impl GpuCanvasRenderer {
                     return;
                 }
                 guard.ensure_dynamic_uploaded(gl);
-                guard.draw_ranges(gl, info, camera, vp_center, false, &[range]);
+                guard.draw_ops(gl, &info, camera, vp_center, false, &ops);
             }
         });
 
@@ -868,16 +1295,252 @@ impl GpuCanvasRenderer {
         Self::build_dynamic_strokes_callback(renderer, &[stroke], layer_opacity, camera, viewport)
     }
 
-    fn draw_ranges(
-        &self,
+    fn draw_ops(
+        &mut self,
         gl: &glow::Context,
-        info: egui::PaintCallbackInfo,
+        info: &egui::PaintCallbackInfo,
         camera: Camera,
         viewport_center: Pos2,
         use_static: bool,
-        ranges: &[DrawRange],
+        ops: &[DrawOp],
     ) {
-        if self.destroyed || ranges.is_empty() {
+        if self.destroyed || ops.is_empty() {
+            return;
+        }
+        // Fast path: no isolated Pen strokes in this callback -> zero FBO overhead and zero allocs.
+        if ops.iter().all(|op| matches!(op, DrawOp::Batch(_))) {
+            self.draw_batch_ops(gl, info, camera, viewport_center, use_static, ops);
+            return;
+        }
+
+        let mut i = 0;
+        while i < ops.len() {
+            match ops[i] {
+                DrawOp::Batch(_) => {
+                    let start = i;
+                    while i < ops.len() && matches!(ops[i], DrawOp::Batch(_)) {
+                        i += 1;
+                    }
+                    self.draw_batch_ops(
+                        gl,
+                        info,
+                        camera,
+                        viewport_center,
+                        use_static,
+                        &ops[start..i],
+                    );
+                }
+                DrawOp::Isolated(iso) => {
+                    self.draw_isolated_stroke(gl, info, camera, viewport_center, use_static, iso);
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    fn draw_isolated_stroke(
+        &mut self,
+        gl: &glow::Context,
+        info: &egui::PaintCallbackInfo,
+        camera: Camera,
+        viewport_center: Pos2,
+        use_static: bool,
+        iso: IsolatedDraw,
+    ) {
+        let vp_px = info.viewport_in_pixels();
+        if vp_px.width_px <= 0 || vp_px.height_px <= 0 {
+            return;
+        }
+        let ppp = info.pixels_per_point.max(0.5);
+        let vp_origin_x = vp_px.left_px as f32 / ppp;
+        let vp_origin_y = vp_px.top_px as f32 / ppp;
+
+        let Some(local_scissor) = stroke_scissor_rect_px(
+            iso.bounds,
+            camera,
+            viewport_center,
+            vp_origin_x,
+            vp_origin_y,
+            vp_px.width_px,
+            vp_px.height_px,
+            ppp,
+        ) else {
+            return;
+        };
+
+        if !self.ensure_scratch_fbo(gl, vp_px.width_px, vp_px.height_px) {
+            // Graceful fallback if offscreen FBO is unavailable on this GL driver.
+            let fallback = [DrawOp::Batch(iso.range)];
+            self.draw_batch_ops(gl, info, camera, viewport_center, use_static, &fallback);
+            return;
+        }
+
+        let Some(scratch_fbo) = self.scratch_fbo else {
+            return;
+        };
+        let Some(scratch_tex) = self.scratch_tex else {
+            return;
+        };
+
+        let vp_size_x = (vp_px.width_px as f32 / ppp).max(1.0);
+        let vp_size_y = (vp_px.height_px as f32 / ppp).max(1.0);
+        let max_indices = if use_static {
+            self.stats.static_index_count
+        } else {
+            self.dynamic_indices.len()
+        };
+        let end = (iso.range.first_index as usize).saturating_add(iso.range.index_count as usize);
+        if iso.range.index_count == 0 || end > max_indices {
+            return;
+        }
+
+        unsafe {
+            let prev_fbo =
+                NonZeroU32::new(gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32)
+                    .map(glow::NativeFramebuffer);
+            let prev_scissor_enabled = gl.is_enabled(glow::SCISSOR_TEST);
+            let mut prev_viewport = [0i32; 4];
+            let mut prev_scissor = [0i32; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut prev_viewport);
+            gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut prev_scissor);
+
+            // Pass 1: accumulate per-stroke coverage mask into scratch FBO using GL_MAX
+            // so overlapping ribbon/cap/join triangles never double-blend.
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(scratch_fbo));
+            gl.viewport(0, 0, vp_px.width_px, vp_px.height_px);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(
+                local_scissor[0],
+                local_scissor[1],
+                local_scissor[2],
+                local_scissor[3],
+            );
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::DEPTH_TEST);
+            gl.enable(glow::BLEND);
+            gl.blend_equation_separate(glow::MAX, glow::MAX);
+
+            gl.use_program(Some(self.program));
+            gl.uniform_2_f32(
+                self.u_cam_center.as_ref(),
+                camera.center[0],
+                camera.center[1],
+            );
+            gl.uniform_1_f32(self.u_zoom.as_ref(), camera.zoom);
+            gl.uniform_2_f32(
+                self.u_viewport_center.as_ref(),
+                viewport_center.x,
+                viewport_center.y,
+            );
+            gl.uniform_2_f32(self.u_vp_origin.as_ref(), vp_origin_x, vp_origin_y);
+            gl.uniform_2_f32(self.u_vp_size.as_ref(), vp_size_x, vp_size_y);
+            gl.uniform_1_f32(self.u_ppp.as_ref(), ppp);
+            gl.uniform_1_f32(self.u_coverage_only.as_ref(), 1.0);
+
+            let vao = if use_static {
+                self.vao_static
+            } else {
+                self.vao_dynamic
+            };
+            let ebo = if use_static {
+                self.ebo_static
+            } else {
+                self.ebo_dynamic
+            };
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+            let byte_offset = (iso.range.first_index as usize * std::mem::size_of::<u32>()) as i32;
+            gl.draw_elements(
+                glow::TRIANGLES,
+                iso.range.index_count as i32,
+                glow::UNSIGNED_INT,
+                byte_offset,
+            );
+
+            // Pass 2: composite the single stroke mask onto the destination framebuffer ONCE
+            // with standard premultiplied SRC_OVER blending at the stroke's effective opacity.
+            gl.bind_framebuffer(glow::FRAMEBUFFER, prev_fbo);
+            gl.viewport(
+                prev_viewport[0],
+                prev_viewport[1],
+                prev_viewport[2],
+                prev_viewport[3],
+            );
+
+            let dst_stroke_scissor = [
+                vp_px.left_px + local_scissor[0],
+                vp_px.from_bottom_px + local_scissor[1],
+                local_scissor[2],
+                local_scissor[3],
+            ];
+            let final_scissor = if prev_scissor_enabled {
+                intersect_scissor(prev_scissor, dst_stroke_scissor)
+            } else {
+                Some(dst_stroke_scissor)
+            };
+
+            gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
+            gl.blend_func_separate(
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE_MINUS_DST_ALPHA,
+                glow::ONE,
+            );
+
+            if let Some(sc) = final_scissor {
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(sc[0], sc[1], sc[2], sc[3]);
+
+                gl.use_program(Some(self.composite_program));
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(scratch_tex));
+                gl.uniform_1_i32(self.u_comp_mask.as_ref(), 0);
+                gl.uniform_2_i32(
+                    self.u_comp_vp_origin_px.as_ref(),
+                    vp_px.left_px,
+                    vp_px.from_bottom_px,
+                );
+                gl.uniform_4_f32(
+                    self.u_comp_color.as_ref(),
+                    iso.color_rgba[0] as f32 / 255.0,
+                    iso.color_rgba[1] as f32 / 255.0,
+                    iso.color_rgba[2] as f32 / 255.0,
+                    iso.color_rgba[3] as f32 / 255.0,
+                );
+                gl.bind_vertex_array(Some(self.vao_composite));
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+
+            // Restore prior GL state cleanly for subsequent egui_glow draws.
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+            gl.use_program(None);
+            gl.scissor(
+                prev_scissor[0],
+                prev_scissor[1],
+                prev_scissor[2],
+                prev_scissor[3],
+            );
+            if !prev_scissor_enabled {
+                gl.disable(glow::SCISSOR_TEST);
+            }
+        }
+    }
+
+    fn draw_batch_ops(
+        &self,
+        gl: &glow::Context,
+        info: &egui::PaintCallbackInfo,
+        camera: Camera,
+        viewport_center: Pos2,
+        use_static: bool,
+        ops: &[DrawOp],
+    ) {
+        if self.destroyed || ops.is_empty() {
             return;
         }
         let ppp = info.pixels_per_point.max(0.5);
@@ -914,6 +1577,7 @@ impl GpuCanvasRenderer {
             gl.uniform_2_f32(self.u_vp_origin.as_ref(), vp_origin_x, vp_origin_y);
             gl.uniform_2_f32(self.u_vp_size.as_ref(), vp_size_x, vp_size_y);
             gl.uniform_1_f32(self.u_ppp.as_ref(), ppp);
+            gl.uniform_1_f32(self.u_coverage_only.as_ref(), 0.0);
 
             let vao = if use_static {
                 self.vao_static
@@ -934,7 +1598,10 @@ impl GpuCanvasRenderer {
                 self.dynamic_indices.len()
             };
 
-            for r in ranges {
+            for op in ops {
+                let DrawOp::Batch(r) = *op else {
+                    continue;
+                };
                 let end = (r.first_index as usize).saturating_add(r.index_count as usize);
                 if r.index_count == 0 || end > max_indices {
                     continue;
@@ -1026,6 +1693,8 @@ mod tests {
                     bounds: Rect::from_min_size(Pos2::new(x, y), egui::vec2(90.0, 90.0)),
                     first_index: idx_cursor,
                     index_count,
+                    color_rgba: [34, 38, 44, 255],
+                    isolated: false,
                     hidden: false,
                 });
                 idx_cursor += index_count;
@@ -1081,6 +1750,8 @@ mod tests {
                 bounds: Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(20.0, 20.0)),
                 first_index: 0,
                 index_count: 30,
+                color_rgba: [34, 38, 44, 255],
+                isolated: false,
                 hidden: false,
             },
             GpuStrokeEntry {
@@ -1088,6 +1759,8 @@ mod tests {
                 bounds: Rect::from_min_size(Pos2::new(25.0, 0.0), egui::vec2(20.0, 20.0)),
                 first_index: 30,
                 index_count: 30,
+                color_rgba: [34, 38, 44, 255],
+                isolated: false,
                 hidden: true, // erased live!
             },
             GpuStrokeEntry {
@@ -1095,6 +1768,8 @@ mod tests {
                 bounds: Rect::from_min_size(Pos2::new(50.0, 0.0), egui::vec2(20.0, 20.0)),
                 first_index: 60,
                 index_count: 30,
+                color_rgba: [34, 38, 44, 255],
+                isolated: false,
                 hidden: false,
             },
             GpuStrokeEntry {
@@ -1102,6 +1777,8 @@ mod tests {
                 bounds: Rect::from_min_size(Pos2::new(75.0, 0.0), egui::vec2(20.0, 20.0)),
                 first_index: 90,
                 index_count: 30,
+                color_rgba: [34, 38, 44, 255],
+                isolated: false,
                 hidden: false,
             },
         ];
@@ -1217,5 +1894,423 @@ mod tests {
                 index_count: s2_indices as u32,
             }
         );
+    }
+
+    #[test]
+    fn pen_isolation_criteria_targets_translucent_pen_only() {
+        // Opaque Pen on an opaque layer without pressure opacity keeps the fast batched path.
+        assert!(!needs_isolated_stroke_compositing(
+            ToolKind::Pen,
+            1.0,
+            1.0,
+            false
+        ));
+        // Reduced Pen stroke opacity triggers isolated compositing.
+        assert!(needs_isolated_stroke_compositing(
+            ToolKind::Pen,
+            0.55,
+            1.0,
+            false
+        ));
+        // Opaque Pen on a translucent layer (e.g., Construction layer at 55%) triggers isolation.
+        assert!(needs_isolated_stroke_compositing(
+            ToolKind::Pen,
+            1.0,
+            0.55,
+            false
+        ));
+        // Pen with pressure-modulated opacity enabled triggers isolation even at 1.0 base opacity.
+        assert!(needs_isolated_stroke_compositing(
+            ToolKind::Pen,
+            1.0,
+            1.0,
+            true
+        ));
+        // Other brushes keep their existing direct-blending behavior.
+        for tool in [
+            ToolKind::Marker,
+            ToolKind::Airbrush,
+            ToolKind::Pencil,
+            ToolKind::FountainPen,
+            ToolKind::WirePen,
+        ] {
+            assert!(
+                !needs_isolated_stroke_compositing(tool, 0.4, 0.55, true),
+                "{tool:?} must not use Pen isolated compositing"
+            );
+        }
+    }
+
+    /// Exact software reference matching the GPU fragment shader (`u_coverage_only` + `GL_MAX`
+    /// Pass 1 followed by single `SRC_OVER` Pass 2) vs direct `SRC_OVER` (pre-fix behavior).
+    fn rasterize_stroke_mesh_alpha(
+        cache: &crate::model::StrokeRenderCache,
+        effective_op: f32,
+        w: usize,
+        h: usize,
+        origin_x: f32,
+        origin_y: f32,
+        isolated_max: bool,
+        dst_alpha: &mut [f32],
+    ) {
+        let mut mask = if isolated_max {
+            vec![0.0_f32; w * h]
+        } else {
+            Vec::new()
+        };
+        let edge = |ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32| -> f32 {
+            (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+        };
+
+        for tri in cache.indices.chunks_exact(3) {
+            let v0 = cache.vertices[tri[0] as usize];
+            let v1 = cache.vertices[tri[1] as usize];
+            let v2 = cache.vertices[tri[2] as usize];
+            let (x0, y0) = (v0.pos[0] - origin_x, v0.pos[1] - origin_y);
+            let (x1, y1) = (v1.pos[0] - origin_x, v1.pos[1] - origin_y);
+            let (x2, y2) = (v2.pos[0] - origin_x, v2.pos[1] - origin_y);
+            let area = edge(x0, y0, x1, y1, x2, y2);
+            if area.abs() < 1e-6 {
+                continue;
+            }
+            let min_x = x0.min(x1).min(x2).floor().max(0.0) as usize;
+            let max_x = x0.max(x1).max(x2).ceil().min((w - 1) as f32) as usize;
+            let min_y = y0.min(y1).min(y2).floor().max(0.0) as usize;
+            let max_y = y0.max(y1).max(y2).ceil().min((h - 1) as f32) as usize;
+            let inv_area = 1.0 / area;
+
+            for py_i in min_y..=max_y {
+                let py = py_i as f32 + 0.5;
+                for px_i in min_x..=max_x {
+                    let px = px_i as f32 + 0.5;
+                    let w0 = edge(x1, y1, x2, y2, px, py) * inv_area;
+                    let w1 = edge(x2, y2, x0, y0, px, py) * inv_area;
+                    let w2 = edge(x0, y0, x1, y1, px, py) * inv_area;
+                    if w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5 {
+                        let rel = (w0 * v0.alpha + w1 * v1.alpha + w2 * v2.alpha).clamp(0.0, 1.0);
+                        let idx = py_i * w + px_i;
+                        if isolated_max {
+                            mask[idx] = mask[idx].max(rel);
+                        } else {
+                            let src_a = (effective_op * rel).clamp(0.0, effective_op);
+                            dst_alpha[idx] = src_a + dst_alpha[idx] * (1.0 - src_a);
+                        }
+                    }
+                }
+            }
+        }
+
+        if isolated_max {
+            for (dst, &m) in dst_alpha.iter_mut().zip(mask.iter()) {
+                if m > 0.0 {
+                    let src_a = (m * effective_op).clamp(0.0, 1.0);
+                    *dst = src_a + *dst * (1.0 - src_a);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pen_isolated_compositing_prevents_intra_stroke_accumulation_and_preserves_multi_stroke_blend(
+    ) {
+        use crate::brush::refresh_stroke_cache;
+        use crate::model::{
+            BrushParams, PressureMapping, PressureProvenance, StrokePoint, StrokeRenderCache,
+        };
+
+        // 1) Single self-intersecting Pen stroke (figure-8 loop + jittered start cap reversal)
+        //    at 55% effective opacity (reproducing Issue #8).
+        let mut pts = vec![
+            StrokePoint::from_mouse(-40.0, 0.0, 0),
+            StrokePoint::from_mouse(-38.0, 2.0, 4),
+            StrokePoint::from_mouse(-41.0, -1.0, 8),
+        ];
+        for i in 0..=48 {
+            let t = (i as f32 / 48.0) * std::f32::consts::TAU;
+            let x = 36.0 * t.sin();
+            let y = 26.0 * (2.0 * t).sin();
+            pts.push(StrokePoint::from_mouse(x, y, 16 + i as u32 * 8));
+        }
+        let mut pen_loop = Stroke {
+            id: 101,
+            tool: ToolKind::Pen,
+            color: [224, 90, 71, 255],
+            width: 16.0,
+            opacity: 0.55,
+            smoothing: 0.2,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+            brush_params: BrushParams::for_tool(ToolKind::Pen),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: pts,
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut pen_loop);
+        assert!(needs_isolated_stroke_compositing(
+            pen_loop.tool,
+            pen_loop.opacity,
+            1.0,
+            pen_loop.pressure_mapping.opacity_enabled
+        ));
+
+        let (w, h) = (128, 128);
+        let (ox, oy) = (-64.0, -64.0);
+
+        // Pre-fix reproduction: direct SRC_OVER accumulates overlapping triangles (> 0.79 at crossing).
+        let mut direct_buf = vec![0.0_f32; w * h];
+        rasterize_stroke_mesh_alpha(
+            &pen_loop.render_cache,
+            0.55,
+            w,
+            h,
+            ox,
+            oy,
+            false,
+            &mut direct_buf,
+        );
+        let direct_max = direct_buf.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            direct_max > 0.78,
+            "reproduction check: direct SRC_OVER must darken self-overlap past 0.78, got {direct_max}"
+        );
+
+        // Post-fix: isolated GL_MAX coverage + single SRC_OVER composite keeps every pixel <= 0.55.
+        let mut isolated_buf = vec![0.0_f32; w * h];
+        rasterize_stroke_mesh_alpha(
+            &pen_loop.render_cache,
+            0.55,
+            w,
+            h,
+            ox,
+            oy,
+            true,
+            &mut isolated_buf,
+        );
+        let isolated_max = isolated_buf.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            (isolated_max - 0.55).abs() < 1e-3,
+            "single Pen stroke must never accumulate past 0.55, got {isolated_max}"
+        );
+
+        // 2) Two separate translucent Pen strokes crossing each other still blend at their intersection.
+        let mut s_a = Stroke {
+            id: 102,
+            tool: ToolKind::Pen,
+            color: [224, 90, 71, 255],
+            width: 14.0,
+            opacity: 0.55,
+            smoothing: 0.2,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+            brush_params: BrushParams::for_tool(ToolKind::Pen),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: vec![
+                StrokePoint::from_mouse(-40.0, 0.0, 0),
+                StrokePoint::from_mouse(40.0, 0.0, 16),
+            ],
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        let mut s_b = Stroke {
+            id: 103,
+            points: vec![
+                StrokePoint::from_mouse(0.0, -40.0, 0),
+                StrokePoint::from_mouse(0.0, 40.0, 16),
+            ],
+            ..s_a.clone()
+        };
+        refresh_stroke_cache(&mut s_a);
+        refresh_stroke_cache(&mut s_b);
+
+        let mut two_strokes_buf = vec![0.0_f32; w * h];
+        rasterize_stroke_mesh_alpha(
+            &s_a.render_cache,
+            0.55,
+            w,
+            h,
+            ox,
+            oy,
+            true,
+            &mut two_strokes_buf,
+        );
+        rasterize_stroke_mesh_alpha(
+            &s_b.render_cache,
+            0.55,
+            w,
+            h,
+            ox,
+            oy,
+            true,
+            &mut two_strokes_buf,
+        );
+        let center_a = two_strokes_buf[64 * w + 64];
+        let expected_two = 0.55 + 0.55 * (1.0 - 0.55); // 0.7975
+        assert!(
+            (center_a - expected_two).abs() < 1e-3,
+            "separate translucent Pen strokes should blend at crossing (~{expected_two}), got {center_a}"
+        );
+        let arm_a = two_strokes_buf[64 * w + 38];
+        assert!(
+            (arm_a - 0.55).abs() < 1e-3,
+            "non-crossing arm must stay at 0.55, got {arm_a}"
+        );
+    }
+
+    #[test]
+    fn pen_live_and_committed_strokes_use_matching_isolated_draw_ops_in_z_order() {
+        use crate::brush::{refresh_stroke_cache, ActiveStrokeMeshBuilder};
+        use crate::model::{
+            BrushParams, PressureMapping, PressureProvenance, StrokePoint, StrokeRenderCache,
+        };
+
+        // Build a translucent Pen stroke incrementally via ActiveStrokeMeshBuilder (live path),
+        // then finish it (committed path) and verify both produce matching isolated DrawOps.
+        let mut live_stroke = Stroke {
+            id: 201,
+            tool: ToolKind::Pen,
+            color: [224, 90, 71, 255],
+            width: 14.0,
+            opacity: 1.0, // opaque Pen on a 55% layer (Issue #8 Construction layer scenario)
+            smoothing: 0.2,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+            brush_params: BrushParams::for_tool(ToolKind::Pen),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: Vec::new(),
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        let mut builder = ActiveStrokeMeshBuilder::default();
+        for i in 0..=24 {
+            let t = (i as f32 / 24.0) * std::f32::consts::TAU;
+            let pt = StrokePoint::from_mouse(30.0 * t.sin(), 20.0 * (2.0 * t).sin(), i * 8);
+            live_stroke.points.push(pt);
+            live_stroke.smoothed.push(pt);
+            builder.update_active_stroke(&mut live_stroke, 0, 1.0);
+        }
+
+        let mut dyn_verts = Vec::new();
+        let mut dyn_indices = Vec::new();
+        let (live_ops, live_idx_total) =
+            append_dynamic_strokes_ops(&mut dyn_verts, &mut dyn_indices, &[&live_stroke], 0.55);
+        assert_eq!(live_ops.len(), 1);
+        let live_iso = match live_ops[0] {
+            DrawOp::Isolated(iso) => iso,
+            DrawOp::Batch(_) => panic!("live Pen on 55% layer must emit DrawOp::Isolated"),
+        };
+        assert_eq!(live_iso.color_rgba, [224, 90, 71, 140]);
+        assert_eq!(live_iso.range.index_count as usize, live_idx_total);
+        assert!(live_iso.bounds.is_positive());
+
+        // Commit stroke and verify static planning produces matching DrawOp::Isolated,
+        // while keeping interleaved opaque Pen & Marker strokes batched in exact z-order.
+        let mut committed = live_stroke.clone();
+        builder.finish_active_stroke(&mut committed, 1.0);
+        let mut opaque_pen = Stroke {
+            id: 202,
+            opacity: 1.0,
+            points: vec![
+                StrokePoint::from_mouse(-50.0, -50.0, 0),
+                StrokePoint::from_mouse(50.0, -50.0, 16),
+            ],
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+            ..committed.clone()
+        };
+        refresh_stroke_cache(&mut opaque_pen);
+        let mut marker = Stroke {
+            id: 203,
+            tool: ToolKind::Marker,
+            opacity: 0.38,
+            points: vec![
+                StrokePoint::from_mouse(-50.0, 50.0, 0),
+                StrokePoint::from_mouse(50.0, 50.0, 16),
+            ],
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+            ..opaque_pen.clone()
+        };
+        refresh_stroke_cache(&mut marker);
+
+        let entries = vec![
+            GpuStrokeEntry {
+                stroke_idx: 0,
+                bounds: Rect::from_min_max(Pos2::new(-60.0, -60.0), Pos2::new(60.0, -40.0)),
+                first_index: 0,
+                index_count: opaque_pen.render_cache.indices.len() as u32,
+                color_rgba: [224, 90, 71, 255],
+                isolated: needs_isolated_stroke_compositing(ToolKind::Pen, 1.0, 1.0, false),
+                hidden: false,
+            },
+            GpuStrokeEntry {
+                stroke_idx: 1,
+                bounds: committed
+                    .render_cache
+                    .bounds
+                    .map(|b| Rect::from_min_max(Pos2::new(b[0], b[1]), Pos2::new(b[2], b[3])))
+                    .unwrap(),
+                first_index: opaque_pen.render_cache.indices.len() as u32,
+                index_count: committed.render_cache.indices.len() as u32,
+                color_rgba: [224, 90, 71, 140],
+                isolated: needs_isolated_stroke_compositing(ToolKind::Pen, 1.0, 0.55, false),
+                hidden: false,
+            },
+            GpuStrokeEntry {
+                stroke_idx: 2,
+                bounds: Rect::from_min_max(Pos2::new(-60.0, 40.0), Pos2::new(60.0, 60.0)),
+                first_index: (opaque_pen.render_cache.indices.len()
+                    + committed.render_cache.indices.len()) as u32,
+                index_count: marker.render_cache.indices.len() as u32,
+                color_rgba: [224, 90, 71, 97],
+                isolated: needs_isolated_stroke_compositing(ToolKind::Marker, 0.38, 1.0, false),
+                hidden: false,
+            },
+        ];
+
+        let view = Rect::from_center_size(Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let (static_ops, rendered, culled, _) = cull_and_plan_draw_ops(&entries, view);
+        assert_eq!(rendered, 3);
+        assert_eq!(culled, 0);
+        assert_eq!(static_ops.len(), 3);
+        assert!(matches!(static_ops[0], DrawOp::Batch(_)));
+        let static_iso = match static_ops[1] {
+            DrawOp::Isolated(iso) => iso,
+            DrawOp::Batch(_) => panic!("committed Pen on 55% layer must emit DrawOp::Isolated"),
+        };
+        assert!(matches!(static_ops[2], DrawOp::Batch(_)));
+        assert_eq!(static_iso.color_rgba, live_iso.color_rgba);
+        assert!(static_iso.bounds.intersects(live_iso.bounds));
+    }
+
+    #[test]
+    fn stroke_scissor_rect_and_intersection_align_with_viewport_and_clip() {
+        let cam = Camera {
+            center: [0.0, 0.0],
+            zoom: 1.0,
+        };
+        let vp_center = Pos2::new(500.0, 400.0);
+        // Viewport offset at (100, 50) logical points, 800x700 logical -> 1600x1400 physical at ppp=2.0.
+        let bounds = Rect::from_min_max(Pos2::new(-20.0, -10.0), Pos2::new(20.0, 10.0));
+        let sc = stroke_scissor_rect_px(bounds, cam, vp_center, 100.0, 50.0, 1600, 1400, 2.0)
+            .expect("on-screen stroke must produce non-empty scissor");
+        // Logical screen rect: x=[480..520], y=[390..410]; local rel to (100,50): x=[380..420], y=[340..360].
+        // Physical (*2): x=[760..840], y_top=[680..720] -> GL bottom-up y=[1400-720..1400-680] = [680..720].
+        // With 4px AA padding: x=[756..844] (w=88), y=[676..724] (h=48).
+        assert_eq!(sc, [756, 676, 88, 48]);
+
+        // Off-screen stroke returns None.
+        let offscreen = Rect::from_min_max(Pos2::new(5000.0, 5000.0), Pos2::new(5020.0, 5020.0));
+        assert_eq!(
+            stroke_scissor_rect_px(offscreen, cam, vp_center, 100.0, 50.0, 1600, 1400, 2.0),
+            None
+        );
+
+        // Scissor intersection clips cleanly and returns None when disjoint.
+        assert_eq!(
+            intersect_scissor([10, 20, 100, 80], [50, 40, 100, 30]),
+            Some([50, 40, 60, 30])
+        );
+        assert_eq!(intersect_scissor([0, 0, 10, 10], [10, 0, 10, 10]), None);
     }
 }
