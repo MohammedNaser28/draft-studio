@@ -463,21 +463,31 @@ impl DraftStudioApp {
         } else {
             None
         };
-        let single_math_inspector = if math_count == 1
-            && stroke_count == 0
-            && shape_count == 0
-            && image_count == 0
-            && text_count == 0
-        {
-            single_math.map(|m| crate::ui::SelectedMathInspector {
-                latex: m.latex.clone(),
-                display: m.display,
-                color: m.color,
-                opacity: m.opacity,
-            })
-        } else {
-            None
-        };
+        let edited_math = self.math_edit.as_ref().and_then(|edit| {
+            self.doc()
+                .layers
+                .get(edit.layer_idx)
+                .and_then(|layer| layer.maths.iter().find(|m| m.id == edit.math_id))
+        });
+        let target_math = edited_math.or_else(|| {
+            if math_count == 1
+                && stroke_count == 0
+                && shape_count == 0
+                && image_count == 0
+                && text_count == 0
+            {
+                single_math
+            } else {
+                None
+            }
+        });
+        let single_math_inspector = target_math.map(|m| crate::ui::SelectedMathInspector {
+            latex: m.latex.clone(),
+            display: m.display,
+            color: m.color,
+            opacity: m.opacity,
+            scale: m.transform.scale[0].abs().max(m.transform.scale[1].abs()),
+        });
 
         let (
             single_shape_kind,

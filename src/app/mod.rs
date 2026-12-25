@@ -3106,7 +3106,10 @@ impl DraftStudioApp {
 
         // Not editing: click/drag to create text
         if response.drag_started_by(PointerButton::Primary) {
-            if let Some(sp) = response.interact_pointer_pos() {
+            if let Some(sp) = ctx
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos())
+            {
                 let wp = screen_to_world(sp, &self.doc().camera, viewport);
                 self.text_edit = Some(TextEditState {
                     layer_idx: active_layer_idx,
@@ -3672,7 +3675,10 @@ impl DraftStudioApp {
         }
 
         if response.drag_started_by(PointerButton::Primary) {
-            if let Some(sp) = response.interact_pointer_pos() {
+            if let Some(sp) = ctx
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos())
+            {
                 let wp = screen_to_world(sp, &cam, viewport);
                 let start_crop = image.crop;
                 let drag = if let Some(idx) = nearest_corner(sp) {
@@ -3777,14 +3783,30 @@ impl DraftStudioApp {
             return;
         }
         // Math editing can be entered from Select via double-click. Clicking inside the
-        // equation keeps the popover open; clicking elsewhere commits it explicitly.
+        // equation keeps the popover open; clicking elsewhere or dragging a visible
+        // selection corner/rotate handle commits editing so the handle gesture works.
         if self.math_edit.is_some() {
-            let tol = 10.0 / self.doc().camera.zoom;
+            let cam_now = self.doc().camera;
+            let tol = 10.0 / cam_now.zoom;
+            let sel_handles = self
+                .selection_world_bounds()
+                .map(|b| selection_handles(b, &cam_now, viewport));
+            let pointer_on_handle = |sp: Pos2| -> bool {
+                sel_handles.is_some_and(|h| {
+                    sp.distance(h.rotate) <= 14.0
+                        || h.corners.iter().any(|c| sp.distance_sq(*c) <= 13.0 * 13.0)
+                })
+            };
+            let dragging_handle = response.drag_started_by(PointerButton::Primary)
+                && ctx
+                    .input(|i| i.pointer.press_origin())
+                    .or_else(|| response.interact_pointer_pos())
+                    .is_some_and(pointer_on_handle);
             let clicked_outside = response.clicked_by(PointerButton::Primary)
                 && response
                     .interact_pointer_pos()
                     .map(|sp| {
-                        let wp = screen_to_world(sp, &self.doc().camera, viewport);
+                        let wp = screen_to_world(sp, &cam_now, viewport);
                         !self.math_edit.as_ref().is_some_and(|state| {
                             self.docs[self.active_doc]
                                 .layers
@@ -3798,11 +3820,37 @@ impl DraftStudioApp {
                         })
                     })
                     .unwrap_or(false);
-            if clicked_outside {
+            if clicked_outside || dragging_handle {
                 self.commit_math_edit();
             } else {
-                // The popover owns editing; do not start selection/move gestures from
-                // clicks inside the equation or unrelated canvas activity.
+                // Keep hover cursor feedback on visible handles while popover owns editing;
+                // do not start move/marquee gestures from clicks inside the equation.
+                if response.hovered() {
+                    if let (Some(sp), Some(h)) = (ctx.input(|i| i.pointer.hover_pos()), sel_handles)
+                    {
+                        if sp.distance(h.rotate) <= 14.0 {
+                            self.select_hover = SelectionHandleHover::Rotate;
+                            ctx.set_cursor_icon(CursorIcon::Grab);
+                        } else if let Some((idx, _)) = h
+                            .corners
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, c)| {
+                                let d2 = sp.distance_sq(*c);
+                                (d2 <= 13.0 * 13.0).then_some((i, d2))
+                            })
+                            .min_by(|a, b| a.1.total_cmp(&b.1))
+                        {
+                            self.select_hover = SelectionHandleHover::Corner(idx);
+                            ctx.set_cursor_icon(match idx {
+                                0 | 2 => CursorIcon::ResizeNwSe,
+                                _ => CursorIcon::ResizeNeSw,
+                            });
+                        } else {
+                            self.select_hover = SelectionHandleHover::None;
+                        }
+                    }
+                }
                 return;
             }
         }
@@ -4021,7 +4069,10 @@ impl DraftStudioApp {
         //    Vertex handle -> Midpoint "+" insert+drag -> Rotate handle -> 4 Corner handles ->
         //    Selection interior -> Direct unselected object drag -> Marquee
         if response.drag_started_by(PointerButton::Primary) {
-            if let Some(sp) = response.interact_pointer_pos() {
+            if let Some(sp) = ctx
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos())
+            {
                 let wp = screen_to_world(sp, &cam, viewport);
                 let mut started = false;
 
@@ -4391,8 +4442,24 @@ impl DraftStudioApp {
                                 if let Some(m) =
                                     layers.get_mut(l_idx).and_then(|l| l.maths.get_mut(m_idx))
                                 {
+                                    // Math renders at a single uniform positive `px_per_em`; keep
+                                    // drag-resize uniform and positive so bounds and glyphs stay
+                                    // locked together and never detach or refuse to shrink.
+                                    let orig_s = orig_tf.scale[0]
+                                        .abs()
+                                        .max(orig_tf.scale[1].abs())
+                                        .clamp(0.1, 10.0);
+                                    let diag_sq = start_vec.length_sq();
+                                    let raw_u = if diag_sq > 1e-4 {
+                                        cur_vec.dot(start_vec) / diag_sq
+                                    } else {
+                                        sx.abs().max(sy.abs())
+                                    };
+                                    let new_s = (orig_s * raw_u).clamp(0.1, 10.0);
+                                    let u = new_s / orig_s;
                                     m.transform = orig_tf;
-                                    m.transform.scale_around(active_pivot, sx, sy);
+                                    m.transform.scale = [orig_s, orig_s];
+                                    m.transform.scale_around(active_pivot, u, u);
                                 }
                             }
                             if snapshot.strokes.is_empty() {
@@ -11841,6 +11908,428 @@ mod tests {
                 vec![SceneObjectRef::Math(math_id)]
             );
         }
+    }
+
+    #[test]
+    fn math_select_corner_resize_scales_uniformly_and_works_with_active_math_edit() {
+        let mut app = make_clean_clipboard_test_app();
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let layer_idx = app.doc().active_layer;
+
+        let math_id = app.doc_mut().alloc_id();
+        let mut math = crate::model::MathObject::new(math_id, Pos2::new(0.0, 0.0));
+        math.latex = r"\int_0^1 x^2\,dx = \frac{1}{3}".to_string();
+        app.doc_mut().layers[layer_idx].push_math(math);
+
+        app.active_tool = TOOL_IDX_SELECT;
+        app.selected_objects.clear();
+        app.selected_objects.insert(SceneObjectRef::Math(math_id));
+        // Reproduce double-click edit state: Math Editor open while Math is selected in Select tool.
+        app.enter_math_edit_for_object(layer_idx, math_id, false);
+        assert!(app.math_edit.is_some());
+
+        let run_select_frame = |app: &mut DraftStudioApp, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let rect = ui.max_rect();
+                        let response = ui.allocate_rect(rect, Sense::click_and_drag());
+                        app.handle_select_tool(ctx, &response, rect);
+                    });
+                },
+            );
+        };
+
+        let get_math = |app: &DraftStudioApp| -> crate::model::MathObject {
+            app.doc().layers[layer_idx]
+                .maths
+                .iter()
+                .find(|m| m.id == math_id)
+                .cloned()
+                .expect("math object")
+        };
+
+        // Prime egui layout once so CentralPanel rect is established.
+        run_select_frame(&mut app, vec![]);
+
+        let initial_bounds = app.selection_world_bounds().expect("math bounds");
+        let handles = selection_handles(initial_bounds, &app.doc().camera, vp);
+        let br = handles.corners[2];
+
+        // 1) Drag bottom-right corner outward while math_edit is active -> must commit math_edit
+        //    and resize uniformly instead of being swallowed by the math_edit early return.
+        let drag_out = br + Vec2::new(initial_bounds.width() * 0.5, initial_bounds.height() * 0.5);
+        run_select_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(br),
+                egui::Event::PointerButton {
+                    pos: br,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        run_select_frame(&mut app, vec![egui::Event::PointerMoved(drag_out)]);
+        run_select_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: drag_out,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+
+        assert!(
+            app.math_edit.is_none(),
+            "dragging a visible resize handle must commit active math_edit"
+        );
+        let grown = get_math(&app);
+        assert!(
+            grown.transform.scale[0] > 1.35
+                && (grown.transform.scale[0] - grown.transform.scale[1]).abs() < 1e-4,
+            "corner drag must scale Math uniformly upward, got {:?}",
+            grown.transform.scale
+        );
+        let grown_bounds = app.selection_world_bounds().expect("grown bounds");
+        assert!(
+            grown_bounds.width() > initial_bounds.width() * 1.35
+                && grown_bounds.height() > initial_bounds.height() * 1.35
+        );
+
+        // 2) Drag bottom-right corner inward horizontally only -> previously stalled rendered size
+        //    because max(|sx|, |sy|) stayed at orig_s; must now shrink uniformly.
+        let h2 = selection_handles(grown_bounds, &app.doc().camera, vp);
+        let br2 = h2.corners[2];
+        let drag_in_x = Pos2::new(br2.x - grown_bounds.width() * 0.5, br2.y);
+        run_select_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(br2),
+                egui::Event::PointerButton {
+                    pos: br2,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        run_select_frame(&mut app, vec![egui::Event::PointerMoved(drag_in_x)]);
+        run_select_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: drag_in_x,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+
+        let shrunk = get_math(&app);
+        assert!(
+            shrunk.transform.scale[0] < grown.transform.scale[0] * 0.85
+                && shrunk.transform.scale[0] > 0.0
+                && (shrunk.transform.scale[0] - shrunk.transform.scale[1]).abs() < 1e-4,
+            "inward horizontal corner drag must shrink Math uniformly, got {:?} vs {:?}",
+            shrunk.transform.scale,
+            grown.transform.scale
+        );
+
+        // 3) Dragging past the opposite pivot must clamp to positive scale (never mirror/detach).
+        let cur_bounds = app.selection_world_bounds().expect("cur bounds");
+        let h3 = selection_handles(cur_bounds, &app.doc().camera, vp);
+        let br3 = h3.corners[2];
+        let past_pivot = h3.corners[0] - Vec2::new(40.0, 40.0);
+        run_select_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(br3),
+                egui::Event::PointerButton {
+                    pos: br3,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        run_select_frame(&mut app, vec![egui::Event::PointerMoved(past_pivot)]);
+        run_select_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: past_pivot,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+
+        let clamped = get_math(&app);
+        assert!(
+            clamped.transform.scale[0] >= 0.1 - 1e-4
+                && (clamped.transform.scale[0] - clamped.transform.scale[1]).abs() < 1e-4,
+            "past-pivot drag must clamp Math scale positively, got {:?}",
+            clamped.transform.scale
+        );
+
+        // Undo restores previous step cleanly.
+        app.undo();
+        let after_undo = get_math(&app);
+        assert!((after_undo.transform.scale[0] - shrunk.transform.scale[0]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn math_left_panel_size_slider_updates_target_syncs_with_right_editor_and_isolates_others() {
+        let mut app = make_clean_clipboard_test_app();
+        let ctx = Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let layer_idx = app.doc().active_layer;
+
+        // Create two Math objects and an unrelated Stroke on the same layer.
+        let m1_id = app.doc_mut().alloc_id();
+        let mut m1 = crate::model::MathObject::new(m1_id, Pos2::new(0.0, 0.0));
+        m1.latex = "x^2 + 1".to_string();
+        let m2_id = app.doc_mut().alloc_id();
+        let mut m2 = crate::model::MathObject::new(m2_id, Pos2::new(260.0, 0.0));
+        m2.latex = "y^2".to_string();
+        let s_id = app.doc_mut().alloc_id();
+        let mut stroke = Stroke {
+            id: s_id,
+            tool: ToolKind::Pen,
+            color: [20, 20, 20, 255],
+            width: 4.0,
+            opacity: 1.0,
+            smoothing: 0.1,
+            stabilization: 0.0,
+            pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+            brush_params: BrushParams::for_tool(ToolKind::Pen),
+            input_provenance: PressureProvenance::MouseDefault,
+            points: vec![
+                StrokePoint::from_mouse(-100.0, 80.0, 0),
+                StrokePoint::from_mouse(100.0, 80.0, 8),
+            ],
+            smoothed: Vec::new(),
+            render_cache: StrokeRenderCache::default(),
+        };
+        refresh_stroke_cache(&mut stroke);
+        {
+            let layer = &mut app.doc_mut().layers[layer_idx];
+            layer.push_math(m1);
+            layer.push_math(m2);
+            layer.push_stroke(stroke);
+        }
+
+        let math_scale = |app: &DraftStudioApp, id: u64| -> [f32; 2] {
+            app.doc().layers[layer_idx]
+                .maths
+                .iter()
+                .find(|m| m.id == id)
+                .expect("math")
+                .transform
+                .scale
+        };
+
+        let render_left_panel = |app: &mut DraftStudioApp,
+                                 events: Vec<egui::Event>|
+         -> (Vec<UiAction>, Vec<egui::epaint::ClippedShape>) {
+            let mut actions = Vec::new();
+            let theme = crate::theme::Theme::for_mode(app.ui_theme);
+            let sel_summary = app.selection_summary();
+            let tablet = TabletDiagnostics {
+                session_label: "test",
+                status: crate::input::TabletStatus::Unavailable {
+                    reason: "none".to_string(),
+                },
+                devices: &[],
+                live_pressure: None,
+                live_tilt: None,
+                backend_note: None,
+            };
+            let font_families = app.text_engine.font_manager.family_names();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    draw_tool_wheel(
+                        ctx,
+                        &theme,
+                        &mut app.tools,
+                        app.active_tool,
+                        app.shapes_active,
+                        app.show_shape_picker,
+                        &mut app.shape_cfg,
+                        app.shape_color_target,
+                        app.show_color_wheel,
+                        app.show_brush_dynamics,
+                        &tablet,
+                        None,
+                        None,
+                        &sel_summary,
+                        font_families,
+                        &mut actions,
+                    );
+                },
+            );
+            (actions, out.shapes)
+        };
+
+        let find_label_rect =
+            |shapes: &[egui::epaint::ClippedShape], needle: &str| -> Option<Rect> {
+                shapes.iter().find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(ts) if ts.galley.text() == needle => {
+                        Some(Rect::from_min_size(ts.pos, ts.galley.size()))
+                    }
+                    _ => None,
+                })
+            };
+
+        // 1) Active Math edit session with empty `selected_objects`: left panel must target m1.
+        app.active_tool = app
+            .tools
+            .iter()
+            .position(|slot| slot.kind == ToolKind::Math)
+            .expect("math slot");
+        app.selected_objects.clear();
+        app.enter_math_edit_for_object(layer_idx, m1_id, false);
+        assert!(app.selected_objects.is_empty());
+
+        let summary_edit = app.selection_summary();
+        let insp_edit = summary_edit
+            .single_math
+            .as_ref()
+            .expect("left panel must expose active math_edit even with empty selection");
+        assert!((insp_edit.scale - 1.0).abs() < 1e-4);
+
+        // Render left panel and click the right half of its Math Size slider.
+        let _ = render_left_panel(&mut app, vec![]);
+        let (_, shapes) = render_left_panel(&mut app, vec![]);
+        let size_rect = find_label_rect(&shapes, "Size").expect("left panel Math Size label");
+        let slider_click = Pos2::new(size_rect.min.x + 140.0, size_rect.max.y + 14.0);
+        let mut left_actions = Vec::new();
+        let (a1, _) = render_left_panel(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(slider_click),
+                egui::Event::PointerButton {
+                    pos: slider_click,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        left_actions.extend(a1);
+        let (a2, _) = render_left_panel(
+            &mut app,
+            vec![egui::Event::PointerMoved(
+                slider_click + Vec2::new(12.0, 0.0),
+            )],
+        );
+        left_actions.extend(a2);
+        let (a3, _) = render_left_panel(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: slider_click + Vec2::new(12.0, 0.0),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        left_actions.extend(a3);
+        assert!(
+            left_actions
+                .iter()
+                .any(|a| matches!(a, UiAction::MathSetScale { .. })),
+            "dragging/clicking left-panel Math Size must emit UiAction::MathSetScale"
+        );
+        app.apply_actions(left_actions, vp, &ctx);
+
+        let after_left = math_scale(&app, m1_id);
+        assert!(
+            after_left[0] > 1.5 && (after_left[0] - after_left[1]).abs() < 1e-4,
+            "left panel Size must scale actively edited Math object, got {:?}",
+            after_left
+        );
+        // Right Math Editor reads `obj.transform.scale` directly; verify sync.
+        let right_scale = {
+            let edit = app.math_edit.as_ref().expect("still editing");
+            let obj = app.doc().layers[edit.layer_idx]
+                .maths
+                .iter()
+                .find(|m| m.id == edit.math_id)
+                .unwrap();
+            obj.transform.scale[0]
+                .abs()
+                .max(obj.transform.scale[1].abs())
+        };
+        assert!((right_scale - after_left[0]).abs() < 1e-4);
+        assert_eq!(
+            math_scale(&app, m2_id),
+            [1.0, 1.0],
+            "unrelated Math must not change"
+        );
+        assert_eq!(app.doc().layers[layer_idx].strokes[0].width, 4.0);
+
+        // 2) Change Size from right Math Editor -> left panel summary stays synchronized.
+        app.apply_actions(
+            vec![UiAction::MathSetScale {
+                scale: 2.25,
+                continuous: false,
+            }],
+            vp,
+            &ctx,
+        );
+        assert_eq!(math_scale(&app, m1_id), [2.25, 2.25]);
+        assert!(
+            (app.selection_summary()
+                .single_math
+                .expect("left math inspector")
+                .scale
+                - 2.25)
+                .abs()
+                < 1e-4
+        );
+        assert_eq!(math_scale(&app, m2_id), [1.0, 1.0]);
+
+        // 3) Commit edit, switch to Select Tool, and select m2 -> left panel targets ONLY m2.
+        app.commit_math_edit();
+        app.active_tool = TOOL_IDX_SELECT;
+        app.selected_objects.clear();
+        app.selected_objects.insert(SceneObjectRef::Math(m2_id));
+        assert!(
+            (app.selection_summary()
+                .single_math
+                .expect("selected math inspector")
+                .scale
+                - 1.0)
+                .abs()
+                < 1e-4
+        );
+        app.apply_actions(
+            vec![UiAction::MathSetScale {
+                scale: 0.65,
+                continuous: false,
+            }],
+            vp,
+            &ctx,
+        );
+        assert_eq!(math_scale(&app, m2_id), [0.65, 0.65]);
+        assert_eq!(
+            math_scale(&app, m1_id),
+            [2.25, 2.25],
+            "m1 must remain untouched when m2 is selected"
+        );
+        assert_eq!(app.doc().layers[layer_idx].strokes[0].width, 4.0);
     }
 
     #[test]

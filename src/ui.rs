@@ -310,6 +310,7 @@ pub struct SelectedMathInspector {
     pub display: crate::model::MathDisplayMode,
     pub color: [u8; 4],
     pub opacity: f32,
+    pub scale: f32,
 }
 
 pub struct SelectionSummary {
@@ -1058,6 +1059,16 @@ pub fn draw_tool_wheel(
                     font_families,
                     actions,
                 );
+            } else if let Some(insp) = &selection.single_math {
+                draw_selected_math_properties_card(
+                    ui,
+                    theme,
+                    props_w,
+                    insp,
+                    selection,
+                    tools[active_tool].color32(),
+                    actions,
+                );
             } else if selection.total() > 0 {
                 draw_selection_summary_card(
                     ui,
@@ -1152,6 +1163,18 @@ fn draw_brush_properties_card(
                 ui.label(theme.rich(
                     TypeRole::HelperText,
                     "Shift: toggle / lock ratio • Arrows: nudge",
+                ));
+                return;
+            }
+
+            if slot.kind == ToolKind::Math {
+                ui.label(theme.rich(
+                    TypeRole::HelperText,
+                    "Click canvas to insert LaTeX math, or click an equation to edit.",
+                ));
+                ui.label(theme.rich(
+                    TypeRole::HelperText,
+                    "Resize via Math Editor or Select corner handles.",
                 ));
                 return;
             }
@@ -2776,6 +2799,60 @@ fn draw_selected_text_properties_card(
                     ));
                 });
             });
+        });
+}
+
+fn draw_selected_math_properties_card(
+    ui: &mut Ui,
+    theme: &Theme,
+    inner_width: f32,
+    insp: &SelectedMathInspector,
+    selection: &SelectionSummary,
+    swatch_col: Color32,
+    actions: &mut Vec<UiAction>,
+) {
+    theme
+        .floating_frame(radius::LG, padding::PANEL)
+        .show(ui, |ui| {
+            ui.set_width(inner_width);
+            ui.spacing_mut().item_spacing.y = space::SM;
+
+            ui.horizontal(|ui| {
+                ui.label(theme.rich(TypeRole::ToolName, "Math"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let badge = if selection.total() > 0 {
+                        selection.label()
+                    } else {
+                        "Editing".to_string()
+                    };
+                    ui.label(theme.rich_colored(TypeRole::BadgeNumeric, badge, theme.accent));
+                });
+            });
+
+            let mut sc = insp.scale;
+            ui.horizontal(|ui| {
+                ui.label(theme.rich(TypeRole::PropertyLabel, "Size"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(theme.rich(TypeRole::NumericValue, format!("{:.2}x", sc)));
+                });
+            });
+            let (sc_c, sc_d) = studio_slider_detailed(ui, theme, &mut sc, 0.1..=10.0, false);
+            if sc_c {
+                actions.push(UiAction::MathSetScale {
+                    scale: sc,
+                    continuous: sc_d,
+                });
+            }
+
+            if selection.total() > 0 {
+                ui.label(theme.rich(
+                    TypeRole::HelperText,
+                    "Drag corners to resize • Top handle rotates • Arrows nudge",
+                ));
+                ui.add_space(space::XS);
+                draw_quick_swatch_row(ui, theme, swatch_col, actions);
+                draw_selection_clipboard_row(ui, theme, selection.has_copied_style, actions);
+            }
         });
 }
 
@@ -5191,7 +5268,7 @@ pub fn draw_math_editor_popover(
                             });
                             let mut sc = state.scale;
                             let (sc_c, sc_d) =
-                                studio_slider_detailed(ui, theme, &mut sc, 0.25..=4.0, false);
+                                studio_slider_detailed(ui, theme, &mut sc, 0.1..=10.0, false);
                             if sc_c {
                                 state.scale = sc;
                                 actions.push(UiAction::MathSetScale {
@@ -7604,5 +7681,67 @@ mod tests {
         assert!(doc.layers[1].locked);
         assert!(actions.is_empty());
         assert_eq!(doc.active_layer, 0);
+    }
+
+    #[test]
+    fn math_tool_left_panel_omits_dead_brush_size_slider() {
+        let render_card = |kind: ToolKind| -> Vec<egui::epaint::ClippedShape> {
+            let ctx = Context::default();
+            let theme = Theme::for_mode(UiTheme::Light);
+            let mut slot = kind.default_slot();
+            let mut actions = Vec::new();
+            let tablet = TabletDiagnostics {
+                session_label: "test",
+                status: TabletStatus::Unavailable {
+                    reason: "none".to_string(),
+                },
+                devices: &[],
+                live_pressure: None,
+                live_tilt: None,
+                backend_note: None,
+            };
+            let mut shapes = Vec::new();
+            for _ in 0..2 {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 600.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::Area::new(Id::new("test_tool_card"))
+                            .fixed_pos(Pos2::new(20.0, 20.0))
+                            .show(ctx, |ui| {
+                                draw_brush_properties_card(
+                                    ui,
+                                    &theme,
+                                    220.0,
+                                    &mut slot,
+                                    false,
+                                    &tablet,
+                                    &mut actions,
+                                );
+                            });
+                    },
+                );
+                shapes = out.shapes;
+            }
+            shapes
+        };
+
+        let pen_shapes = render_card(ToolKind::Pen);
+        assert!(
+            find_text_rect(&pen_shapes, "Size", None).is_some(),
+            "sanity check: drawing tools still render Size"
+        );
+
+        let math_shapes = render_card(ToolKind::Math);
+        assert!(
+            find_text_rect(&math_shapes, "Math", None).is_some(),
+            "Math tool card must render Math heading"
+        );
+        assert!(
+            find_text_rect(&math_shapes, "Size", None).is_none(),
+            "Math tool card must not show a dead brush Size (px) slider"
+        );
     }
 }
