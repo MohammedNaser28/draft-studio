@@ -7,6 +7,8 @@ use crate::brush::{
     refresh_stroke_cache, rotate_stroke_around, scale_stroke_around, tessellation_tier_for_zoom,
     ActiveStrokeMeshBuilder, EraserScratch,
 };
+#[cfg(target_os = "linux")]
+use crate::canvas::draw_stylus_pointer_cursor;
 use crate::canvas::{
     draw_active_polyline_preview, draw_eraser_cursor, draw_image_cpu, draw_image_crop_overlay,
     draw_image_selection_overlay, draw_measurement_pill, draw_polyline_vertex_overlay,
@@ -4889,6 +4891,61 @@ impl DraftStudioApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn draw_wayland_stylus_cursor(
+        &self,
+        ctx: &Context,
+        theme: &Theme,
+        canvas_viewport: Rect,
+        canvas_hovered: bool,
+    ) {
+        let Some(sp) = self.wayland_stylus_pos else {
+            return;
+        };
+        if !ctx.screen_rect().contains(sp) {
+            return;
+        }
+
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Debug,
+            egui::Id::new("tablet_cursor_overlay"),
+        ));
+        let over_canvas =
+            (canvas_hovered || self.active_stroke.is_some() || self.eraser_session.is_some())
+                && !self.show_gallery
+                && canvas_viewport.contains(sp);
+
+        if over_canvas {
+            let stylus_eraser = self.input_collector.is_eraser_active();
+            let active_kind = self.tools[self.active_tool].kind;
+            let cam = self.doc().camera;
+            if !self.shapes_active && (active_kind == ToolKind::Eraser || stylus_eraser) {
+                let r = (self.tools[TOOL_IDX_ERASER].width * 0.5 * cam.zoom).max(4.0);
+                draw_eraser_cursor(&painter, sp, r);
+            } else if !self.shapes_active && active_kind == ToolKind::Slice {
+                let r = (self.tools[TOOL_IDX_SLICE].width * 0.6).max(8.0);
+                draw_slice_cursor(&painter, sp, r);
+            } else if !self.shapes_active {
+                let slot = self.tools[self.active_tool];
+                if slot.kind.is_drawing_tool() {
+                    let r = (slot.width * 0.5 * cam.zoom).clamp(3.0, 48.0);
+                    painter.circle_stroke(
+                        sp,
+                        r,
+                        EguiStroke::new(1.2_f32, Color32::from_rgba_unmultiplied(40, 46, 54, 175)),
+                    );
+                    painter.circle_filled(sp, 1.5, theme.accent);
+                } else {
+                    draw_stylus_pointer_cursor(&painter, sp, theme.accent);
+                }
+            } else {
+                draw_stylus_pointer_cursor(&painter, sp, theme.accent);
+            }
+        } else {
+            draw_stylus_pointer_cursor(&painter, sp, theme.accent);
+        }
+    }
 }
 
 impl eframe::App for DraftStudioApp {
@@ -5065,6 +5122,8 @@ impl eframe::App for DraftStudioApp {
         self.poll_image_imports();
 
         let mut canvas_viewport = ctx.screen_rect();
+        #[cfg(target_os = "linux")]
+        let mut canvas_hovered = false;
 
         // 1) Full-screen Infinite Canvas CentralPanel
         egui::CentralPanel::default()
@@ -5074,6 +5133,10 @@ impl eframe::App for DraftStudioApp {
                 canvas_viewport = rect;
                 self.last_canvas_viewport = rect;
                 let response = ui.allocate_rect(rect, Sense::click_and_drag());
+                #[cfg(target_os = "linux")]
+                {
+                    canvas_hovered = response.hovered();
+                }
 
                 self.handle_canvas_interaction(ctx, &response, rect);
 
@@ -6211,49 +6274,25 @@ impl eframe::App for DraftStudioApp {
                     );
                 }
 
-                // Eraser, Slice, or active stylus cursor ring
-                let stylus_eraser = self.input_collector.is_eraser_active();
-                let active_kind = self.tools[self.active_tool].kind;
-                let hover_or_stylus = {
-                    let mouse_hover = if response.hovered() {
-                        ctx.input(|i| i.pointer.hover_pos())
-                    } else {
-                        None
-                    };
-                    #[cfg(target_os = "linux")]
-                    let stylus_hover = self.wayland_stylus_pos.filter(|sp| rect.contains(*sp));
-                    #[cfg(not(target_os = "linux"))]
-                    let stylus_hover: Option<Pos2> = None;
-                    mouse_hover.or(stylus_hover)
-                };
+                // Eraser / Slice canvas cursor for mouse input (Wayland tablet stylus cursors
+                // are rendered after all floating panels on Order::Debug so they stay visible
+                // above menus, popovers, and the gallery overlay).
+                #[cfg(target_os = "linux")]
+                let wayland_stylus_active = self.wayland_stylus_pos.is_some();
+                #[cfg(not(target_os = "linux"))]
+                let wayland_stylus_active = false;
 
-                if !self.shapes_active && (active_kind == ToolKind::Eraser || stylus_eraser) {
-                    if let Some(sp) = hover_or_stylus {
-                        let r = (self.tools[TOOL_IDX_ERASER].width * 0.5 * cam.zoom).max(4.0);
-                        draw_eraser_cursor(&painter, sp, r);
-                    }
-                } else if !self.shapes_active && active_kind == ToolKind::Slice {
-                    if let Some(sp) = hover_or_stylus {
-                        let r = (self.tools[TOOL_IDX_SLICE].width * 0.6).max(8.0);
-                        draw_slice_cursor(&painter, sp, r);
-                    }
-                } else {
-                    #[cfg(target_os = "linux")]
-                    if let Some(sp) = self.wayland_stylus_pos {
-                        if rect.contains(sp) && !self.shapes_active {
-                            let slot = self.tools[self.active_tool];
-                            if slot.kind.is_drawing_tool() {
-                                let r = (slot.width * 0.5 * cam.zoom).clamp(3.0, 48.0);
-                                painter.circle_stroke(
-                                    sp,
-                                    r,
-                                    EguiStroke::new(
-                                        1.2_f32,
-                                        Color32::from_rgba_unmultiplied(40, 46, 54, 175),
-                                    ),
-                                );
-                                painter.circle_filled(sp, 1.5, theme.accent);
-                            }
+                if !wayland_stylus_active && response.hovered() {
+                    if let Some(sp) = ctx.input(|i| i.pointer.hover_pos()) {
+                        let stylus_eraser = self.input_collector.is_eraser_active();
+                        let active_kind = self.tools[self.active_tool].kind;
+                        if !self.shapes_active && (active_kind == ToolKind::Eraser || stylus_eraser)
+                        {
+                            let r = (self.tools[TOOL_IDX_ERASER].width * 0.5 * cam.zoom).max(4.0);
+                            draw_eraser_cursor(&painter, sp, r);
+                        } else if !self.shapes_active && active_kind == ToolKind::Slice {
+                            let r = (self.tools[TOOL_IDX_SLICE].width * 0.6).max(8.0);
+                            draw_slice_cursor(&painter, sp, r);
                         }
                     }
                 }
@@ -6459,6 +6498,9 @@ impl eframe::App for DraftStudioApp {
         if self.show_gallery {
             draw_gallery_overlay(ctx, &theme, &self.docs, self.active_doc, &mut actions);
         }
+
+        #[cfg(target_os = "linux")]
+        self.draw_wayland_stylus_cursor(ctx, &theme, canvas_viewport, canvas_hovered);
 
         self.apply_actions(actions, canvas_viewport, ctx);
         self.pending_paste_text = None;
@@ -12736,6 +12778,248 @@ mod tests {
         assert_eq!(
             app.doc().layers[layer_idx].z_order[2],
             SceneObjectRef::Shape(sh_id)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_stylus_cursor_renders_above_floating_panels_and_preserves_interaction() {
+        let mut app = make_clean_clipboard_test_app();
+        let ctx = egui::Context::default();
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let panel_rect = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(240.0, 180.0));
+        let theme = crate::theme::Theme::for_mode(app.ui_theme);
+
+        let run_frame = |app: &mut DraftStudioApp,
+                         events: Vec<egui::Event>,
+                         button_clicked: &mut bool|
+         -> (Vec<egui::epaint::ClippedShape>, bool) {
+            let mut canvas_hovered = false;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(vp),
+                events,
+                ..Default::default()
+            };
+            raw.time = Some(ctx.input(|i| i.time) + 0.016);
+            let out = ctx.run(raw, |ctx| {
+                let mut canvas_viewport = ctx.screen_rect();
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let rect = ui.max_rect();
+                        canvas_viewport = rect;
+                        app.last_canvas_viewport = rect;
+                        let response = ui.allocate_rect(rect, Sense::click_and_drag());
+                        canvas_hovered = response.hovered();
+                        app.handle_canvas_interaction(ctx, &response, rect);
+                    });
+                egui::Area::new(egui::Id::new("test_menu_panel"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(panel_rect.min)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_min_size(panel_rect.size());
+                            if ui.button("Menu Action").clicked() {
+                                *button_clicked = true;
+                            }
+                        });
+                    });
+                if app.show_gallery {
+                    let mut actions = Vec::new();
+                    draw_gallery_overlay(ctx, &theme, &app.docs, app.active_doc, &mut actions);
+                }
+                app.draw_wayland_stylus_cursor(ctx, &theme, canvas_viewport, canvas_hovered);
+            });
+            (out.shapes, canvas_hovered)
+        };
+
+        let find_cursor_indices =
+            |shapes: &[egui::epaint::ClippedShape], pos: Pos2| -> Vec<usize> {
+                shapes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, cs)| match &cs.shape {
+                        egui::Shape::Circle(c) if c.center.distance(pos) < 0.5 => Some(idx),
+                        _ => None,
+                    })
+                    .collect()
+            };
+
+        fn shape_contains_text(shape: &egui::Shape, needle: &str) -> bool {
+            match shape {
+                egui::Shape::Text(ts) => ts.galley.text() == needle,
+                egui::Shape::Vec(v) => v.iter().any(|s| shape_contains_text(s, needle)),
+                _ => false,
+            }
+        }
+
+        let find_text_index =
+            |shapes: &[egui::epaint::ClippedShape], needle: &str| -> Option<usize> {
+                shapes
+                    .iter()
+                    .position(|cs| shape_contains_text(&cs.shape, needle))
+            };
+
+        // 1) Prime panel layout, then hover stylus over the floating Order::Foreground menu.
+        let menu_pos = Pos2::new(80.0, 50.0);
+        let mut clicked = false;
+        let _ = run_frame(&mut app, vec![], &mut clicked);
+
+        app.wayland_stylus_pos = Some(menu_pos);
+        let (shapes, canvas_hovered) = run_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(menu_pos)],
+            &mut clicked,
+        );
+        assert!(
+            !canvas_hovered,
+            "canvas must not be hovered when stylus is over a floating menu"
+        );
+        let menu_text_idx =
+            find_text_index(&shapes, "Menu Action").expect("menu button text must be painted");
+        let cursor_indices = find_cursor_indices(&shapes, menu_pos);
+        assert!(
+            !cursor_indices.is_empty(),
+            "Wayland stylus pointer must be rendered when hovering over floating menu"
+        );
+        assert!(
+            cursor_indices.iter().all(|&i| i > menu_text_idx),
+            "stylus cursor shapes ({cursor_indices:?}) must paint AFTER Order::Foreground menu ({menu_text_idx})"
+        );
+
+        // 2) Clicking the menu button through the Order::Debug cursor overlay still works.
+        let btn_rect = shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(ts) if ts.galley.text() == "Menu Action" => {
+                    Some(Rect::from_min_size(ts.pos, ts.galley.size()))
+                }
+                _ => None,
+            })
+            .expect("button label rect");
+        let click_pos = btn_rect.center();
+        app.wayland_stylus_pos = Some(click_pos);
+        let _ = run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut clicked,
+        );
+        let _ = run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut clicked,
+        );
+        assert!(
+            clicked,
+            "Order::Debug stylus cursor overlay must not intercept menu button clicks"
+        );
+
+        // 3) Over Order::Tooltip gallery overlay, stylus cursor still renders strictly on top.
+        app.show_gallery = true;
+        let gallery_pos = Pos2::new(640.0, 400.0);
+        app.wayland_stylus_pos = Some(gallery_pos);
+        // Prime one frame so egui's Area fades in and paints its shapes.
+        let _ = run_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(gallery_pos)],
+            &mut clicked,
+        );
+        let (shapes, _) = run_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(gallery_pos)],
+            &mut clicked,
+        );
+        let gallery_title_idx =
+            find_text_index(&shapes, "Sketch Gallery").expect("gallery title must be painted");
+        let gallery_cursor_indices = find_cursor_indices(&shapes, gallery_pos);
+        assert!(
+            !gallery_cursor_indices.is_empty()
+                && gallery_cursor_indices
+                    .iter()
+                    .all(|&i| i > gallery_title_idx),
+            "stylus cursor ({gallery_cursor_indices:?}) must paint AFTER Order::Tooltip gallery ({gallery_title_idx})"
+        );
+        app.show_gallery = false;
+
+        // 4) Over canvas with a non-drawing tool (Select), stylus cursor remains visible
+        //    and canvas hover + stroke drawing remain intact.
+        app.active_tool = app
+            .tools
+            .iter()
+            .position(|slot| slot.kind == ToolKind::Select)
+            .expect("select tool");
+        let canvas_pos = Pos2::new(640.0, 420.0);
+        app.wayland_stylus_pos = Some(canvas_pos);
+        // Step one frame after closing gallery so egui retires the gallery Area from hit-testing.
+        let _ = run_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(canvas_pos)],
+            &mut clicked,
+        );
+        let (shapes, canvas_hovered) = run_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(canvas_pos)],
+            &mut clicked,
+        );
+        assert!(
+            canvas_hovered,
+            "canvas must remain hovered under cursor overlay"
+        );
+        assert!(
+            !find_cursor_indices(&shapes, canvas_pos).is_empty(),
+            "Wayland stylus cursor must remain visible on non-drawing tools"
+        );
+
+        // Switch back to Pen and verify normal drawing on canvas still commits a stroke.
+        app.active_tool = 0;
+        let strokes_before = app.doc().total_strokes();
+        let p0 = Pos2::new(500.0, 350.0);
+        let p1 = Pos2::new(580.0, 390.0);
+        app.wayland_stylus_pos = Some(p0);
+        let _ = run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut clicked,
+        );
+        app.wayland_stylus_pos = Some(p1);
+        let _ = run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(p1),
+                egui::Event::PointerButton {
+                    pos: p1,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut clicked,
+        );
+        assert_eq!(
+            app.doc().total_strokes(),
+            strokes_before + 1,
+            "drawing a stroke on canvas must still work with stylus cursor overlay active"
         );
     }
 }

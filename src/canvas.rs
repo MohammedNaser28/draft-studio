@@ -2224,6 +2224,18 @@ pub fn draw_eraser_cursor(painter: &Painter, pos: Pos2, radius: f32) {
     );
 }
 
+/// High-contrast stylus pointer indicator rendered on a topmost overlay layer on native
+/// Wayland `zwp_tablet_v2` sessions (where the compositor does not draw a hardware cursor
+/// for the tablet tool), keeping the pointer visible above floating panels and menus.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn draw_stylus_pointer_cursor(painter: &Painter, pos: Pos2, accent: Color32) {
+    let halo = Color32::from_rgba_unmultiplied(255, 255, 255, 220);
+    let ring = Color32::from_rgba_unmultiplied(32, 36, 44, 220);
+    painter.circle_stroke(pos, 5.5, EguiStroke::new(2.0_f32, halo));
+    painter.circle_stroke(pos, 5.0, EguiStroke::new(1.2_f32, ring));
+    painter.circle_filled(pos, 2.0, accent);
+}
+
 // ============================================================================
 // Phase 2 — Raster image CPU fallback + rotated selection/crop overlays
 // ============================================================================
