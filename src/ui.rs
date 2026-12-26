@@ -5684,126 +5684,160 @@ pub fn draw_gallery_overlay(
 
                         ui.add_space(space::XL);
 
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::splat(space::LG);
-                                for (idx, doc) in docs.iter().enumerate() {
-                                    let is_cur = idx == active_idx;
-                                    Frame::new()
-                                        .fill(theme.surface_alt)
-                                        .stroke(EguiStroke::new(
-                                            if is_cur { 1.6_f32 } else { 1.0_f32 },
-                                            if is_cur { theme.accent } else { theme.border },
-                                        ))
-                                        .corner_radius(CornerRadius::same(radius::LG))
-                                        .inner_margin(padding::CARD)
-                                        .show(ui, |ui| {
-                                            ui.set_width(236.0);
-                                            let (thumb_rect, thumb_resp) = ui.allocate_exact_size(
-                                                Vec2::new(236.0, 142.0),
-                                                Sense::click(),
-                                            );
-                                            let tp = ui.painter().with_clip_rect(thumb_rect);
-                                            tp.rect_filled(
-                                                thumb_rect,
-                                                radius::MD as f32,
-                                                doc.settings.paper.bg_color(),
-                                            );
-                                            let thumb_cam = Camera {
-                                                center: doc.camera.center,
-                                                zoom: 0.28,
-                                            };
-                                            for layer in &doc.layers {
-                                                if !layer.visible {
-                                                    continue;
-                                                }
-                                                for s in &layer.strokes {
-                                                    draw_stroke(
-                                                        &tp,
-                                                        s,
-                                                        layer.opacity,
-                                                        &thumb_cam,
-                                                        thumb_rect,
-                                                        false,
-                                                    );
-                                                }
-                                                for sh in &layer.shapes {
-                                                    draw_shape(
-                                                        &tp,
-                                                        sh,
-                                                        layer.opacity,
-                                                        &thumb_cam,
-                                                        thumb_rect,
-                                                        false,
-                                                    );
-                                                }
-                                            }
-                                            tp.rect_stroke(
-                                                thumb_rect,
-                                                radius::MD as f32,
-                                                EguiStroke::new(1.0_f32, theme.border),
-                                                egui::StrokeKind::Inside,
-                                            );
-                                            if thumb_resp.clicked() {
-                                                actions.push(UiAction::SwitchDocument(idx));
-                                            }
-
-                                            ui.add_space(space::SM);
-                                            ui.horizontal(|ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        theme.rich(TypeRole::ToolName, &doc.title),
-                                                    )
-                                                    .truncate(),
-                                                )
-                                                .on_hover_text(&doc.title);
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        ui.spacing_mut().item_spacing.x = space::XS;
-                                                        if docs.len() > 1 {
-                                                            if vector_icon_button(
-                                                                ui,
-                                                                theme,
-                                                                VectorIcon::Trash,
-                                                                "Delete drawing",
-                                                                PillState::Idle,
-                                                                true,
-                                                            ) {
-                                                                actions.push(
-                                                                    UiAction::DeleteDocument(idx),
+                        let scroll_max_h = ui.available_height().max(120.0);
+                        let card_inner_w = 236.0_f32;
+                        let card_outer_w = card_inner_w + padding::CARD.sum().x;
+                        let card_gap = space::LG;
+                        egui::ScrollArea::vertical()
+                            .id_salt("gallery_cards_scroll")
+                            .max_height(scroll_max_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let avail_w = ui.available_width();
+                                let cols = (((avail_w + card_gap) / (card_outer_w + card_gap))
+                                    .floor() as usize)
+                                    .max(1);
+                                for row_start in (0..docs.len()).step_by(cols) {
+                                    let row_end = (row_start + cols).min(docs.len());
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = card_gap;
+                                        for idx in row_start..row_end {
+                                            let doc = &docs[idx];
+                                            let is_cur = idx == active_idx;
+                                            Frame::new()
+                                                .fill(theme.surface_alt)
+                                                .stroke(EguiStroke::new(
+                                                    if is_cur { 1.6_f32 } else { 1.0_f32 },
+                                                    if is_cur { theme.accent } else { theme.border },
+                                                ))
+                                                .corner_radius(CornerRadius::same(radius::LG))
+                                                .inner_margin(padding::CARD)
+                                                .show(ui, |ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.set_width(card_inner_w);
+                                                        let (thumb_rect, thumb_resp) = ui
+                                                            .allocate_exact_size(
+                                                                Vec2::new(card_inner_w, 142.0),
+                                                                Sense::click(),
+                                                            );
+                                                        let tp =
+                                                            ui.painter().with_clip_rect(thumb_rect);
+                                                        tp.rect_filled(
+                                                            thumb_rect,
+                                                            radius::MD as f32,
+                                                            doc.settings.paper.bg_color(),
+                                                        );
+                                                        let thumb_cam = Camera {
+                                                            center: doc.camera.center,
+                                                            zoom: 0.28,
+                                                        };
+                                                        for layer in &doc.layers {
+                                                            if !layer.visible {
+                                                                continue;
+                                                            }
+                                                            for s in &layer.strokes {
+                                                                draw_stroke(
+                                                                    &tp,
+                                                                    s,
+                                                                    layer.opacity,
+                                                                    &thumb_cam,
+                                                                    thumb_rect,
+                                                                    false,
+                                                                );
+                                                            }
+                                                            for sh in &layer.shapes {
+                                                                draw_shape(
+                                                                    &tp,
+                                                                    sh,
+                                                                    layer.opacity,
+                                                                    &thumb_cam,
+                                                                    thumb_rect,
+                                                                    false,
                                                                 );
                                                             }
                                                         }
-                                                        if vector_icon_button(
-                                                            ui,
-                                                            theme,
-                                                            VectorIcon::Duplicate,
-                                                            "Duplicate drawing",
-                                                            PillState::Idle,
-                                                            true,
-                                                        ) {
-                                                            actions.push(
-                                                                UiAction::DuplicateDocument(idx),
-                                                            );
+                                                        tp.rect_stroke(
+                                                            thumb_rect,
+                                                            radius::MD as f32,
+                                                            EguiStroke::new(1.0_f32, theme.border),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                        if thumb_resp.clicked() {
+                                                            actions.push(UiAction::SwitchDocument(
+                                                                idx,
+                                                            ));
                                                         }
-                                                    },
-                                                );
-                                            });
-                                            ui.add_space(space::XS * 0.5);
-                                            ui.label(theme.rich(
-                                                TypeRole::HelperText,
-                                                format!(
-                                                    "{} layers · {} objects · {}",
-                                                    doc.layers.len(),
-                                                    doc.total_objects(),
-                                                    doc.settings.paper.label()
-                                                ),
-                                            ));
-                                        });
+
+                                                        ui.add_space(space::SM);
+                                                        ui.horizontal(|ui| {
+                                                            ui.add(
+                                                                egui::Label::new(theme.rich(
+                                                                    TypeRole::ToolName,
+                                                                    &doc.title,
+                                                                ))
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(&doc.title);
+                                                            ui.with_layout(
+                                                                Layout::right_to_left(
+                                                                    Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.spacing_mut()
+                                                                        .item_spacing
+                                                                        .x = space::XS;
+                                                                    if docs.len() > 1 {
+                                                                        if vector_icon_button(
+                                                                            ui,
+                                                                            theme,
+                                                                            VectorIcon::Trash,
+                                                                            "Delete drawing",
+                                                                            PillState::Idle,
+                                                                            true,
+                                                                        ) {
+                                                                            actions.push(
+                                                                                UiAction::DeleteDocument(
+                                                                                    idx,
+                                                                                ),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                    if vector_icon_button(
+                                                                        ui,
+                                                                        theme,
+                                                                        VectorIcon::Duplicate,
+                                                                        "Duplicate drawing",
+                                                                        PillState::Idle,
+                                                                        true,
+                                                                    ) {
+                                                                        actions.push(
+                                                                            UiAction::DuplicateDocument(
+                                                                                idx,
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                        ui.add_space(space::XS * 0.5);
+                                                        ui.label(theme.rich(
+                                                            TypeRole::HelperText,
+                                                            format!(
+                                                                "{} layers · {} objects · {}",
+                                                                doc.layers.len(),
+                                                                doc.total_objects(),
+                                                                doc.settings.paper.label()
+                                                            ),
+                                                        ));
+                                                    });
+                                                });
+                                        }
+                                    });
+                                    if row_end < docs.len() {
+                                        ui.add_space(card_gap);
+                                    }
                                 }
                             });
-                        });
                     });
             });
         });
@@ -7742,6 +7776,220 @@ mod tests {
         assert!(
             find_text_rect(&math_shapes, "Size", None).is_none(),
             "Math tool card must not show a dead brush Size (px) slider"
+        );
+    }
+
+    #[test]
+    fn gallery_overlay_scrolls_and_stays_within_modal_for_many_canvases() {
+        fn find_modal_rect(shape: &Shape) -> Option<Rect> {
+            match shape {
+                Shape::Rect(rs) if rs.corner_radius == CornerRadius::same(radius::MODAL) => {
+                    Some(rs.rect)
+                }
+                Shape::Vec(v) => v.iter().find_map(find_modal_rect),
+                _ => None,
+            }
+        }
+
+        let make_docs = |n: usize| -> Vec<Document> {
+            (0..n)
+                .map(|i| Document::new_blank(format!("doc-{}", i + 1), format!("Canvas {}", i + 1)))
+                .collect()
+        };
+
+        for (label, screen_size, count, expect_scroll) in [
+            ("standard-1", Vec2::new(1280.0, 800.0), 1usize, false),
+            ("standard-4", Vec2::new(1280.0, 800.0), 4, true),
+            ("standard-5", Vec2::new(1280.0, 800.0), 5, true),
+            ("standard-8", Vec2::new(1280.0, 800.0), 8, true),
+            ("small-5", Vec2::new(840.0, 560.0), 5, true),
+            ("small-8", Vec2::new(840.0, 560.0), 8, true),
+        ] {
+            let ctx = Context::default();
+            let theme = Theme::for_mode(UiTheme::Light);
+            theme.apply_to_context(&ctx);
+            let docs = make_docs(count);
+            let screen = Rect::from_min_size(Pos2::ZERO, screen_size);
+            let expected_panel_size = Vec2::new(
+                (screen.width() - 96.0).min(880.0),
+                (screen.height() - 96.0).min(580.0),
+            );
+            let expected_panel_rect = Rect::from_center_size(screen.center(), expected_panel_size);
+
+            let mut run_step =
+                |events: Vec<egui::Event>| -> (Vec<egui::epaint::ClippedShape>, Vec<UiAction>) {
+                    let mut actions = Vec::new();
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    };
+                    raw.time = Some(ctx.input(|i| i.time) + 0.016);
+                    let out = ctx.run(raw, |ctx| {
+                        draw_gallery_overlay(ctx, &theme, &docs, 0, &mut actions);
+                    });
+                    (out.shapes, actions)
+                };
+
+            let _ = run_step(vec![]);
+            let (shapes_before, _) = run_step(vec![egui::Event::PointerMoved(
+                expected_panel_rect.center(),
+            )]);
+
+            // Modal frame must stay strictly bounded to expected_panel_rect (never grow off-screen).
+            let modal_rect = shapes_before
+                .iter()
+                .find_map(|cs| find_modal_rect(&cs.shape))
+                .expect("gallery modal frame must render");
+            assert!(
+                modal_rect.height() <= expected_panel_rect.height() + 2.0,
+                "[{label}] modal frame expanded past panel_rect: modal={modal_rect:?} expected={expected_panel_rect:?}"
+            );
+            assert!(
+                modal_rect.width() <= expected_panel_rect.width() + 2.0,
+                "[{label}] modal frame widened past panel_rect: modal={modal_rect:?} expected={expected_panel_rect:?}"
+            );
+
+            // Every initially visible card title must fit horizontally inside the modal.
+            let first_before = find_text_rect(&shapes_before, "Canvas 1", None)
+                .expect("Canvas 1 must be visible before scrolling");
+            for i in 1..=count {
+                if let Some(r) = find_text_rect(&shapes_before, &format!("Canvas {i}"), None) {
+                    assert!(
+                        r.min.x >= expected_panel_rect.min.x
+                            && r.max.x <= expected_panel_rect.max.x,
+                        "[{label}] Canvas {i} overflows horizontally: {r:?} vs {expected_panel_rect:?}"
+                    );
+                }
+            }
+
+            // Scroll down with mouse wheel over the gallery body.
+            let mut shapes_after = shapes_before;
+            for _ in 0..8 {
+                let (s, _) = run_step(vec![
+                    egui::Event::PointerMoved(expected_panel_rect.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, -120.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+                shapes_after = s;
+            }
+            for _ in 0..6 {
+                let (s, _) = run_step(vec![egui::Event::PointerMoved(
+                    expected_panel_rect.center(),
+                )]);
+                shapes_after = s;
+            }
+
+            let last_title = format!("Canvas {count}");
+            let last_after =
+                find_text_rect(&shapes_after, &last_title, None).unwrap_or_else(|| {
+                    panic!("[{label}] {last_title} must be visible after scrolling")
+                });
+            assert!(
+                last_after.min.x >= expected_panel_rect.min.x
+                    && last_after.max.x <= expected_panel_rect.max.x
+                    && last_after.min.y >= expected_panel_rect.min.y
+                    && last_after.max.y <= expected_panel_rect.max.y,
+                "[{label}] {last_title} must lie within modal bounds after scrolling: {last_after:?} vs {expected_panel_rect:?}"
+            );
+
+            if expect_scroll {
+                let first_after = find_text_rect(&shapes_after, "Canvas 1", None);
+                let moved_up = match first_after {
+                    None => true, // scrolled cleanly past the top clip edge
+                    Some(r) => r.min.y < first_before.min.y - 5.0,
+                };
+                assert!(
+                    moved_up,
+                    "[{label}] mouse wheel scrolling must advance gallery vertically (before={first_before:?}, after={first_after:?})"
+                );
+            }
+
+            // Verify the last canvas card thumbnail is clickable after scrolling.
+            let thumb_click_pos = Pos2::new(last_after.min.x + 40.0, last_after.min.y - 40.0);
+            let _ = run_step(vec![
+                egui::Event::PointerMoved(thumb_click_pos),
+                egui::Event::PointerButton {
+                    pos: thumb_click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            let (_, click_actions) = run_step(vec![egui::Event::PointerButton {
+                pos: thumb_click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            assert!(
+                click_actions
+                    .iter()
+                    .any(|a| matches!(a, UiAction::SwitchDocument(i) if *i == count - 1)),
+                "[{label}] clicking scrolled {last_title} thumbnail must emit SwitchDocument({})",
+                count - 1
+            );
+        }
+
+        // Also verify scrollbar interaction (dragging the vertical scrollbar track/thumb) on small-8.
+        let ctx = Context::default();
+        let theme = Theme::for_mode(UiTheme::Light);
+        theme.apply_to_context(&ctx);
+        let docs = make_docs(8);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(840.0, 560.0));
+        let panel_size = Vec2::new(
+            (screen.width() - 96.0).min(880.0),
+            (screen.height() - 96.0).min(580.0),
+        );
+        let panel_rect = Rect::from_center_size(screen.center(), panel_size);
+
+        let mut run_step = |events: Vec<egui::Event>| -> Vec<egui::epaint::ClippedShape> {
+            let mut actions = Vec::new();
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            raw.time = Some(ctx.input(|i| i.time) + 0.016);
+            ctx.run(raw, |ctx| {
+                draw_gallery_overlay(ctx, &theme, &docs, 0, &mut actions);
+            })
+            .shapes
+        };
+
+        let _ = run_step(vec![]);
+        let before = run_step(vec![egui::Event::PointerMoved(panel_rect.center())]);
+        assert!(
+            find_text_rect(&before, "Canvas 8", None).is_none(),
+            "Canvas 8 starts below fold on small 840x560 viewport"
+        );
+
+        // Hover near the right edge of the ScrollArea to wake the scrollbar, then click/drag to bottom.
+        let bar_x = panel_rect.max.x - padding::MODAL.right as f32 - 4.0;
+        let bar_top = panel_rect.min.y + padding::MODAL.top as f32 + 70.0;
+        let bar_bottom = panel_rect.max.y - padding::MODAL.bottom as f32 - 12.0;
+        let _ = run_step(vec![egui::Event::PointerMoved(Pos2::new(bar_x, bar_top))]);
+        let _ = run_step(vec![
+            egui::Event::PointerMoved(Pos2::new(bar_x, bar_bottom)),
+            egui::Event::PointerButton {
+                pos: Pos2::new(bar_x, bar_bottom),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let after_bar = run_step(vec![egui::Event::PointerButton {
+            pos: Pos2::new(bar_x, bar_bottom),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(
+            find_text_rect(&after_bar, "Canvas 8", None).is_some(),
+            "clicking/dragging the gallery vertical scrollbar must bring Canvas 8 into view"
         );
     }
 }
