@@ -4948,6 +4948,55 @@ impl DraftStudioApp {
     }
 }
 
+/// Soft per-frame CPU budget for upgrading already-valid visible strokes' zoom LOD tier.
+/// At least one visible stroke always upgrades per frame, and invalid (`!valid`) caches
+/// are never deferred so strokes never disappear on initial load.
+const LOD_UPGRADE_BUDGET_SECS: f32 = 0.002;
+
+fn scan_and_upgrade_stroke_lod(
+    doc: &mut Document,
+    cam_zoom: f32,
+    target_tier: f32,
+    world_view: Rect,
+    budget_secs: f32,
+) -> (Vec<(usize, usize)>, bool) {
+    let lod_t0 = Instant::now();
+    let mut upgraded_strokes: Vec<(usize, usize)> = Vec::new();
+    let mut deferred_lod = false;
+    for (layer_idx, layer) in doc.layers.iter_mut().enumerate() {
+        if !layer.visible {
+            continue;
+        }
+        for (stroke_idx, stroke) in layer.strokes.iter_mut().enumerate() {
+            if !is_gpu_mesh_stroke(stroke.tool) {
+                continue;
+            }
+            let is_invalid = !stroke.render_cache.valid;
+            let needs_lod_upgrade = !is_invalid
+                && target_tier > 1.01
+                && stroke.render_cache.tessellation_scale + 0.01 < target_tier;
+            if !is_invalid && !needs_lod_upgrade {
+                continue;
+            }
+            if needs_lod_upgrade {
+                if let Some(wb) = stroke_bounds(stroke) {
+                    if !world_view.intersects(wb) {
+                        continue;
+                    }
+                }
+                if !upgraded_strokes.is_empty() && lod_t0.elapsed().as_secs_f32() >= budget_secs {
+                    deferred_lod = true;
+                    continue;
+                }
+            }
+            if ensure_stroke_zoom_lod(std::sync::Arc::make_mut(stroke), cam_zoom) {
+                upgraded_strokes.push((layer_idx, stroke_idx));
+            }
+        }
+    }
+    (upgraded_strokes, deferred_lod)
+}
+
 impl eframe::App for DraftStudioApp {
     fn raw_input_hook(&mut self, _ctx: &Context, raw_input: &mut egui::RawInput) {
         #[cfg(target_os = "linux")]
@@ -5175,46 +5224,47 @@ impl eframe::App for DraftStudioApp {
                     && self.eraser_session.is_none()
                     && self.last_lod_scan_key != lod_key
                 {
-                    let lod_t0 = diag.then(Instant::now);
-                    let mut upgraded_any = false;
-                    let mut upgraded_count = 0u32;
-                    for layer in &mut self.docs[self.active_doc].layers {
-                        if !layer.visible {
-                            continue;
+                    let lod_t0 = Instant::now();
+                    let (upgraded_strokes, deferred_lod) = scan_and_upgrade_stroke_lod(
+                        &mut self.docs[self.active_doc],
+                        cam.zoom,
+                        target_tier,
+                        world_view,
+                        LOD_UPGRADE_BUDGET_SECS,
+                    );
+                    let lod_elapsed_ms = lod_t0.elapsed().as_secs_f32() * 1000.0;
+                    let upgraded_count = upgraded_strokes.len() as u32;
+                    let mut patched_gpu = false;
+                    if !upgraded_strokes.is_empty() {
+                        if let (Some(ref gpu), Some(ref gl)) = (&self.gpu_canvas, &self.gl) {
+                            let patch_t0 = diag.then(Instant::now);
+                            if let Ok(mut guard) = gpu.lock() {
+                                patched_gpu = guard.patch_strokes(
+                                    gl,
+                                    self.doc(),
+                                    self.stroke_revision,
+                                    &upgraded_strokes,
+                                );
+                            }
+                            if let Some(t0) = patch_t0 {
+                                telemetry_sample.static_sync_cpu_ms +=
+                                    t0.elapsed().as_secs_f32() * 1000.0;
+                            }
                         }
-                        for stroke in &mut layer.strokes {
-                            if !is_gpu_mesh_stroke(stroke.tool) {
-                                continue;
-                            }
-                            let needs_build = !stroke.render_cache.valid
-                                || (target_tier > 1.01
-                                    && stroke.render_cache.tessellation_scale + 0.01 < target_tier);
-                            if !needs_build {
-                                continue;
-                            }
-                            if stroke.render_cache.valid {
-                                if let Some(wb) = stroke_bounds(stroke) {
-                                    if !world_view.intersects(wb) {
-                                        continue;
-                                    }
-                                }
-                            }
-                            if ensure_stroke_zoom_lod(std::sync::Arc::make_mut(stroke), cam.zoom) {
-                                upgraded_any = true;
-                                upgraded_count = upgraded_count.saturating_add(1);
-                            }
+                        if !patched_gpu {
+                            // Only stroke tessellation changed; fall back to full static rebuild
+                            // on initial upload, CPU fallback, or when GPU headroom is exhausted.
+                            self.mark_stroke_dirty();
                         }
                     }
-                    if upgraded_any {
-                        // Only stroke tessellation changed; no object identity/order changes.
-                        self.mark_stroke_dirty();
+                    if deferred_lod {
+                        ctx.request_repaint();
+                    } else {
                         self.last_lod_scan_key =
                             (self.stroke_revision, lod_key.1, lod_key.2, lod_key.3);
-                    } else {
-                        self.last_lod_scan_key = lod_key;
                     }
-                    if let Some(t0) = lod_t0 {
-                        telemetry_sample.stroke_lod_cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    if diag {
+                        telemetry_sample.stroke_lod_cpu_ms = lod_elapsed_ms;
                         telemetry_sample.stroke_lod_upgrades = upgraded_count;
                     }
                 }
@@ -5228,7 +5278,7 @@ impl eframe::App for DraftStudioApp {
                         guard.begin_frame_stats();
                     }
                     if let Some(t0) = sync_t0 {
-                        telemetry_sample.static_sync_cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        telemetry_sample.static_sync_cpu_ms += t0.elapsed().as_secs_f32() * 1000.0;
                         telemetry_sample.static_sync_rebuilt = rebuilt;
                     }
                 }
@@ -13021,5 +13071,73 @@ mod tests {
             strokes_before + 1,
             "drawing a stroke on canvas must still work with stylus cursor overlay active"
         );
+    }
+
+    #[test]
+    fn zoom_lod_scan_budgets_visible_upgrades_without_deferring_invalid_caches() {
+        let make_stroke = |id: u64, x: f32, build_cache: bool| {
+            let mut s = Stroke {
+                id,
+                tool: ToolKind::Pen,
+                color: [34, 38, 44, 255],
+                width: 6.0,
+                opacity: 1.0,
+                smoothing: 0.35,
+                stabilization: 0.0,
+                pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+                brush_params: BrushParams::for_tool(ToolKind::Pen),
+                input_provenance: PressureProvenance::MouseDefault,
+                points: (0..10)
+                    .map(|i| {
+                        let t = i as f32 * 0.4;
+                        StrokePoint::from_mouse(x + i as f32 * 10.0, t.sin() * 20.0, i * 8)
+                    })
+                    .collect(),
+                smoothed: Vec::new(),
+                render_cache: StrokeRenderCache::default(),
+            };
+            if build_cache {
+                crate::brush::refresh_stroke_cache(&mut s);
+            }
+            s
+        };
+
+        let mut doc = Document::new_blank("lod-budget", "LOD Budget");
+        // Two invalid strokes must always be built immediately even with zero budget.
+        doc.layers[0].push_stroke(make_stroke(1, 0.0, false));
+        doc.layers[0].push_stroke(make_stroke(2, 5000.0, false));
+        let view = Rect::from_min_max(Pos2::new(-100.0, -100.0), Pos2::new(400.0, 100.0));
+        let (built, deferred) = scan_and_upgrade_stroke_lod(&mut doc, 1.0, 1.0, view, 0.0);
+        assert_eq!(built, vec![(0, 0), (0, 1)]);
+        assert!(!deferred);
+        assert!(doc.layers[0].strokes.iter().all(|s| s.render_cache.valid));
+
+        // Add two more visible strokes (already valid at 1.0x) and leave stroke #1 offscreen.
+        doc.layers[0].push_stroke(make_stroke(3, 100.0, true));
+        doc.layers[0].push_stroke(make_stroke(4, 200.0, true));
+
+        // Zoom in to 5.0x (tier 4.0) with 0.0s budget: upgrades 1 visible stroke per call
+        // and defers remaining visible strokes, while leaving offscreen stroke #1 untouched.
+        let target_tier = tessellation_tier_for_zoom(5.0);
+        let (u1, d1) = scan_and_upgrade_stroke_lod(&mut doc, 5.0, target_tier, view, 0.0);
+        assert_eq!(u1, vec![(0, 0)]);
+        assert!(d1);
+
+        let (u2, d2) = scan_and_upgrade_stroke_lod(&mut doc, 5.0, target_tier, view, 0.0);
+        assert_eq!(u2, vec![(0, 2)]);
+        assert!(d2);
+
+        let (u3, d3) = scan_and_upgrade_stroke_lod(&mut doc, 5.0, target_tier, view, 0.0);
+        assert_eq!(u3, vec![(0, 3)]);
+        assert!(!d3);
+
+        // Offscreen stroke #1 stayed at 1.0x tessellation tier.
+        assert!((doc.layers[0].strokes[1].render_cache.tessellation_scale - 1.0).abs() < 0.01);
+        for idx in [0, 2, 3] {
+            assert!(
+                (doc.layers[0].strokes[idx].render_cache.tessellation_scale - target_tier).abs()
+                    < 0.01
+            );
+        }
     }
 }

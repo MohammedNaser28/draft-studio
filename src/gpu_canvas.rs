@@ -321,6 +321,8 @@ pub struct GpuCanvasRenderer {
     // Reusable CPU staging buffers (avoid per-upload heap churn)
     staging_verts: Vec<GpuStrokeVertex>,
     staging_indices: Vec<u32>,
+    static_vbo_capacity_bytes: usize,
+    static_ebo_capacity_bytes: usize,
     dynamic_verts: Vec<GpuStrokeVertex>,
     dynamic_indices: Vec<u32>,
     dynamic_uploaded_this_frame: bool,
@@ -329,6 +331,174 @@ pub struct GpuCanvasRenderer {
     layers: Vec<LayerGpuBatch>,
     pub stats: GpuRenderStats,
     destroyed: bool,
+}
+
+const STATIC_VBO_MIN_HEADROOM_BYTES: usize = 4 * 1024 * 1024;
+const STATIC_EBO_MIN_HEADROOM_BYTES: usize = 2 * 1024 * 1024;
+
+/// Compute GPU static buffer allocation size with 25% tail headroom (at least `min_headroom`)
+/// so incremental `patch_strokes` sub-uploads avoid full-document VBO/EBO rebuilds during zoom.
+fn static_buffer_alloc_bytes(used_bytes: usize, min_headroom: usize) -> usize {
+    if used_bytes == 0 {
+        return 0;
+    }
+    let headroom = (used_bytes / 4).max(min_headroom);
+    used_bytes.saturating_add(headroom).min(i32::MAX as usize)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PatchStagingRange {
+    vert_start: usize,
+    index_start: usize,
+}
+
+/// Atomically append upgraded strokes onto `staging_verts` / `staging_indices` and update their
+/// `GpuStrokeEntry` spans in `layers` (preserving exact `stroke_idx` order and `hidden` flags).
+/// Returns `None` without mutating any state if capacity or index limits would be exceeded or if
+/// an upgraded layer is missing from `layers`.
+fn stage_stroke_patches(
+    staging_verts: &mut Vec<GpuStrokeVertex>,
+    staging_indices: &mut Vec<u32>,
+    layers: &mut [LayerGpuBatch],
+    vbo_capacity_bytes: usize,
+    ebo_capacity_bytes: usize,
+    doc: &Document,
+    upgraded: &[(usize, usize)],
+) -> Option<PatchStagingRange> {
+    let mut add_verts = 0usize;
+    let mut add_indices = 0usize;
+    for &(layer_idx, stroke_idx) in upgraded {
+        let layer = doc.layers.get(layer_idx)?;
+        if !layer.visible {
+            continue;
+        }
+        let stroke = layer.strokes.get(stroke_idx)?;
+        if !is_gpu_mesh_stroke(stroke.tool) {
+            continue;
+        }
+        let cache = &stroke.render_cache;
+        if !cache.valid || cache.vertices.is_empty() || cache.indices.is_empty() {
+            continue;
+        }
+        if !layers.iter().any(|b| b.layer_idx == layer_idx) {
+            return None;
+        }
+        add_verts = add_verts.checked_add(cache.vertices.len())?;
+        add_indices = add_indices.checked_add(cache.indices.len())?;
+    }
+
+    let vert_start = staging_verts.len();
+    let index_start = staging_indices.len();
+    if add_verts == 0 || add_indices == 0 {
+        return Some(PatchStagingRange {
+            vert_start,
+            index_start,
+        });
+    }
+
+    let new_vert_len = vert_start.checked_add(add_verts)?;
+    let new_index_len = index_start.checked_add(add_indices)?;
+    if new_vert_len >= u32::MAX as usize
+        || new_vert_len >= (i32::MAX as usize / std::mem::size_of::<GpuStrokeVertex>())
+        || new_index_len >= (i32::MAX as usize / std::mem::size_of::<u32>())
+    {
+        return None;
+    }
+    let new_vbo_bytes = new_vert_len.checked_mul(std::mem::size_of::<GpuStrokeVertex>())?;
+    let new_ebo_bytes = new_index_len.checked_mul(std::mem::size_of::<u32>())?;
+    if new_vbo_bytes > vbo_capacity_bytes
+        || new_ebo_bytes > ebo_capacity_bytes
+        || new_vbo_bytes > i32::MAX as usize
+        || new_ebo_bytes > i32::MAX as usize
+    {
+        return None;
+    }
+
+    staging_verts.reserve(add_verts);
+    staging_indices.reserve(add_indices);
+    for &(layer_idx, stroke_idx) in upgraded {
+        let layer = &doc.layers[layer_idx];
+        if !layer.visible {
+            continue;
+        }
+        let stroke = &layer.strokes[stroke_idx];
+        if !is_gpu_mesh_stroke(stroke.tool) {
+            continue;
+        }
+        let cache = &stroke.render_cache;
+        if !cache.valid || cache.vertices.is_empty() || cache.indices.is_empty() {
+            continue;
+        }
+        let base_vertex = staging_verts.len() as u32;
+        let first_index = staging_indices.len() as u32;
+        let combined_op = ((stroke.opacity * layer.opacity).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let color_rgba = [
+            stroke.color[0],
+            stroke.color[1],
+            stroke.color[2],
+            combined_op,
+        ];
+        for v in &cache.vertices {
+            staging_verts.push(GpuStrokeVertex {
+                pos: v.pos,
+                aa_dir: v.aa_dir,
+                aa_offset: v.aa_offset,
+                half_width: v.half_width,
+                vertex_alpha: v.alpha,
+                color_rgba,
+            });
+        }
+        for &idx in &cache.indices {
+            staging_indices.push(base_vertex + idx);
+        }
+
+        let bounds = cache
+            .bounds
+            .map(|b| Rect::from_min_max(Pos2::new(b[0], b[1]), Pos2::new(b[2], b[3])))
+            .unwrap_or(Rect::NOTHING);
+        let isolated = needs_isolated_stroke_compositing(
+            stroke.tool,
+            stroke.opacity,
+            layer.opacity,
+            stroke.pressure_mapping.opacity_enabled,
+        );
+        let batch = layers
+            .iter_mut()
+            .find(|b| b.layer_idx == layer_idx)
+            .expect("verified layer batch exists");
+        match batch
+            .entries
+            .binary_search_by_key(&stroke_idx, |e| e.stroke_idx)
+        {
+            Ok(pos) => {
+                let entry = &mut batch.entries[pos];
+                entry.bounds = bounds;
+                entry.first_index = first_index;
+                entry.index_count = cache.indices.len() as u32;
+                entry.color_rgba = color_rgba;
+                entry.isolated = isolated;
+            }
+            Err(pos) => {
+                batch.entries.insert(
+                    pos,
+                    GpuStrokeEntry {
+                        stroke_idx,
+                        bounds,
+                        first_index,
+                        index_count: cache.indices.len() as u32,
+                        color_rgba,
+                        isolated,
+                        hidden: false,
+                    },
+                );
+            }
+        }
+    }
+
+    Some(PatchStagingRange {
+        vert_start,
+        index_start,
+    })
 }
 
 fn compile_shader(
@@ -825,6 +995,8 @@ impl GpuCanvasRenderer {
                 u_comp_color,
                 staging_verts: Vec::new(),
                 staging_indices: Vec::new(),
+                static_vbo_capacity_bytes: 0,
+                static_ebo_capacity_bytes: 0,
                 dynamic_verts: Vec::new(),
                 dynamic_indices: Vec::new(),
                 dynamic_uploaded_this_frame: false,
@@ -1005,12 +1177,17 @@ impl GpuCanvasRenderer {
                 if !cache.valid || cache.vertices.is_empty() || cache.indices.is_empty() {
                     continue;
                 }
-                // Guard against u32 index overflow on extreme documents
+                // Guard against u32 index / GL i32 byte-size overflow on extreme documents
                 if self
                     .staging_verts
                     .len()
                     .saturating_add(cache.vertices.len())
                     >= u32::MAX as usize
+                    || self
+                        .staging_verts
+                        .len()
+                        .saturating_add(cache.vertices.len())
+                        >= (i32::MAX as usize / std::mem::size_of::<GpuStrokeVertex>())
                     || self
                         .staging_indices
                         .len()
@@ -1069,24 +1246,36 @@ impl GpuCanvasRenderer {
             self.layers.push(batch);
         }
 
-        let vbo_bytes = slice_as_bytes(&self.staging_verts).len() as u64;
-        let ebo_bytes = slice_as_bytes(&self.staging_indices).len() as u64;
+        let vbo_slice = slice_as_bytes(&self.staging_verts);
+        let ebo_slice = slice_as_bytes(&self.staging_indices);
+        let vbo_bytes = vbo_slice.len() as u64;
+        let ebo_bytes = ebo_slice.len() as u64;
+        let vbo_alloc = static_buffer_alloc_bytes(vbo_slice.len(), STATIC_VBO_MIN_HEADROOM_BYTES);
+        let ebo_alloc = static_buffer_alloc_bytes(ebo_slice.len(), STATIC_EBO_MIN_HEADROOM_BYTES);
         unsafe {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo_static));
-            gl.buffer_data_u8_slice(
-                glow::ARRAY_BUFFER,
-                slice_as_bytes(&self.staging_verts),
-                glow::STATIC_DRAW,
-            );
+            if vbo_alloc == 0 {
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &[], glow::STATIC_DRAW);
+            } else {
+                gl.buffer_data_size(glow::ARRAY_BUFFER, vbo_alloc as i32, glow::STATIC_DRAW);
+                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, vbo_slice);
+            }
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ebo_static));
-            gl.buffer_data_u8_slice(
-                glow::ELEMENT_ARRAY_BUFFER,
-                slice_as_bytes(&self.staging_indices),
-                glow::STATIC_DRAW,
-            );
+            if ebo_alloc == 0 {
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &[], glow::STATIC_DRAW);
+            } else {
+                gl.buffer_data_size(
+                    glow::ELEMENT_ARRAY_BUFFER,
+                    ebo_alloc as i32,
+                    glow::STATIC_DRAW,
+                );
+                gl.buffer_sub_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, 0, ebo_slice);
+            }
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
         }
+        self.static_vbo_capacity_bytes = vbo_alloc;
+        self.static_ebo_capacity_bytes = ebo_alloc;
 
         self.uploaded_signature = sig;
         self.stats.static_uploads += 1;
@@ -1099,6 +1288,71 @@ impl GpuCanvasRenderer {
             .stats
             .static_uploaded_index_bytes
             .saturating_add(ebo_bytes);
+        self.stats.static_vertex_count = self.staging_verts.len();
+        self.stats.static_index_count = self.staging_indices.len();
+        true
+    }
+
+    /// Incrementally append upgraded strokes (e.g., zoom-LOD upgrades) into the pre-allocated
+    /// tail headroom of the static VBO/EBO via `glBufferSubData`, updating only the affected
+    /// `GpuStrokeEntry` spans while preserving exact `stroke_idx` z-order and `hidden` tombstones.
+    ///
+    /// Returns `true` if patched in place, or `false` if the caller should fall back to a full
+    /// `sync_document()` compaction rebuild (initial upload, scene change, or headroom exhausted).
+    pub fn patch_strokes(
+        &mut self,
+        gl: &glow::Context,
+        doc: &Document,
+        stroke_revision: u64,
+        upgraded: &[(usize, usize)],
+    ) -> bool {
+        if self.destroyed || upgraded.is_empty() {
+            return false;
+        }
+        let sig = compute_scene_signature(doc, stroke_revision);
+        if sig != self.uploaded_signature || self.stats.static_uploads == 0 {
+            return false;
+        }
+        let Some(range) = stage_stroke_patches(
+            &mut self.staging_verts,
+            &mut self.staging_indices,
+            &mut self.layers,
+            self.static_vbo_capacity_bytes,
+            self.static_ebo_capacity_bytes,
+            doc,
+            upgraded,
+        ) else {
+            return false;
+        };
+
+        let vert_tail = &self.staging_verts[range.vert_start..];
+        let index_tail = &self.staging_indices[range.index_start..];
+        if vert_tail.is_empty() || index_tail.is_empty() {
+            return true;
+        }
+
+        let vbo_offset = (range.vert_start * std::mem::size_of::<GpuStrokeVertex>()) as i32;
+        let ebo_offset = (range.index_start * std::mem::size_of::<u32>()) as i32;
+        let vbo_tail_bytes = slice_as_bytes(vert_tail);
+        let ebo_tail_bytes = slice_as_bytes(index_tail);
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo_static));
+            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, vbo_offset, vbo_tail_bytes);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ebo_static));
+            gl.buffer_sub_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, ebo_offset, ebo_tail_bytes);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+        }
+
+        self.stats.static_buffer_uploads += 2;
+        self.stats.static_uploaded_vertex_bytes = self
+            .stats
+            .static_uploaded_vertex_bytes
+            .saturating_add(vbo_tail_bytes.len() as u64);
+        self.stats.static_uploaded_index_bytes = self
+            .stats
+            .static_uploaded_index_bytes
+            .saturating_add(ebo_tail_bytes.len() as u64);
         self.stats.static_vertex_count = self.staging_verts.len();
         self.stats.static_index_count = self.staging_indices.len();
         true
@@ -2312,5 +2566,176 @@ mod tests {
             Some([50, 40, 60, 30])
         );
         assert_eq!(intersect_scissor([0, 0, 10, 10], [10, 0, 10, 10]), None);
+    }
+
+    #[test]
+    fn stage_stroke_patches_appends_tail_preserves_z_order_hidden_and_falls_back_on_capacity() {
+        use crate::brush::{ensure_stroke_zoom_lod, refresh_stroke_cache};
+        use crate::model::{
+            BrushParams, PressureMapping, PressureProvenance, StrokePoint, StrokeRenderCache,
+        };
+
+        let make_curved_stroke = |id: u64, y: f32| {
+            let mut s = Stroke {
+                id,
+                tool: ToolKind::Pen,
+                color: [34, 38, 44, 255],
+                width: 6.0,
+                opacity: 1.0,
+                smoothing: 0.35,
+                stabilization: 0.0,
+                pressure_mapping: PressureMapping::for_tool(ToolKind::Pen),
+                brush_params: BrushParams::for_tool(ToolKind::Pen),
+                input_provenance: PressureProvenance::MouseDefault,
+                points: (0..12)
+                    .map(|i| {
+                        let t = i as f32 * 0.4;
+                        StrokePoint::from_mouse(i as f32 * 18.0, y + t.sin() * 24.0, i * 8)
+                    })
+                    .collect(),
+                smoothed: Vec::new(),
+                render_cache: StrokeRenderCache::default(),
+            };
+            refresh_stroke_cache(&mut s);
+            s
+        };
+
+        let mut doc = Document::new_blank("patch-test", "Patch Test");
+        for i in 0..3 {
+            doc.layers[0].push_stroke(make_curved_stroke(i + 1, i as f32 * 60.0));
+        }
+
+        // Initial static staging for all 3 strokes.
+        let mut staging_verts = Vec::new();
+        let mut staging_indices = Vec::new();
+        let mut entries = Vec::new();
+        for (stroke_idx, stroke) in doc.layers[0].strokes.iter().enumerate() {
+            let cache = &stroke.render_cache;
+            let base_vertex = staging_verts.len() as u32;
+            let first_index = staging_indices.len() as u32;
+            let color_rgba = [stroke.color[0], stroke.color[1], stroke.color[2], 255];
+            for v in &cache.vertices {
+                staging_verts.push(GpuStrokeVertex {
+                    pos: v.pos,
+                    aa_dir: v.aa_dir,
+                    aa_offset: v.aa_offset,
+                    half_width: v.half_width,
+                    vertex_alpha: v.alpha,
+                    color_rgba,
+                });
+            }
+            for &idx in &cache.indices {
+                staging_indices.push(base_vertex + idx);
+            }
+            let bounds = cache
+                .bounds
+                .map(|b| Rect::from_min_max(Pos2::new(b[0], b[1]), Pos2::new(b[2], b[3])))
+                .unwrap();
+            entries.push(GpuStrokeEntry {
+                stroke_idx,
+                bounds,
+                first_index,
+                index_count: cache.indices.len() as u32,
+                color_rgba,
+                isolated: false,
+                hidden: stroke_idx == 1, // verify live-eraser tombstone survives patch
+            });
+        }
+        let mut layers = vec![LayerGpuBatch {
+            layer_idx: 0,
+            entries,
+        }];
+
+        let vbo_used = staging_verts.len() * std::mem::size_of::<GpuStrokeVertex>();
+        let ebo_used = staging_indices.len() * std::mem::size_of::<u32>();
+        let vbo_cap = static_buffer_alloc_bytes(vbo_used, STATIC_VBO_MIN_HEADROOM_BYTES);
+        let ebo_cap = static_buffer_alloc_bytes(ebo_used, STATIC_EBO_MIN_HEADROOM_BYTES);
+        assert!(vbo_cap >= vbo_used + STATIC_VBO_MIN_HEADROOM_BYTES);
+        assert!(ebo_cap >= ebo_used + STATIC_EBO_MIN_HEADROOM_BYTES);
+        assert_eq!(
+            static_buffer_alloc_bytes(0, STATIC_VBO_MIN_HEADROOM_BYTES),
+            0
+        );
+
+        // Upgrade stroke 1 to 4x zoom LOD and patch only stroke 1.
+        assert!(ensure_stroke_zoom_lod(
+            doc.layers[0].strokes.get_mut(1).expect("stroke 1"),
+            5.0
+        ));
+        let upgraded_verts = doc.layers[0].strokes[1].render_cache.vertices.len();
+        let upgraded_indices = doc.layers[0].strokes[1].render_cache.indices.len();
+        let verts_before = staging_verts.len();
+        let indices_before = staging_indices.len();
+
+        // When headroom is insufficient, stage_stroke_patches returns None atomically.
+        assert_eq!(
+            stage_stroke_patches(
+                &mut staging_verts,
+                &mut staging_indices,
+                &mut layers,
+                vbo_used,
+                ebo_used,
+                &doc,
+                &[(0, 1)],
+            ),
+            None
+        );
+        assert_eq!(staging_verts.len(), verts_before);
+        assert_eq!(staging_indices.len(), indices_before);
+
+        // With headroom, only stroke 1's vertices and indices are appended.
+        let range = stage_stroke_patches(
+            &mut staging_verts,
+            &mut staging_indices,
+            &mut layers,
+            vbo_cap,
+            ebo_cap,
+            &doc,
+            &[(0, 1)],
+        )
+        .expect("patch should fit in pre-allocated headroom");
+        assert_eq!(range.vert_start, verts_before);
+        assert_eq!(range.index_start, indices_before);
+        assert_eq!(staging_verts.len(), verts_before + upgraded_verts);
+        assert_eq!(staging_indices.len(), indices_before + upgraded_indices);
+
+        // Entry 1 points to the appended tail, keeps its z-order slot and hidden flag.
+        let e0 = layers[0].entries[0];
+        let e1 = layers[0].entries[1];
+        let e2 = layers[0].entries[2];
+        assert_eq!((e0.stroke_idx, e1.stroke_idx, e2.stroke_idx), (0, 1, 2));
+        assert!(e1.hidden, "hidden tombstone must survive incremental patch");
+        assert_eq!(e1.first_index, indices_before as u32);
+        assert_eq!(e1.index_count, upgraded_indices as u32);
+        assert!(
+            staging_indices[range.index_start..]
+                .iter()
+                .all(|&idx| (idx as usize) >= verts_before && (idx as usize) < staging_verts.len()),
+            "patched indices must be rebased to appended vertex range"
+        );
+
+        // Unhiding entry 1 produces 3 z-ordered draw ops: [e0, e1(tail), e2].
+        layers[0].entries[1].hidden = false;
+        let view = Rect::from_min_max(Pos2::new(-500.0, -500.0), Pos2::new(1000.0, 1000.0));
+        let (ops, rendered, culled, _) = cull_and_plan_draw_ops(&layers[0].entries, view);
+        assert_eq!(rendered, 3);
+        assert_eq!(culled, 0);
+        assert_eq!(
+            ops,
+            vec![
+                DrawOp::Batch(DrawRange {
+                    first_index: e0.first_index,
+                    index_count: e0.index_count,
+                }),
+                DrawOp::Batch(DrawRange {
+                    first_index: e1.first_index,
+                    index_count: e1.index_count,
+                }),
+                DrawOp::Batch(DrawRange {
+                    first_index: e2.first_index,
+                    index_count: e2.index_count,
+                }),
+            ]
+        );
     }
 }
